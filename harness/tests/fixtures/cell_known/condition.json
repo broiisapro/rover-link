@@ -1,0 +1,79 @@
+{
+  "backend": "netem",
+  "condition_id": "c03_l20_d100_r2000",
+  "git_sha": "0000000000000000000000000000000000000000",
+  "image_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "params": {
+    "delay_ms": 100,
+    "ge": null,
+    "jitter_ms": 0,
+    "limit_pkts": 17,
+    "loss_model": "bernoulli",
+    "loss_pct": 20.0,
+    "rate_kbit": 2000
+  },
+  "profile": "tuned",
+  "readback": {
+    "base": [
+      {
+        "handle": "8001:",
+        "kind": "netem",
+        "options": {
+          "delay": {
+            "correlation": 0,
+            "delay": 0.1,
+            "jitter": 0
+          },
+          "ecn": false,
+          "gap": 0,
+          "limit": 20,
+          "loss-random": {
+            "correlation": 0,
+            "loss": 0.01
+          },
+          "rate": {
+            "celloverhead": 0,
+            "cellsize": 0,
+            "packetoverhead": 0,
+            "rate": 125000
+          }
+        },
+        "refcnt": 11,
+        "root": true
+      }
+    ],
+    "rover": [
+      {
+        "handle": "8001:",
+        "kind": "netem",
+        "options": {
+          "delay": {
+            "correlation": 0,
+            "delay": 0.1,
+            "jitter": 0
+          },
+          "ecn": false,
+          "gap": 0,
+          "limit": 20,
+          "loss-random": {
+            "correlation": 0,
+            "loss": 0.01
+          },
+          "rate": {
+            "celloverhead": 0,
+            "cellsize": 0,
+            "packetoverhead": 0,
+            "rate": 125000
+          }
+        },
+        "refcnt": 11,
+        "root": true
+      }
+    ]
+  },
+  "rep": 1,
+  "seed": 42,
+  "t_end_ns": 1700000035000000000,
+  "t_start_ns": 1700000000000000000,
+  "t_warm_ns": 1700000005000000000
+}

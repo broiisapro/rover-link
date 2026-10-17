@@ -1,0 +1,1 @@
+[{"kind":"netem","handle":"8001:","root":true,"refcnt":11,"options":{"limit":25,"delay":{"delay":0.1,"jitter":0.01,"correlation":0},"loss-gemodel":{"p":0.01,"r":0.1,"1-h":0.7,"1-k":0.001},"rate":{"rate":250000,"packetoverhead":0,"cellsize":0,"celloverhead":0},"ecn":false,"gap":0}}]

@@ -1,0 +1,22 @@
+{
+  "_derivation": {
+    "estop_events": "One engaged/rearmed pair at t_start+1 s and +2 s, during warm-up, so it is outside the measured window. zenoh_events is empty.",
+    "link_quality": "2 Hz for both sides with constant rtt_p50_ms=200.0.",
+    "readback": "condition.json embeds the recorded tc -j qdisc show sample from harness/tests/fixtures/tc/netem_delay_loss_rate.json for both sides.",
+    "science": "1 Hz, seq 101-130 all delivered; seq 115 has crc_ok=false, so science_crc_fail=1 and science_delivery=1.0.",
+    "telemetry": "10 Hz, seq 1-300 sent in the window; every seq divisible by 10 was dropped, so 270/300 = 0.9 delivered.",
+    "teleop": "20 Hz from t_warm to t_end (seq 101-700, 600 sent). Dropped 18: contiguous 251-260 and 110,150,210,350,420,500,550,610; 582 delivered = 0.97. Warm-up seq 1-40 (5 s latency) and 5 sends after t_end are outside the window. 5 duplicate receipts (101,200,300,400,600) and 3 never-sent seqs (9001-9003) are ignored. The 10 sends in the final second (691-700) arrive after t_end but inside the 2.2 s grace and count as delivered. Latencies repeat (100,110,120,130,140) ms; the final 10 have 550-1000 ms, still below the p95 position. Strictly increasing seq order is the delivery order used for the latency pattern.",
+    "video": "15 fps, frames 0-448 at 1/15 s. Frames 200-205 are missing, and frames 206-209 stay non-displayable until keyframe 210. The only stall is the gap from displayable frame 199 to 210: 11 frame intervals, so stall time = 10 * T = 0.6666667 s, stall_pct = 100 * 0.6666667 / 30 = 2.2222%. 439 displayable frames over 30 s gives 14.6333 fps; one stall in 0.5 min gives 2.0 stalls/min.",
+    "window": "t_start=1700000000000000000, t_warm=1700000005000000000, t_end=1700000035000000000 (30 s measured), grace=2200000000 ns."
+  },
+  "rtt_p50_ms": 200.0,
+  "science_crc_fail": 1,
+  "science_delivery": 1.0,
+  "telemetry_delivery": 0.9,
+  "teleop_delivery": 0.97,
+  "teleop_p50_ms": 120.0,
+  "teleop_p95_ms": 140.0,
+  "video_displayable_fps": 14.633333333333333,
+  "video_stall_pct": 2.222222221111111,
+  "video_stalls_per_min": 2.0
+}
