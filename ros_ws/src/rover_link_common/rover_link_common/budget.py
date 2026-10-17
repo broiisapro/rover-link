@@ -105,6 +105,15 @@ def load_budget(profile: str) -> BudgetConfig:
     )
 
 
+_RESERVE_PRIORITY = (
+    TopicClass.ESTOP,
+    TopicClass.TELEOP,
+    TopicClass.LINK,
+    TopicClass.TELEMETRY,
+    TopicClass.SCIENCE,
+)
+
+
 def allocate(capacity_kbps: float, cfg: BudgetConfig) -> dict[TopicClass, float]:
     """Split a measured capacity among the classes (FR-1.9).
 
@@ -114,7 +123,33 @@ def allocate(capacity_kbps: float, cfg: BudgetConfig) -> dict[TopicClass, float]
     below the sum of reserves, lower classes are cut to zero in reverse
     priority order; estop and teleop are never cut.
     """
-    raise NotImplementedError
+    capacity = max(0.0, float(capacity_kbps))
+    allocation: dict[TopicClass, float] = {cls: 0.0 for cls in TopicClass}
+
+    remaining = capacity
+    reserves_met = True
+    for cls in _RESERVE_PRIORITY:
+        entry = cfg.classes.get(cls)
+        if entry is None:
+            continue
+        want = min(float(entry.reserve_kbps), float(entry.max_kbps))
+        granted = min(want, remaining)
+        allocation[cls] = granted
+        remaining -= granted
+        if granted < want:
+            reserves_met = False
+
+    # Video takes whatever is left once every reserve is met. It is kept off
+    # entirely while reserves are still being starved, and when the leftover
+    # cannot cover its minimum: a sub-minimum stream is not worth the bytes.
+    video = cfg.classes.get(TopicClass.VIDEO)
+    if video is not None and reserves_met and remaining >= cfg.video_min_kbps:
+        allocation[TopicClass.VIDEO] = min(
+            remaining,
+            float(cfg.video_max_kbps),
+            float(video.max_kbps),
+        )
+    return allocation
 
 
 class ClassRateLimiter:
@@ -129,11 +164,39 @@ class ClassRateLimiter:
         self.rate_kbps = float(rate_kbps)
         self.burst_bytes = int(burst_bytes)
         self.clock = clock
+        self._tokens = float(max(0, self.burst_bytes))
+        self._last_s = clock()
+
+    def _refill(self) -> None:
+        now = self.clock()
+        elapsed = now - self._last_s
+        self._last_s = now
+        if elapsed <= 0:
+            return
+        if self.rate_kbps <= 0:
+            self._tokens = float(max(0, self.burst_bytes))
+            return
+        refill = elapsed * self.rate_kbps * 1000.0 / 8.0
+        self._tokens = min(float(max(0, self.burst_bytes)), self._tokens + refill)
 
     def try_consume(self, nbytes: int) -> bool:
         """True if nbytes can be sent now, consuming them from the bucket."""
-        raise NotImplementedError
+        size = int(nbytes)
+        if size <= 0:
+            return True
+        if self.rate_kbps <= 0:
+            return True
+        if size > self.burst_bytes:
+            return False
+        self._refill()
+        if self._tokens < size:
+            return False
+        self._tokens -= size
+        return True
 
     def set_rate(self, rate_kbps: float) -> None:
         """Change the refill rate without discarding the current tokens."""
-        raise NotImplementedError
+        self._refill()
+        self.rate_kbps = float(rate_kbps)
+        if self.rate_kbps <= 0:
+            self._tokens = float(max(0, self.burst_bytes))

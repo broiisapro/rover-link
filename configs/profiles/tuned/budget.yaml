@@ -1,24 +1,31 @@
-# Tuned profile: the bandwidth budget is active. The numbers below are
-# placeholder, tuned in Epic 03.
+# Tuned profile: the bandwidth budget is active (FR-1.9).
+#
+# Reserves are sized from serialized message rates plus transport headroom:
+#   estop     heartbeat 20 B at 10 Hz (about 5.6 kbit/s on the wire)   -> 10
+#   teleop    command 28 B at 20 Hz (about 13 kbit/s on the wire)      -> 20
+#   link      probes+echoes 10 Hz each way, quality/reports at 2 Hz    -> 25
+#   telemetry rover state 60 B at 10 Hz (about 10 kbit/s on the wire)  -> 15
+#   science   32796 B at 1 Hz = 262.4 kbit/s payload + framing         -> 275
+# Video takes the remainder after every reserve is met, clamped to its
+# configured minimum and maximum.
 enabled: true
 
-# Class reserves and caps. Placeholder numbers, tuned in Epic 03.
 classes:
   estop:
+    reserve_kbps: 10.0
+    max_kbps: 50.0
+  teleop:
     reserve_kbps: 20.0
     max_kbps: 100.0
-  teleop:
-    reserve_kbps: 100.0
-    max_kbps: 500.0
   link:
-    reserve_kbps: 50.0
-    max_kbps: 300.0
+    reserve_kbps: 25.0
+    max_kbps: 200.0
   telemetry:
-    reserve_kbps: 100.0
-    max_kbps: 500.0
+    reserve_kbps: 15.0
+    max_kbps: 100.0
   science:
-    reserve_kbps: 100.0
-    max_kbps: 1000.0
+    reserve_kbps: 275.0
+    max_kbps: 600.0
   video:
     reserve_kbps: 150.0
     max_kbps: 2500.0
@@ -27,7 +34,10 @@ video_min_kbps: 150.0
 video_max_kbps: 2500.0
 
 # Telemetry downsampling tiers as (min_alloc_kbps, hz), highest tier first.
+# Allocation is the telemetry budget from the allocator: 15 kbit/s covers the
+# full 10 Hz state rate; below 15 the link is scarce enough to thin it, and
+# below 5 it drops to the housekeeping rate.
 telemetry_tiers:
-  - [400.0, 10.0]
-  - [150.0, 5.0]
+  - [15.0, 10.0]
+  - [5.0, 5.0]
   - [0.0, 2.0]
