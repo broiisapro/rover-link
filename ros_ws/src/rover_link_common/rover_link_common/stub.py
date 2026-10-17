@@ -91,4 +91,8 @@ def run_stub(package: str, executable: str) -> None:
         pass
     finally:
         node.destroy_node()
-        rclpy.try_shutdown()
+        try:
+            rclpy.try_shutdown()
+        except RuntimeError:
+            if rclpy.ok():
+                raise
