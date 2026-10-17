@@ -1,0 +1,105 @@
+"""End-to-end sweep cell on the real stack (FR-1.14 / FR-1.18).
+
+One short cell through ``run-condition`` must produce the full K26 layout
+(condition metadata, both sides' event streams, readable MCAP bags in both
+containers, readback for both sides) and leave no stack running. The
+measurement window is 8 s so the whole test stays well inside the 3 minute
+budget for Docker-backed tests.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from mcap.reader import make_reader
+from rover_link_harness import sweep
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CONDITION_ID = "smoke_d100"
+
+MATRIX = """\
+# Temporary one-cell matrix for the sweep smoke test.
+duration_s: 8
+warmup_s: 5
+conditions:
+  - id: smoke_d100
+    loss_pct: 0
+    delay_ms: 100
+    rate_kbit: 2000
+profiles: [tuned]
+"""
+
+
+def _bag_messages(bag_dir: Path) -> tuple[int, set[str]]:
+    mcap_files = sorted(bag_dir.glob("*.mcap"))
+    assert mcap_files, f"no .mcap file in {bag_dir}"
+    total = 0
+    topics: set[str] = set()
+    for path in mcap_files:
+        with open(path, "rb") as handle:
+            reader = make_reader(handle)
+            for _schema, channel, _message in reader.iter_messages():
+                total += 1
+                topics.add(channel.topic)
+    return total, topics
+
+
+def _non_empty_files(directory: Path) -> list[Path]:
+    return [path for path in directory.iterdir() if path.is_file() and path.stat().st_size > 0]
+
+
+@pytest.mark.docker
+def test_run_condition_produces_full_cell(stack, tmp_path):
+    matrix = tmp_path / "matrix.yaml"
+    matrix.write_text(MATRIX, encoding="utf-8")
+    out = tmp_path / "out"
+
+    code = sweep.main(
+        action="run-condition",
+        repo_root=REPO_ROOT,
+        env=stack.env,
+        matrix=str(matrix),
+        condition=CONDITION_ID,
+        profile="tuned",
+        out=str(out),
+        rep=1,
+    )
+    assert code == 0
+
+    cell = out / CONDITION_ID / "tuned" / "rep01"
+    for name in ("condition.json", "host_stats.json", "done.marker"):
+        assert (cell / name).is_file(), f"missing {name}"
+    for name in ("rover", "base", "bag_rover", "bag_base"):
+        assert (cell / name).is_dir(), f"missing {name}/"
+
+    condition = json.loads((cell / "condition.json").read_text())
+    assert condition["condition_id"] == CONDITION_ID
+    assert condition["profile"] == "tuned"
+    assert condition["rep"] == 1
+    assert condition["backend"] == "netem"
+    assert condition["params"]["delay_ms"] == 100
+    assert condition["params"]["rate_kbit"] == 2000
+    assert condition["readback"]["rover"]
+    assert condition["readback"]["base"]
+    assert any(entry.get("kind") == "netem" for entry in condition["readback"]["rover"])
+    assert any(entry.get("kind") == "netem" for entry in condition["readback"]["base"])
+    assert condition["t_warm_ns"] - condition["t_start_ns"] == 5_000_000_000
+    assert condition["t_end_ns"] - condition["t_warm_ns"] == 8_000_000_000
+
+    host_stats = json.loads((cell / "host_stats.json").read_text())
+    assert host_stats["load_avg_samples"]
+    assert host_stats["t_start_ns"] == condition["t_start_ns"]
+    assert host_stats["t_end_ns"] == condition["t_end_ns"]
+
+    for side in ("rover", "base"):
+        assert _non_empty_files(cell / side), f"no non-empty stream under {side}/"
+        assert any(path.suffix == ".jsonl" for path in _non_empty_files(cell / side))
+        total, topics = _bag_messages(cell / f"bag_{side}")
+        assert total > 0, f"bag_{side} has no messages"
+        assert any(topic.startswith("/rl/") for topic in topics), topics
+
+    remaining = stack.compose("ps", "-q", timeout=30.0)
+    assert remaining.returncode == 0, remaining.stderr
+    assert remaining.stdout.strip() == "", f"stack left running: {remaining.stdout}"
