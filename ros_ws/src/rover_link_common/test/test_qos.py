@@ -1,0 +1,83 @@
+"""QoS matrix compatibility and the single-construction-point rule."""
+
+from pathlib import Path
+
+import rclpy.qos
+from rover_link_common import topics
+from rover_link_common.classes import TopicClass
+from rover_link_common.qos import profile_for
+
+PROFILES = ("baseline", "tuned")
+
+
+def _deadline_ok(pub_ns: int, sub_ns: int) -> bool:
+    if sub_ns == 0:
+        return True
+    if pub_ns == 0:
+        return False
+    return sub_ns >= pub_ns
+
+
+def _problems(pub: rclpy.qos.QoSProfile, sub: rclpy.qos.QoSProfile, where: str) -> list[str]:
+    problems = []
+    if (
+        sub.reliability == rclpy.qos.ReliabilityPolicy.RELIABLE
+        and pub.reliability == rclpy.qos.ReliabilityPolicy.BEST_EFFORT
+    ):
+        problems.append(f"{where}: RELIABLE subscription paired with BEST_EFFORT publisher")
+    if (
+        sub.durability == rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL
+        and pub.durability != rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL
+    ):
+        problems.append(
+            f"{where}: TRANSIENT_LOCAL subscription paired with non-TRANSIENT_LOCAL publisher"
+        )
+    if not _deadline_ok(pub.deadline.nanoseconds, sub.deadline.nanoseconds):
+        problems.append(
+            f"{where}: subscriber deadline {sub.deadline.nanoseconds} ns shorter than "
+            f"publisher deadline {pub.deadline.nanoseconds} ns"
+        )
+    return problems
+
+
+def test_qos_matrix_compatible():
+    specs = topics.load()
+    assert len(specs) == 17
+
+    for profile in PROFILES:
+        for spec in specs:
+            pub = profile_for(spec.cls, profile, spec.name)
+            sub = profile_for(spec.cls, profile, spec.name)
+            problems = _problems(pub, sub, f"{profile}/{spec.name}")
+            assert not problems, "; ".join(problems)
+
+        for cls in TopicClass:
+            qos_profile = profile_for(cls, profile)
+            assert isinstance(qos_profile, rclpy.qos.QoSProfile)
+
+
+def test_tuned_override_wins_over_class():
+    estop_class = profile_for(TopicClass.ESTOP, "tuned")
+    assert estop_class.reliability == rclpy.qos.ReliabilityPolicy.RELIABLE
+    assert estop_class.durability == rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL
+
+    heartbeat = profile_for(TopicClass.ESTOP, "tuned", "/rl/estop/heartbeat")
+    assert heartbeat.reliability == rclpy.qos.ReliabilityPolicy.BEST_EFFORT
+    assert heartbeat.durability == rclpy.qos.DurabilityPolicy.VOLATILE
+
+    estop_cmd = profile_for(TopicClass.ESTOP, "tuned", "/rl/estop/cmd")
+    assert estop_cmd.reliability == rclpy.qos.ReliabilityPolicy.RELIABLE
+    assert estop_cmd.durability == rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL
+
+
+def test_no_inline_qosprofile():
+    src_dir = Path(__file__).resolve().parents[2]
+    assert src_dir.name == "src", f"unexpected source root {src_dir}"
+
+    offenders = []
+    for path in sorted(src_dir.rglob("*.py")):
+        if "rover_link_common" in path.parts:
+            continue
+        if "QoSProfile(" in path.read_text(encoding="utf-8"):
+            offenders.append(str(path))
+    assert not offenders, f"QoSProfile constructed outside rover_link_common: {offenders}"
