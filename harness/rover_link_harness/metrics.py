@@ -1,4 +1,5 @@
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -216,7 +217,9 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
 
     Latency values are NaN when delivery is below 0.05; gates treat NaN as FAIL.
     Missing streams yield NaN (or 0 for the integer counters) instead of an
-    error, ``readback_ok`` requires a matching ``tc -j`` readback for both
+    error, and non-finite samples are skipped when aggregating the RTT and
+    bitrate means (the link monitor logs NaN while it has no probe estimate).
+    ``readback_ok`` requires a matching ``tc -j`` readback for both
     sides, ``bag_ok`` requires both bags to be readable with a non-empty
     ``/rl/rover/state`` and ``/rl/link/quality/rover``, and ``contended`` is
     ``load_avg_max > 8`` from ``host_stats.json`` (decision K26).
@@ -246,6 +249,7 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
     rtt_samples = [
         float(record["rtt_p50_ms"]) for record in window(link_quality, t_lo_ns, t_hi_ns, key="t_ns")
     ]
+    rtt_samples = [value for value in rtt_samples if math.isfinite(value)]
     bitrate_samples = [
         float(record["bitrate_kbps"]) for record in window(bitrate, t_lo_ns, t_hi_ns, key="t_ns")
     ]
@@ -253,6 +257,7 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
         bitrate_samples = [
             float(record["bitrate_kbps"]) for record in window(video_tx, t_lo_ns, t_hi_ns)
         ]
+    bitrate_samples = [value for value in bitrate_samples if math.isfinite(value)]
     crc_fail = sum(1 for record in window(science_rx, t_lo_ns, t_hi_ns) if not record["crc_ok"])
 
     return SummaryRow(
