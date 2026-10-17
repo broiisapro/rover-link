@@ -16,10 +16,11 @@ Every transition appends ``(event, t_ns)`` to an internal list that
 :meth:`drain_events` returns and clears, ready to be written to
 ``estop_events.jsonl``.
 
-The watchdog does not engage before the first heartbeat has ever arrived,
-so a stack that never had a link does not log spurious failsafe trips at
-startup; the rover starts stationary, and commands only make it move once
-the heartbeat path works.
+Silence is measured from ``start_ns`` until the first heartbeat arrives, so
+a rover that never hears a heartbeat engages the failsafe after the timeout:
+it must never apply commands while the heartbeat path is dead. A stack start
+can therefore log a brief ``failsafe_engaged`` before the first heartbeat;
+it re-arms one second later and the measurement warm-up window excludes it.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ class Watchdog:
     timeout_ns: int = 500_000_000
     rearm_ns: int = 1_000_000_000
     auto_rearm: bool = True
+    start_ns: int = 0
     state: int = ARMED
     last_heartbeat_ns: int = 0
     healthy_since_ns: int | None = None
@@ -82,9 +84,10 @@ class Watchdog:
 
     def update(self, now_ns: int) -> None:
         """Per-tick link evaluation; engages the failsafe on silence."""
-        if not self.seen_heartbeat or self.state != ARMED:
+        if self.state != ARMED:
             return
-        if now_ns - self.last_heartbeat_ns > self.timeout_ns:
+        reference = self.last_heartbeat_ns if self.seen_heartbeat else self.start_ns
+        if now_ns - reference > self.timeout_ns:
             self.state = LINK_LOSS
             self.healthy_since_ns = None
             self._events.append((FAILSAFE_ENGAGED, now_ns))
