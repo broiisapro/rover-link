@@ -1,0 +1,222 @@
+"""Stack-control tests: canonical invocation, up/down/status with a fake runner."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+from rover_link_harness import compose as compose_module
+from rover_link_harness.compose import Compose, ComposeError
+
+
+def _completed(argv, returncode=0, stdout="", stderr=""):
+    return subprocess.CompletedProcess(list(argv), returncode, stdout=stdout, stderr=stderr)
+
+
+class FakeRunner:
+    def __init__(
+        self,
+        *,
+        docker_ok: bool = True,
+        ready_ok: dict[str, bool] | None = None,
+        ps_output: str = "",
+        qdisc: dict[str, str] | None = None,
+        stop_interrupt: bool = False,
+        stop_ok: bool = True,
+        down_ok: bool = True,
+    ) -> None:
+        self.calls: list[tuple[list[str], dict[str, str] | None]] = []
+        self.docker_ok = docker_ok
+        self.ready_ok = ready_ok or {"rover": True, "base": True}
+        self.ps_output = ps_output
+        self.qdisc = qdisc or {}
+        self.stop_interrupt = stop_interrupt
+        self.stop_ok = stop_ok
+        self.down_ok = down_ok
+
+    def __call__(self, cmd, env=None):
+        commands = list(cmd)
+        self.calls.append((commands, dict(env) if env is not None else None))
+        if commands[:2] == ["docker", "info"]:
+            if self.docker_ok:
+                return _completed(commands)
+            return _completed(commands, returncode=1, stderr="Cannot connect to the Docker daemon")
+        assert commands[:3] == ["docker", "compose", "--project-directory"], commands
+        args = commands[6:]
+        if args[:2] == ["up", "-d"]:
+            return _completed(commands, returncode=0)
+        if args[:3] == ["exec", "-T", "rover"] or args[:3] == ["exec", "-T", "base"]:
+            side = args[2]
+            inner = args[3:]
+            if inner[:1] == ["/opt/rl/ready.sh"]:
+                if self.ready_ok.get(side, True):
+                    return _completed(commands, stdout="READY: 9/9 topics\n")
+                return _completed(commands, returncode=1, stdout="NOT READY: missing: /rl/x\n")
+            if inner[:2] == ["tc", "qdisc"]:
+                return _completed(commands, stdout=self.qdisc.get(side, ""))
+            return _completed(commands)
+        if args[:3] == ["stop", "-t", "15"]:
+            if self.stop_interrupt:
+                raise KeyboardInterrupt
+            if self.stop_ok:
+                return _completed(commands)
+            return _completed(commands, returncode=1, stderr="stop failed")
+        if args[:2] == ["down", "-v"]:
+            if not self.down_ok:
+                return _completed(commands, returncode=1, stderr="down failed")
+            return _completed(commands)
+        if args[:2] == ["ps", "--format"]:
+            return _completed(commands, stdout=self.ps_output)
+        raise AssertionError(f"unexpected command: {commands}")
+
+    def compose_args(self, index: int = -1) -> list[str]:
+        return self.calls[index][0][6:]
+
+    def subcommands(self) -> list[list[str]]:
+        return [commands[6:] for commands, _ in self.calls if len(commands) > 6]
+
+
+@pytest.fixture
+def repo_root(tmp_path: Path) -> Path:
+    (tmp_path / "docker").mkdir()
+    (tmp_path / "docker" / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_canonical_invocation(repo_root, tmp_path):
+    runner = FakeRunner()
+    compose = Compose(run=runner, repo_root=repo_root, env={"COMPOSE_PROJECT_NAME": "rl-test"})
+    compose.run_compose("up", "-d")
+    commands, env = runner.calls[0]
+    assert commands == [
+        "docker",
+        "compose",
+        "--project-directory",
+        str(repo_root),
+        "-f",
+        str(repo_root / "docker" / "compose.yaml"),
+        "up",
+        "-d",
+    ]
+    assert env["COMPOSE_PROJECT_NAME"] == "rl-test"
+
+
+def test_exec_in_uses_t_flag(repo_root):
+    runner = FakeRunner()
+    compose = Compose(run=runner, repo_root=repo_root)
+    compose.exec_in("rover", ["getent", "hosts", "base"])
+    assert runner.compose_args() == ["exec", "-T", "rover", "getent", "hosts", "base"]
+
+
+def test_up_exports_profile_and_run_dir(repo_root, capsys):
+    runner = FakeRunner()
+    compose = Compose(run=runner, repo_root=repo_root)
+    compose.up(profile="tuned", run_dir="/runs/cellx")
+    up_env = runner.calls[1][1]
+    assert up_env["RL_PROFILE"] == "tuned"
+    assert up_env["RL_RUN_DIR"] == "/runs/cellx"
+    execs = runner.subcommands()
+    assert ["exec", "-T", "rover", "/opt/rl/ready.sh", "--timeout", "60"] in execs
+    assert ["exec", "-T", "base", "/opt/rl/ready.sh", "--timeout", "60"] in execs
+    assert capsys.readouterr().out == "STACK UP: profile=tuned run_dir=/runs/cellx\n"
+
+
+def test_up_defaults_run_dir(repo_root):
+    runner = FakeRunner()
+    Compose(run=runner, repo_root=repo_root).up()
+    up_env = runner.calls[1][1]
+    assert up_env["RL_RUN_DIR"] == "/runs/dev"
+
+
+def test_up_rejects_unknown_profile(repo_root):
+    compose = Compose(run=FakeRunner(), repo_root=repo_root)
+    with pytest.raises(ComposeError):
+        compose.up(profile="fast")
+
+
+def test_up_ready_failure_downs_the_stack(repo_root):
+    runner = FakeRunner(ready_ok={"rover": True, "base": False})
+    compose = Compose(run=runner, repo_root=repo_root)
+    with pytest.raises(ComposeError) as excinfo:
+        compose.up(profile="baseline")
+    assert "stack not ready on base" in str(excinfo.value)
+    assert ["stop", "-t", "15"] in runner.subcommands()
+    assert ["down", "-v", "--remove-orphans"] in runner.subcommands()
+
+
+def test_up_requires_docker(repo_root):
+    compose = Compose(run=FakeRunner(docker_ok=False), repo_root=repo_root)
+    with pytest.raises(ComposeError) as excinfo:
+        compose.up()
+    assert "docker is not available" in str(excinfo.value)
+
+
+def test_down_is_sigint_safe(repo_root, capsys):
+    runner = FakeRunner(stop_interrupt=True)
+    compose = Compose(run=runner, repo_root=repo_root)
+    compose.down()
+    order = [args[0] for args in runner.subcommands()]
+    assert order == ["stop", "down"]
+    assert capsys.readouterr().out == "STACK DOWN\n"
+
+
+def test_down_still_removes_after_stop_error(repo_root, capsys):
+    runner = FakeRunner(stop_ok=False)
+    compose = Compose(run=runner, repo_root=repo_root)
+    compose.down()
+    captured = capsys.readouterr()
+    assert captured.out == "STACK DOWN\n"
+    assert "compose stop failed" in captured.err
+    assert ["down", "-v", "--remove-orphans"] in runner.subcommands()
+
+
+def test_status_shows_qdisc_both_sides(repo_root, capsys):
+    netem = "qdisc netem 8001: root refcnt 2 limit 20 delay 100.0ms loss 1%"
+    runner = FakeRunner(
+        ps_output="rover running\nbase running\n",
+        qdisc={"rover": f"{netem}\n", "base": f"{netem}\n"},
+    )
+    code = Compose(run=runner, repo_root=repo_root).status()
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "STACK STATUS: running" in out
+    assert f"rover qdisc: {netem}" in out
+    assert f"base qdisc: {netem}" in out
+
+
+def test_status_stopped_skips_exec(repo_root, capsys):
+    runner = FakeRunner(ps_output="")
+    code = Compose(run=runner, repo_root=repo_root).status()
+    out = capsys.readouterr().out
+    assert code == 0
+    assert out == "STACK STATUS: stopped\n"
+    assert all(args[0] != "exec" for args in runner.subcommands())
+
+
+def test_status_reports_no_qdisc(repo_root, capsys):
+    runner = FakeRunner(
+        ps_output="rover running\nbase running\n",
+        qdisc={"rover": "qdisc noqueue 0: dev lo root refcnt 2\n", "base": ""},
+    )
+    Compose(run=runner, repo_root=repo_root).status()
+    out = capsys.readouterr().out
+    assert "rover qdisc: none" in out
+    assert "base qdisc: none" in out
+
+
+def test_missing_repo_root(tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(ComposeError) as excinfo:
+        Compose(run=FakeRunner(), repo_root=None, start=empty)
+    assert "no docker/compose.yaml" in str(excinfo.value)
+
+
+def test_main_dispatch(repo_root, capsys):
+    runner = FakeRunner(ps_output="")
+    assert compose_module.main(action="up", run=runner, repo_root=repo_root) == 0
+    assert compose_module.main(action="down", run=runner, repo_root=repo_root) == 0
+    assert compose_module.main(action="status", run=runner, repo_root=repo_root) == 0
+    with pytest.raises(ComposeError):
+        compose_module.main(action="sideways", run=runner, repo_root=repo_root)
