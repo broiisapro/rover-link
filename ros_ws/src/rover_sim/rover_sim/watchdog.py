@@ -1,1 +1,97 @@
-"""Failsafe watchdog placeholder, owned by the rover-sim workstream."""
+"""Link-loss failsafe watchdog (FR-1.7, rover side).
+
+A pure state machine driven by ``(now_ns, event)`` calls so unit tests use a
+fake clock. States match the ``RoverState`` constants:
+
+- ``ARMED``: the link is healthy and commanded velocity is applied.
+- ``LINK_LOSS``: no heartbeat for more than the timeout; commanded velocity
+  must be zero. Re-arms after a full re-arm window of continuous healthy
+  heartbeats when auto re-arm is on, or only through :meth:`rearm` when it
+  is off.
+- ``OPERATOR``: an explicit ``EStop(engaged=true)`` arrived. It wins over
+  every other state and is never auto-cleared; only ``EStop(engaged=false)``
+  leaves it.
+
+Every transition appends ``(event, t_ns)`` to an internal list that
+:meth:`drain_events` returns and clears, ready to be written to
+``estop_events.jsonl``.
+
+The watchdog does not engage before the first heartbeat has ever arrived,
+so a stack that never had a link does not log spurious failsafe trips at
+startup; the rover starts stationary, and commands only make it move once
+the heartbeat path works.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+ARMED = 0
+LINK_LOSS = 1
+OPERATOR = 2
+
+FAILSAFE_ENGAGED = "failsafe_engaged"
+FAILSAFE_REARMED = "failsafe_rearmed"
+OPERATOR_ESTOP = "operator_estop"
+OPERATOR_CLEAR = "operator_clear"
+
+
+@dataclass
+class Watchdog:
+    """The failsafe state machine. All time arguments are wall-clock ns."""
+
+    timeout_ns: int = 500_000_000
+    rearm_ns: int = 1_000_000_000
+    auto_rearm: bool = True
+    state: int = ARMED
+    last_heartbeat_ns: int = 0
+    healthy_since_ns: int | None = None
+    seen_heartbeat: bool = False
+    _events: list[tuple[str, int]] = field(default_factory=list)
+
+    def drain_events(self) -> list[tuple[str, int]]:
+        """Return the pending events and clear the queue."""
+        events, self._events = self._events, []
+        return events
+
+    def on_heartbeat(self, now_ns: int) -> None:
+        """Record a heartbeat; re-arm if the healthy window is complete."""
+        continuous = self.seen_heartbeat and now_ns - self.last_heartbeat_ns <= self.timeout_ns
+        self.seen_heartbeat = True
+        self.last_heartbeat_ns = now_ns
+        if self.state != LINK_LOSS or not self.auto_rearm:
+            return
+        if not continuous or self.healthy_since_ns is None:
+            self.healthy_since_ns = now_ns
+        if now_ns - self.healthy_since_ns >= self.rearm_ns:
+            self.state = ARMED
+            self.healthy_since_ns = None
+            self._events.append((FAILSAFE_REARMED, now_ns))
+
+    def on_estop(self, now_ns: int, engaged: bool) -> None:
+        """Apply an explicit operator e-stop command."""
+        if engaged:
+            if self.state != OPERATOR:
+                self.state = OPERATOR
+                self.healthy_since_ns = None
+                self._events.append((OPERATOR_ESTOP, now_ns))
+        elif self.state == OPERATOR:
+            self.state = ARMED
+            self.healthy_since_ns = None
+            self._events.append((OPERATOR_CLEAR, now_ns))
+
+    def update(self, now_ns: int) -> None:
+        """Per-tick link evaluation; engages the failsafe on silence."""
+        if not self.seen_heartbeat or self.state != ARMED:
+            return
+        if now_ns - self.last_heartbeat_ns > self.timeout_ns:
+            self.state = LINK_LOSS
+            self.healthy_since_ns = None
+            self._events.append((FAILSAFE_ENGAGED, now_ns))
+
+    def rearm(self, now_ns: int) -> None:
+        """Explicit re-arm for the auto-rearm-off configuration."""
+        if self.state == LINK_LOSS:
+            self.state = ARMED
+            self.healthy_since_ns = None
+            self._events.append((FAILSAFE_REARMED, now_ns))
