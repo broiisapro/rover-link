@@ -92,7 +92,17 @@ def test_most_frames_displayable_on_clean_link(stack):
 
 @pytest.mark.docker
 def test_bitrate_command_changes_frame_bytes_rate(stack):
-    """A low BitrateCommand lowers the measured frame byte rate within 5 s."""
+    """A low BitrateCommand lowers the measured frame byte rate within 5 s.
+
+    The governor republishes its ABR target once per second (the readiness
+    contract expects the topic to keep flowing), which would overwrite a
+    manual command within a second. The governor is stopped first so this
+    test observes the encoder's own live bitrate control; nothing else in
+    the stack depends on it.
+    """
+    stack.exec("rover", "pkill", "-f", "governor_node", timeout=30.0)
+    time.sleep(1.0)
+
     video_tx = stack.run_dir / "rover" / "video_tx.jsonl"
     records = _wait_for_records(video_tx, 90)
     assert len(records) >= 90, f"only {len(records)} video_tx records"
