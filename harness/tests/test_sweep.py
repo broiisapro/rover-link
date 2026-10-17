@@ -1,0 +1,471 @@
+"""Sweep-runner tests: matrix expansion, timing, layout, resume, failures."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+from rover_link_harness import sweep
+from rover_link_harness.compose import Compose
+from rover_link_harness.impair.base import ImpairError
+from rover_link_harness.schemas import ConditionParams, GEParams, Readback
+from rover_link_harness.sweep import (
+    CellContext,
+    CellSpec,
+    HostStatsCollector,
+    expand_cells,
+    load_matrix,
+    run_cell,
+    run_cells,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+QUICK = REPO_ROOT / "configs" / "sweeps" / "quick.yaml"
+FULL = REPO_ROOT / "configs" / "sweeps" / "full.yaml"
+
+
+def _completed(argv, returncode=0, stdout="", stderr=""):
+    return subprocess.CompletedProcess(list(argv), returncode, stdout=stdout, stderr=stderr)
+
+
+class FakeClock:
+    def __init__(self, start: int = 1_700_000_000_000_000_000) -> None:
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def now_ns(self) -> int:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += int(seconds * 1e9)
+
+    def run_id(self) -> str:
+        return "test-run"
+
+
+class FakeBackend:
+    name = "netem"
+
+    def __init__(self, fail_losses: set[float] | None = None) -> None:
+        self.applied: list[ConditionParams] = []
+        self.cleared = 0
+        self.fail_losses = fail_losses or set()
+
+    def probe(self):
+        raise NotImplementedError
+
+    def apply(self, cond: ConditionParams) -> Readback:
+        if cond.loss_pct in self.fail_losses:
+            raise ImpairError("backend refused the condition")
+        self.applied.append(cond)
+        return Readback(
+            rover=[{"kind": "netem", "options": {"limit": 17}}],
+            base=[{"kind": "netem", "options": {"limit": 17}}],
+            ok=True,
+        )
+
+    def clear(self) -> None:
+        self.cleared += 1
+
+    def interface(self, side: str) -> str:
+        return "eth0"
+
+
+class FakeCollector:
+    def __init__(self) -> None:
+        self.started = 0
+        self.stopped = 0
+        self.finished: tuple[int, int] | None = None
+
+    def start(self) -> None:
+        self.started += 1
+
+    def stop(self) -> None:
+        self.stopped += 1
+
+    def finish(self, t_start_ns: int, t_end_ns: int) -> dict:
+        self.finished = (t_start_ns, t_end_ns)
+        return {
+            "load_avg_max": 4.0,
+            "load_avg_samples": [4.0],
+            "docker_stats": [],
+            "t_start_ns": t_start_ns,
+            "t_end_ns": t_end_ns,
+        }
+
+
+class FakeRun:
+    """Answers compose/exec commands for a fake stack."""
+
+    def __init__(self, *, stubborn_bag: bool = False) -> None:
+        self.calls: list[tuple[list[str], dict | None]] = []
+        self.bag_running = False
+        self.stubborn_bag = stubborn_bag
+        self.killed = False
+
+    def __call__(self, cmd, env=None):
+        commands = list(cmd)
+        self.calls.append((commands, dict(env) if env is not None else None))
+        if commands == ["uptime"]:
+            return _completed(commands, stdout="14:28  up 5 days, load averages: 3.50 4.00 5.00\n")
+        if commands == ["docker", "info"]:
+            return _completed(commands)
+        if commands[:3] == ["docker", "image", "inspect"]:
+            return _completed(commands, stdout="sha256:image\n")
+        assert commands[:3] == ["docker", "compose", "--project-directory"], commands
+        args = commands[6:]
+        if args[:2] == ["up", "-d"] or args[:3] == ["down", "-v", "--remove-orphans"]:
+            return _completed(commands)
+        if args[:2] == ["stop", "-t"]:
+            return _completed(commands)
+        if args[:2] == ["stats", "--no-stream"]:
+            return _completed(
+                commands,
+                stdout=(
+                    '{"Name":"rl-agent-d-rover-1","CPUPerc":"12.50%",'
+                    '"MemUsage":"120.0MiB / 15.6GiB"}\n'
+                ),
+            )
+        if args[:3] == ["exec", "-d", "-T"]:
+            if args[4:6] == ["ros2", "bag"]:
+                self.bag_running = True
+                return _completed(commands)
+            raise AssertionError(f"unexpected detached exec: {commands}")
+        if args[:3] == ["exec", "-T", "rover"] or args[:3] == ["exec", "-T", "base"]:
+            inner = args[3:]
+            if inner[:2] == ["ss", "-tln"]:
+                return _completed(commands, stdout="LISTEN 0 4096 127.0.0.1:7447 0.0.0.0:*\n")
+            if inner[:1] == ["/opt/rl/ready.sh"]:
+                return _completed(commands, stdout="READY: 9/9 topics\n")
+            if inner[:2] == ["pgrep", "-f"]:
+                if self.bag_running and not self.stubborn_bag:
+                    return _completed(commands, stdout="123\n")
+                if self.stubborn_bag and not self.killed:
+                    return _completed(commands, stdout="123\n")
+                return _completed(commands, returncode=1)
+            if inner[:2] == ["pkill", "-INT"]:
+                self.bag_running = False
+                return _completed(commands)
+            if inner[:2] == ["pkill", "-KILL"]:
+                self.killed = True
+                return _completed(commands)
+            raise AssertionError(f"unexpected exec: {commands}")
+        raise AssertionError(f"unexpected command: {commands}")
+
+    def compose_args(self) -> list[list[str]]:
+        return [commands[6:] for commands, _ in self.calls if len(commands) > 6]
+
+    def called(self, fragment: str) -> bool:
+        needle = fragment.split()
+        for args in self.compose_args():
+            for index in range(len(args) - len(needle) + 1):
+                if args[index : index + len(needle)] == needle:
+                    return True
+        return False
+
+
+class ContextFactory:
+    def __init__(self, tmp_path: Path, *, fail_losses: set[float] | None = None, **run_kwargs):
+        self.repo = tmp_path / "repo"
+        (self.repo / "docker").mkdir(parents=True, exist_ok=True)
+        (self.repo / "docker" / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+        self.runner = FakeRun(**run_kwargs)
+        self.compose = Compose(
+            run=self.runner,
+            repo_root=self.repo,
+            env={"RL_IMAGE": "rover-link:test", "RL_SEED": "7"},
+        )
+        self.backend = FakeBackend(fail_losses)
+        self.clock = FakeClock()
+        self.collectors: list[FakeCollector] = []
+        self.out_root = tmp_path / "out"
+
+    def collector_factory(self) -> FakeCollector:
+        collector = FakeCollector()
+        self.collectors.append(collector)
+        return collector
+
+    def context(self) -> CellContext:
+        return CellContext(
+            compose=self.compose,
+            backend=self.backend,
+            runs_root=self.repo / "runs",
+            out_root=self.out_root,
+            run_id="test-run",
+            duration_s=30,
+            warmup_s=5.0,
+            seed=7,
+            git_sha="deadbeef",
+            image_id="sha256:image",
+            clock=self.clock,
+            collector_factory=self.collector_factory,
+        )
+
+
+def first_cell(matrix_path: Path, condition: str, profile: str, rep: int = 1) -> CellSpec:
+    matrix = load_matrix(matrix_path)
+    for cell in expand_cells(matrix, reps=rep):
+        if cell.condition_id == condition and cell.profile == profile and cell.rep == rep:
+            return cell
+    raise AssertionError("cell not found")
+
+
+def test_quick_matrix_expansion():
+    matrix = load_matrix(QUICK)
+    assert matrix.duration_s == 30
+    assert matrix.warmup_s == 5
+    assert [condition.id for condition in matrix.conditions] == [
+        "c00_clean_d50",
+        "c01_l5_d100",
+        "c02_l10_d100_r2000",
+        "c03_l20_d100_r2000",
+        "c04_l5_d100_r800",
+        "c05_l40_d300_r1000",
+    ]
+    cells = expand_cells(matrix, reps=2)
+    assert len(cells) == 24
+    assert cells[0].label() == "c00_clean_d50 baseline rep01"
+    assert cells[1].label() == "c00_clean_d50 baseline rep02"
+    assert cells[2].label() == "c00_clean_d50 tuned rep01"
+    assert cells[3].label() == "c00_clean_d50 tuned rep02"
+    assert cells[-1].label() == "c05_l40_d300_r1000 tuned rep02"
+    assert cells[1].relpath() == Path("c00_clean_d50/baseline/rep02")
+
+
+def test_full_matrix_is_deduplicated():
+    matrix = load_matrix(FULL)
+    assert matrix.duration_s == 60
+    ids = [condition.id for condition in matrix.conditions]
+    assert len(ids) == 17
+    assert len(set(ids)) == 17
+    assert "l20_d100_r2000" in ids
+    assert "l5_d100_r800" in ids
+    assert "l5_d100" in ids
+    cells = expand_cells(matrix, reps=3)
+    assert len(cells) == 17 * 2 * 3
+
+
+def test_full_matrix_bursty_conditions():
+    matrix = load_matrix(FULL)
+    bursty = {condition.id: condition for condition in matrix.conditions}
+    condition = bursty["ge10_b4_d100_r2000"]
+    assert condition.loss_model == "gemodel"
+    assert condition.ge == GEParams(p=0.0278, r=0.25, h=0.0, k=0.999)
+    params = condition.to_params()
+    assert params.loss_model == "gemodel"
+    assert params.ge.r == 0.25
+
+
+def test_matrix_rejects_duplicates_and_bad_conditions(tmp_path):
+    duplicate = tmp_path / "duplicate.yaml"
+    duplicate.write_text(
+        "duration_s: 5\nconditions:\n"
+        "  - {id: a, loss_pct: 0, delay_ms: 0}\n"
+        "  - {id: a, loss_pct: 0, delay_ms: 0}\n"
+        "profiles: [baseline]\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        load_matrix(duplicate)
+
+    gemodel_missing = tmp_path / "gemodel.yaml"
+    gemodel_missing.write_text(
+        "duration_s: 5\nconditions:\n"
+        "  - {id: a, loss_model: gemodel, loss_pct: 10, delay_ms: 0}\n"
+        "profiles: [baseline]\n",
+        encoding="utf-8",
+    )
+    matrix = load_matrix(gemodel_missing)
+    with pytest.raises(ValueError):
+        expand_cells(matrix)
+
+
+def test_cell_writes_layout_and_metadata(tmp_path):
+    factory = ContextFactory(tmp_path)
+    ctx = factory.context()
+    cell = first_cell(QUICK, "c03_l20_d100_r2000", "tuned")
+    ok, reason = run_cell(ctx, cell)
+    assert ok, reason
+
+    cell_dir = factory.out_root / cell.relpath()
+    assert (cell_dir / "done.marker").is_file()
+    condition = json.loads((cell_dir / "condition.json").read_text())
+    assert condition["condition_id"] == "c03_l20_d100_r2000"
+    assert condition["profile"] == "tuned"
+    assert condition["rep"] == 1
+    assert condition["params"]["loss_pct"] == 20.0
+    assert condition["params"]["rate_kbit"] == 2000
+    assert condition["backend"] == "netem"
+    assert condition["git_sha"] == "deadbeef"
+    assert condition["image_id"] == "sha256:image"
+    assert condition["seed"] == 7
+    assert condition["readback"]["rover"][0]["kind"] == "netem"
+    assert condition["t_warm_ns"] == condition["t_start_ns"] + 5_000_000_000
+    assert condition["t_end_ns"] == condition["t_warm_ns"] + 30_000_000_000
+
+    host_stats = json.loads((cell_dir / "host_stats.json").read_text())
+    assert set(host_stats) == {
+        "load_avg_max",
+        "load_avg_samples",
+        "docker_stats",
+        "t_start_ns",
+        "t_end_ns",
+    }
+    assert host_stats["t_start_ns"] == condition["t_start_ns"]
+    assert host_stats["t_end_ns"] == condition["t_end_ns"]
+    assert host_stats["load_avg_max"] == 4.0
+
+    run_cell_dir = factory.repo / "runs" / "test-run" / cell.relpath()
+    assert (run_cell_dir / "condition.json").is_file()
+    assert factory.backend.applied and factory.backend.cleared >= 1
+    assert factory.collectors[0].finished == (
+        condition["t_start_ns"],
+        condition["t_end_ns"],
+    )
+
+
+def test_cell_timing_and_bags(tmp_path):
+    factory = ContextFactory(tmp_path)
+    ctx = factory.context()
+    cell = first_cell(QUICK, "c05_l40_d300_r1000", "baseline")
+    ok, reason = run_cell(ctx, cell)
+    assert ok, reason
+    assert factory.clock.sleeps == [5, 30, 2.6]
+
+    assert factory.runner.called("exec -d -T rover ros2 bag record -s mcap")
+    assert factory.runner.called("exec -d -T base ros2 bag record -s mcap")
+    assert factory.runner.called(
+        "--regex /rl/.* -o /runs/test-run/c05_l40_d300_r1000/baseline/rep01/bag_rover"
+    )
+    assert factory.runner.called("exec -T rover pkill -INT -f")
+    assert factory.runner.called("exec -T base pkill -INT -f")
+
+
+def test_resume_skips_done_cells(tmp_path):
+    factory = ContextFactory(tmp_path)
+    ctx = factory.context()
+    matrix = load_matrix(QUICK)
+    cells = expand_cells(matrix, reps=1)[:4]
+    for cell in cells:
+        done_dir = factory.out_root / cell.relpath()
+        done_dir.mkdir(parents=True)
+        (done_dir / "done.marker").write_text("done\n", encoding="utf-8")
+
+    done = run_cells(ctx, cells, resume=True)
+    assert done == 4
+    assert factory.backend.applied == []
+    assert not factory.collectors
+
+
+def test_failing_cell_is_recorded_and_sweep_continues(tmp_path, capsys):
+    factory = ContextFactory(tmp_path, fail_losses={0.0})
+    ctx = factory.context()
+    matrix = load_matrix(QUICK)
+    cells = expand_cells(matrix, reps=1)[:4]
+
+    done = run_cells(ctx, cells)
+    assert done == 2
+    captured = capsys.readouterr()
+    assert "ERROR: cell c00_clean_d50 baseline rep01 failed" in captured.err
+
+    failed_dir = factory.out_root / cells[0].relpath()
+    assert not (failed_dir / "done.marker").exists()
+    assert (failed_dir / "host_stats.json").is_file()
+    assert (factory.out_root / cells[2].relpath() / "done.marker").is_file()
+
+
+def test_stop_bags_kills_after_timeout(tmp_path):
+    factory = ContextFactory(tmp_path, stubborn_bag=True)
+    ctx = factory.context()
+    cell = first_cell(QUICK, "c00_clean_d50", "baseline")
+    ok, reason = run_cell(ctx, cell)
+    assert ok, reason
+    assert factory.runner.called("exec -T rover pkill -KILL -f")
+
+
+def test_main_sweep_resume_prints_complete_line(tmp_path, capsys):
+    factory = ContextFactory(tmp_path)
+    matrix = load_matrix(QUICK)
+    for cell in expand_cells(matrix, reps=1):
+        done_dir = factory.out_root / cell.relpath()
+        done_dir.mkdir(parents=True)
+        (done_dir / "done.marker").write_text("done\n", encoding="utf-8")
+
+    code = sweep.main(
+        action="sweep",
+        run=factory.runner,
+        repo_root=factory.repo,
+        env=factory.compose.env,
+        clock=factory.clock,
+        backend=factory.backend,
+        collector_factory=factory.collector_factory,
+        git_sha="deadbeef",
+        image_id="sha256:image",
+        matrix=str(QUICK),
+        out=str(factory.out_root),
+        reps=1,
+        resume=True,
+    )
+    assert code == 0
+    assert capsys.readouterr().out.splitlines()[-1] == "SWEEP COMPLETE: 12/12 cells"
+
+
+def test_main_run_condition_selects_one_cell(tmp_path, capsys):
+    factory = ContextFactory(tmp_path)
+    code = sweep.main(
+        action="run-condition",
+        run=factory.runner,
+        repo_root=factory.repo,
+        env=factory.compose.env,
+        clock=factory.clock,
+        backend=factory.backend,
+        collector_factory=factory.collector_factory,
+        git_sha="deadbeef",
+        image_id="sha256:image",
+        matrix=str(QUICK),
+        condition="c03_l20_d100_r2000",
+        profile="tuned",
+        out=str(factory.out_root),
+        rep=1,
+    )
+    assert code == 0
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "CONDITION COMPLETE: c03_l20_d100_r2000 tuned rep01"
+    )
+    assert factory.out_root / "c03_l20_d100_r2000" / "tuned" / "rep01" / "done.marker"
+
+    with pytest.raises(ValueError):
+        sweep.main(
+            action="run-condition",
+            run=factory.runner,
+            repo_root=factory.repo,
+            env=factory.compose.env,
+            clock=factory.clock,
+            backend=factory.backend,
+            collector_factory=factory.collector_factory,
+            matrix=str(QUICK),
+            condition="nope",
+            profile="tuned",
+            out=str(factory.out_root),
+            rep=1,
+        )
+
+
+def test_host_stats_collector_parses_uptime_and_stats(tmp_path):
+    factory = ContextFactory(tmp_path)
+    collector = HostStatsCollector(compose=factory.compose, clock=factory.clock, interval_s=5.0)
+    collector.sample_once()
+    assert collector.load_samples == [3.5]
+    assert len(collector.docker_stats) == 1
+    entry = collector.docker_stats[0]
+    assert entry["name"] == "rl-agent-d-rover-1"
+    assert entry["cpu_pct"] == pytest.approx(12.5)
+    assert entry["mem_mib"] == pytest.approx(120.0)
+
+    stats = collector.finish(1000, 2000)
+    assert stats["load_avg_max"] == 3.5
+    assert stats["t_start_ns"] == 1000
+    assert stats["t_end_ns"] == 2000
