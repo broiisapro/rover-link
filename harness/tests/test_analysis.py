@@ -173,6 +173,39 @@ def test_summarize_cell_missing_streams_are_nan(tmp_path: Path) -> None:
     assert math.isnan(row.rtt_p50_ms) is False
 
 
+def test_summarize_cell_skips_non_finite_samples(tmp_path: Path) -> None:
+    cell = make_cell(tmp_path)
+    link_quality_path = cell / "rover" / "link_quality.jsonl"
+    records = [json.loads(line) for line in link_quality_path.read_text().splitlines()]
+    for record in records[:30]:
+        record["rtt_p50_ms"] = float("nan")
+    link_quality_path.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+    bitrate_path = cell / "rover" / "bitrate.jsonl"
+    bitrate = [json.loads(line) for line in bitrate_path.read_text().splitlines()]
+    for record in bitrate[:10]:
+        record["bitrate_kbps"] = float("nan")
+    bitrate_path.write_text("".join(json.dumps(record) + "\n" for record in bitrate))
+
+    row = summarize_cell(cell)
+
+    assert row.rtt_p50_ms == 200.0
+    assert row.video_bitrate_mean_kbps == 2000.0
+
+
+def test_summarize_cell_all_non_finite_rtt_is_nan(tmp_path: Path) -> None:
+    cell = make_cell(tmp_path)
+    link_quality_path = cell / "rover" / "link_quality.jsonl"
+    records = [json.loads(line) for line in link_quality_path.read_text().splitlines()]
+    for record in records:
+        record["rtt_p50_ms"] = float("nan")
+    link_quality_path.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+    row = summarize_cell(cell)
+
+    assert math.isnan(row.rtt_p50_ms)
+
+
 def test_summarize_cell_no_bags_is_false(tmp_path: Path) -> None:
     cell = make_cell(tmp_path, with_bags=False)
 
