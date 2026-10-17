@@ -1,0 +1,6 @@
+int64 t_sent_ns
+float32 window_s
+float32 video_rx_kbps
+float32 total_rx_kbps
+float32 frame_loss_pct
+float32 max_gap_ms

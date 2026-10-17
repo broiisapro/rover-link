@@ -1,0 +1,9 @@
+string side
+int64 t_ns
+float32 window_s
+float32 rtt_p50_ms
+float32 rtt_p95_ms
+float32 probe_loss_pct
+float32 rx_kbps
+float32 rssi_dbm
+string rssi_source

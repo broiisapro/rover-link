@@ -1,0 +1,14 @@
+# Build-context ignore rules for docker/Dockerfile (BuildKit picks this file
+# up when the Dockerfile is named on the command line).
+.git
+.orchestration
+.worktrees
+.venv
+runs
+results
+harness
+tests
+ros_ws/build
+ros_ws/install
+ros_ws/log
+**/__pycache__
