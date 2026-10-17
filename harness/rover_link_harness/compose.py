@@ -18,8 +18,10 @@ tests exercise the exact command lines with a fake runner.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -27,6 +29,8 @@ from subprocess import CompletedProcess
 SIDES: tuple[str, ...] = ("rover", "base")
 PROFILES: tuple[str, ...] = ("baseline", "tuned")
 DEFAULT_RUN_DIR = "/runs/dev"
+ROUTER_WAIT_S = 30.0
+ROUTER_PORT_RE = re.compile(r":7447\b")
 
 Run = Callable[[Sequence[str], dict[str, str] | None], CompletedProcess]
 
@@ -63,6 +67,7 @@ class Compose:
         repo_root: Path | str | None = None,
         env: dict[str, str] | None = None,
         start: Path | None = None,
+        router_timeout_s: float = ROUTER_WAIT_S,
     ) -> None:
         self.run = run
         root = Path(repo_root) if repo_root is not None else find_repo_root(start)
@@ -70,6 +75,7 @@ class Compose:
             raise ComposeError("no docker/compose.yaml found in this directory or its parents")
         self.repo_root = root
         self.env = dict(os.environ if env is None else env)
+        self.router_timeout_s = router_timeout_s
 
     def command(self, *args: str) -> list[str]:
         return [
@@ -119,6 +125,27 @@ class Compose:
             reason = one_line(result.stderr) or one_line(result.stdout) or "no output"
             raise ComposeError(f"docker is not available: {reason}")
 
+    def _router_listening(self, side: str) -> bool:
+        result = self.exec_in(side, ["ss", "-tln"])
+        return result.returncode == 0 and bool(ROUTER_PORT_RE.search(result.stdout))
+
+    def wait_for_router(self, side: str) -> None:
+        """Wait until the side's local Zenoh router listens on 7447.
+
+        ``docker compose exec`` can reach the container before the entrypoint
+        has started the router; a session created in that window fails to
+        connect permanently, so readiness must not run first.
+        """
+        deadline = time.monotonic() + self.router_timeout_s
+        while True:
+            if self._router_listening(side):
+                return
+            if time.monotonic() >= deadline:
+                raise ComposeError(
+                    f"zenoh router did not listen on {side} within {self.router_timeout_s:.0f} s"
+                )
+            time.sleep(0.2)
+
     def up(self, *, profile: str = "tuned", run_dir: str | None = None) -> None:
         """Start both containers and wait until both sides report ready."""
         if profile not in PROFILES:
@@ -131,6 +158,7 @@ class Compose:
             overrides={"RL_PROFILE": profile, "RL_RUN_DIR": run_dir},
         )
         for side in SIDES:
+            self.wait_for_router(side)
             ready = self.exec_in(side, ["/opt/rl/ready.sh", "--timeout", "60"])
             if ready.returncode != 0:
                 reason = one_line(ready.stdout) or one_line(ready.stderr) or "no output"

@@ -26,16 +26,6 @@ SUBCOMMANDS = [
 # Subcommands whose module is still an unimplemented stub. Entries are
 # removed as each module lands its real behaviour.
 MINIMAL_ARGS = {
-    "run-condition": [
-        "matrix.yaml",
-        "--condition",
-        "c01",
-        "--profile",
-        "baseline",
-        "--out",
-        "out",
-    ],
-    "sweep": ["matrix.yaml", "--out", "out"],
     "bypass-check": ["--out", "bypass.json"],
     "demo": ["--rrd", "demo.rrd"],
 }
