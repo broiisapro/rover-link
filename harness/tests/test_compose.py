@@ -25,6 +25,7 @@ class FakeRunner:
         stop_interrupt: bool = False,
         stop_ok: bool = True,
         down_ok: bool = True,
+        router_listening: bool = True,
     ) -> None:
         self.calls: list[tuple[list[str], dict[str, str] | None]] = []
         self.docker_ok = docker_ok
@@ -34,6 +35,7 @@ class FakeRunner:
         self.stop_interrupt = stop_interrupt
         self.stop_ok = stop_ok
         self.down_ok = down_ok
+        self.router_listening = router_listening
 
     def __call__(self, cmd, env=None):
         commands = list(cmd)
@@ -49,6 +51,11 @@ class FakeRunner:
         if args[:3] == ["exec", "-T", "rover"] or args[:3] == ["exec", "-T", "base"]:
             side = args[2]
             inner = args[3:]
+            if inner[:2] == ["ss", "-tln"]:
+                listening = (
+                    "LISTEN 0 4096 127.0.0.1:7447 0.0.0.0:*\n" if self.router_listening else ""
+                )
+                return _completed(commands, stdout=listening)
             if inner[:1] == ["/opt/rl/ready.sh"]:
                 if self.ready_ok.get(side, True):
                     return _completed(commands, stdout="READY: 9/9 topics\n")
@@ -220,3 +227,21 @@ def test_main_dispatch(repo_root, capsys):
     assert compose_module.main(action="status", run=runner, repo_root=repo_root) == 0
     with pytest.raises(ComposeError):
         compose_module.main(action="sideways", run=runner, repo_root=repo_root)
+
+
+def test_up_waits_for_router_before_readiness(repo_root):
+    runner = FakeRunner()
+    Compose(run=runner, repo_root=repo_root).up(profile="tuned")
+    order = [args[0] for args in runner.subcommands()]
+    assert order[:3] == ["up", "exec", "exec"]
+    subcommands = runner.subcommands()
+    assert subcommands[1] == ["exec", "-T", "rover", "ss", "-tln"]
+    assert subcommands[2] == ["exec", "-T", "rover", "/opt/rl/ready.sh", "--timeout", "60"]
+
+
+def test_up_fails_when_router_never_listens(repo_root):
+    runner = FakeRunner(router_listening=False)
+    compose = Compose(run=runner, repo_root=repo_root, router_timeout_s=0.01)
+    with pytest.raises(ComposeError) as excinfo:
+        compose.up(profile="tuned")
+    assert "zenoh router did not listen on rover" in str(excinfo.value)
