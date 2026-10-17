@@ -1,0 +1,326 @@
+"""In-process GStreamer H.264/H.265 encoder pipeline.
+
+The module is deliberately ROS-free: it can be exercised from a plain Python
+script, a unit test or the encoder node. All GStreamer calls happen either in
+the streaming thread (the appsink callback, which only copies bytes onto a
+thread-safe queue) or in the caller's thread; a GLib main loop runs in its own
+daemon thread for bus messages, so nothing here ever blocks an rclpy executor.
+
+Timestamps: access units carry the encoder's PTS. The first delivered AU
+anchors the PTS timeline to the wall clock, and every later AU is
+``anchor_wall_ns + (pts - anchor_pts_ns)``, so inter-frame spacing comes from
+the encoder and the absolute capture time is accurate to within the first
+frame's encode latency (tens of milliseconds).
+
+Bitrate changes are applied live on both encoders: x264enc and x265enc both
+declare ``bitrate`` as changeable in the PLAYING state, and
+``test_encoder.py::test_bitrate_change_applied_live`` verifies that a change
+actually takes effect for each codec (so no rebuild path is needed).
+"""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+
+import gi
+
+gi.require_version("Gst", "1.0")
+gi.require_version("GstApp", "1.0")
+gi.require_version("GstVideo", "1.0")
+from gi.repository import GLib, Gst, GstApp, GstVideo  # noqa: E402
+
+Gst.init(None)
+
+WIDTH = 640
+HEIGHT = 480
+FPS = 15
+FRAMERATE = "15/1"
+KEY_INT_MAX = 15
+
+# VBV buffer for x264enc CBR mode. 500 ms is short enough that a live bitrate
+# change is visible in the output within about half a second, and long enough
+# not to starve the encoder on the synthetic content.
+VBV_BUF_CAPACITY_MS = 500
+
+# x265enc defaults to a single frame thread, which cannot keep up with
+# 640x480@15 in the Docker VM; four frame threads were measured to roughly
+# double the throughput. The bitrate property stays live-changeable with it.
+X265_OPTION_STRING = "frame-threads=4"
+
+DEFAULT_PATTERN = "ball"
+CODECS = ("h264", "h265")
+
+
+class PipelineError(RuntimeError):
+    """Raised when the pipeline cannot be built or started."""
+
+
+@dataclass(frozen=True)
+class AccessUnit:
+    """One encoded access unit, ready to publish."""
+
+    data: bytes
+    keyframe: bool
+    pts_ns: int
+    capture_ns: int
+
+
+def timeoverlay_available() -> bool:
+    """Whether the timestamp overlay element exists in this GStreamer install.
+
+    ``timeoverlay`` lives in the pango plugin (Ubuntu package
+    ``gstreamer1.0-x``), which the image does not install. The pipeline
+    includes it whenever it is present and degrades to no burned-in timestamp
+    otherwise; see docs/epic-02-video-pipeline.md for the recorded gap.
+    """
+    return Gst.ElementFactory.find("timeoverlay") is not None
+
+
+def build_pipeline_description(
+    codec: str = "h264",
+    bitrate_kbps: int = 2000,
+    *,
+    pattern: str = DEFAULT_PATTERN,
+    overlay: bool | None = None,
+    encoder_name: str = "enc",
+    appsink_name: str = "sink",
+) -> str:
+    """Build the gst-launch description for the encoder pipeline.
+
+    ``overlay=None`` means "use timeoverlay if this install has it".
+    """
+    if codec not in CODECS:
+        raise ValueError(f"unknown codec {codec!r} (expected one of {CODECS})")
+    if bitrate_kbps < 1:
+        raise ValueError("bitrate_kbps must be positive")
+    if overlay is None:
+        overlay = timeoverlay_available()
+
+    head = (
+        f"videotestsrc pattern={pattern} is-live=true ! "
+        f"video/x-raw,width={WIDTH},height={HEIGHT},framerate={FRAMERATE} ! "
+    )
+    if overlay:
+        head += "timeoverlay ! "
+    head += "videoconvert ! "
+
+    if codec == "h264":
+        encoder = (
+            f"x264enc name={encoder_name} tune=zerolatency speed-preset=ultrafast "
+            f"key-int-max={KEY_INT_MAX} bitrate={bitrate_kbps} "
+            f"vbv-buf-capacity={VBV_BUF_CAPACITY_MS} ! "
+            f"video/x-h264,stream-format=byte-stream,alignment=au ! "
+        )
+    else:
+        encoder = (
+            f"x265enc name={encoder_name} tune=zerolatency speed-preset=ultrafast "
+            f"key-int-max={KEY_INT_MAX} bitrate={bitrate_kbps} "
+            f'option-string="{X265_OPTION_STRING}" ! '
+            f"h265parse ! video/x-h265,stream-format=byte-stream,alignment=au ! "
+        )
+
+    return (
+        head
+        + encoder
+        + f"appsink name={appsink_name} emit-signals=true sync=false "
+        + "max-buffers=100 drop=false"
+    )
+
+
+class EncoderPipeline:
+    """A running encoder pipeline feeding a thread-safe queue of access units.
+
+    ``start()`` brings the pipeline up and starts the GLib main loop thread.
+    The caller drains access units with :meth:`get_au` or :meth:`drain` and
+    controls the encoder with :meth:`set_bitrate` and :meth:`force_keyframe`.
+    """
+
+    def __init__(
+        self,
+        codec: str = "h264",
+        bitrate_kbps: int = 2000,
+        *,
+        pattern: str = DEFAULT_PATTERN,
+        overlay: bool | None = None,
+        on_warning: Callable[[str], None] | None = None,
+    ) -> None:
+        if codec not in CODECS:
+            raise ValueError(f"unknown codec {codec!r} (expected one of {CODECS})")
+        if bitrate_kbps < 1:
+            raise ValueError("bitrate_kbps must be positive")
+        self.codec = codec
+        self.pattern = pattern
+        self.overlay = timeoverlay_available() if overlay is None else overlay
+        self.bitrate_kbps = int(bitrate_kbps)
+        self._on_warning = on_warning
+
+        self._queue: queue.Queue[AccessUnit] = queue.Queue()
+        self._lock = threading.Lock()
+        self._pipeline: Gst.Pipeline | None = None
+        self._sink: GstApp.AppSink | None = None
+        self._encoder: Gst.Element | None = None
+        self._loop: GLib.MainLoop | None = None
+        self._loop_thread: threading.Thread | None = None
+        self._bus: Gst.Bus | None = None
+        self._anchor_wall_ns: int | None = None
+        self._anchor_pts_ns: int | None = None
+        self._last_pts_ns: int | None = None
+        self.last_error: str | None = None
+
+    # -- lifecycle ----------------------------------------------------------
+
+    @property
+    def running(self) -> bool:
+        return self._pipeline is not None
+
+    def start(self) -> None:
+        """Build the pipeline, bring it to PLAYING and start the GLib loop."""
+        if self._pipeline is not None:
+            raise PipelineError("pipeline is already running")
+
+        description = build_pipeline_description(
+            self.codec,
+            self.bitrate_kbps,
+            pattern=self.pattern,
+            overlay=self.overlay,
+        )
+        pipeline = Gst.parse_launch(description)
+        if pipeline is None:
+            raise PipelineError(f"could not parse pipeline: {description}")
+        self._pipeline = pipeline
+        self._sink = pipeline.get_by_name("sink")
+        self._encoder = pipeline.get_by_name("enc")
+        if self._sink is None or self._encoder is None:
+            self._teardown_pipeline()
+            raise PipelineError("pipeline is missing the named encoder or appsink")
+        self._sink.connect("new-sample", self._on_sample)
+
+        self._loop = GLib.MainLoop()
+        self._loop_thread = threading.Thread(
+            target=self._loop.run, name="rover-video-glib", daemon=True
+        )
+        self._loop_thread.start()
+
+        self._bus = pipeline.get_bus()
+        self._bus.add_signal_watch()
+        self._bus.connect("message", self._on_bus_message)
+
+        result = pipeline.set_state(Gst.State.PLAYING)
+        if result == Gst.StateChangeReturn.FAILURE:
+            self._teardown_pipeline()
+            raise PipelineError("pipeline failed to reach PLAYING")
+
+    def stop(self) -> None:
+        """Bring the pipeline down and stop the GLib loop thread."""
+        pipeline = self._pipeline
+        if pipeline is None:
+            return
+        pipeline.set_state(Gst.State.NULL)
+        self._teardown_pipeline()
+
+    def _teardown_pipeline(self) -> None:
+        if self._bus is not None:
+            self._bus.remove_signal_watch()
+            self._bus = None
+        if self._loop is not None:
+            self._loop.quit()
+            self._loop = None
+        if self._loop_thread is not None:
+            self._loop_thread.join(timeout=2.0)
+            self._loop_thread = None
+        self._sink = None
+        self._encoder = None
+        self._pipeline = None
+        self._anchor_wall_ns = None
+        self._anchor_pts_ns = None
+        self._last_pts_ns = None
+
+    # -- control ------------------------------------------------------------
+
+    def set_bitrate(self, bitrate_kbps: int) -> None:
+        """Apply a new target bitrate on the live encoder.
+
+        Both encoders accept the property in PLAYING and the test suite
+        verifies the change takes effect, so no rebuild is performed.
+        """
+        if bitrate_kbps < 1:
+            raise ValueError("bitrate_kbps must be positive")
+        if self._encoder is None:
+            raise PipelineError("pipeline is not running")
+        self._encoder.set_property("bitrate", int(bitrate_kbps))
+        self.bitrate_kbps = int(bitrate_kbps)
+
+    def force_keyframe(self) -> bool:
+        """Ask the encoder for an immediate keyframe (upstream force-key-unit)."""
+        if self._sink is None:
+            raise PipelineError("pipeline is not running")
+        event = GstVideo.video_event_new_upstream_force_key_unit(Gst.CLOCK_TIME_NONE, True, 0)
+        return bool(self._sink.send_event(event))
+
+    # -- access units -------------------------------------------------------
+
+    def get_au(self, timeout: float | None = None) -> AccessUnit | None:
+        """Return the next access unit, or None on timeout."""
+        try:
+            return self._queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def drain(self) -> list[AccessUnit]:
+        """Return every access unit currently queued, oldest first."""
+        units: list[AccessUnit] = []
+        while True:
+            try:
+                units.append(self._queue.get_nowait())
+            except queue.Empty:
+                return units
+
+    def qsize(self) -> int:
+        return self._queue.qsize()
+
+    # -- callbacks ----------------------------------------------------------
+
+    def _on_sample(self, sink: GstApp.AppSink) -> Gst.FlowReturn:
+        sample = sink.pull_sample()
+        if sample is None:
+            return Gst.FlowReturn.OK
+        buffer = sample.get_buffer()
+        data = bytes(buffer.extract_dup(0, buffer.get_size()))
+        keyframe = not bool(buffer.get_flags() & Gst.BufferFlags.DELTA_UNIT)
+        pts_ns = buffer.pts
+        if pts_ns is None or pts_ns == Gst.CLOCK_TIME_NONE:
+            interval = Gst.SECOND // FPS
+            pts_ns = (self._last_pts_ns or 0) + interval
+
+        now_ns = time.time_ns()
+        with self._lock:
+            if self._anchor_pts_ns is None:
+                self._anchor_wall_ns = now_ns
+                self._anchor_pts_ns = pts_ns
+            capture_ns = self._anchor_wall_ns + (pts_ns - self._anchor_pts_ns)
+            self._last_pts_ns = pts_ns
+
+        self._queue.put(
+            AccessUnit(
+                data=data,
+                keyframe=keyframe,
+                pts_ns=int(pts_ns),
+                capture_ns=int(capture_ns),
+            )
+        )
+        return Gst.FlowReturn.OK
+
+    def _on_bus_message(self, _bus: Gst.Bus, message: Gst.Message) -> None:
+        if message.type == Gst.MessageType.ERROR:
+            error, debug = message.parse_error()
+            self.last_error = f"{error.message} ({debug})"
+            if self._on_warning is not None:
+                self._on_warning(f"gstreamer error: {self.last_error}")
+        elif message.type == Gst.MessageType.WARNING:
+            warning, debug = message.parse_warning()
+            if self._on_warning is not None:
+                self._on_warning(f"gstreamer warning: {warning.message} ({debug})")
