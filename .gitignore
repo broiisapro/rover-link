@@ -3,3 +3,14 @@
 .env
 runs/
 .DS_Store
+results/*
+!results/published/
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+ros_ws/build/
+ros_ws/install/
+ros_ws/log/
+data/traces/
