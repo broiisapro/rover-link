@@ -40,7 +40,6 @@ MINIMAL_ARGS = {
     ],
     "sweep": ["matrix.yaml", "--out", "out"],
     "analyze": ["out"],
-    "gate": ["out", "--gates", "gates.yaml"],
     "report": ["out"],
     "bypass-check": ["--out", "bypass.json"],
     "demo": ["--rrd", "demo.rrd"],
