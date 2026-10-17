@@ -23,6 +23,8 @@ SUBCOMMANDS = [
     "rrd-check",
 ]
 
+# Subcommands whose module is still an unimplemented stub. Entries are
+# removed as each module lands its real behaviour.
 MINIMAL_ARGS = {
     "up": [],
     "down": [],
@@ -44,7 +46,6 @@ MINIMAL_ARGS = {
     "report": ["out"],
     "bypass-check": ["--out", "bypass.json"],
     "demo": ["--rrd", "demo.rrd"],
-    "rrd-check": ["demo.rrd"],
 }
 
 
