@@ -1,0 +1,276 @@
+"""Stack-level link monitor, budget and governor checks (Epic 03).
+
+These tests drive the real two-container stack: the tuned profile for the
+monitor and budget assertions, and a second baseline-profile stack for the
+"governor stays passive" check. Every stack and every qdisc the tests create
+is removed in teardown, even when an assertion fails.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.docker
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+COMPOSE_BASE = [
+    "docker",
+    "compose",
+    "--project-directory",
+    str(REPO_ROOT),
+    "-f",
+    str(REPO_ROOT / "docker" / "compose.yaml"),
+]
+
+QUALITY_TOPIC = "/rl/link/quality/{side}"
+ALLOCATION_TOPIC = "/rl/budget/allocation"
+PROBE_DELAY_MS = 50.0
+DELAY_TOLERANCE = 0.15
+EXPECTED_QUALITY_HZ = 2.0
+
+
+def _read_quality(run_dir: Path, side: str) -> list[dict]:
+    path = run_dir / side / "link_quality.jsonl"
+    if not path.is_file():
+        return []
+    records: list[dict] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return records
+
+
+def _wait_for_ready(stack) -> None:
+    deadline = time.monotonic() + 120.0
+    result = None
+    while time.monotonic() < deadline:
+        result = stack.exec("base", "/opt/rl/ready.sh", timeout=60.0)
+        if result.returncode == 0:
+            return
+        time.sleep(2.0)
+    detail = "" if result is None else f"\n{result.stdout}\n{result.stderr}"
+    raise AssertionError(f"base not ready after 120 s{detail}")
+
+
+def _peer_ip(stack, side: str, peer: str) -> str:
+    result = stack.exec(side, "getent", "hosts", peer, timeout=30.0)
+    assert result.returncode == 0 and result.stdout.split(), result.stderr
+    return result.stdout.split()[0]
+
+
+def _iface(stack, side: str, peer_ip: str) -> str:
+    result = stack.exec(side, "ip", "-o", "route", "get", peer_ip, timeout=30.0)
+    assert result.returncode == 0, result.stderr
+    match = re.search(r"dev (\S+)", result.stdout)
+    assert match, result.stdout
+    return match.group(1)
+
+
+@pytest.mark.docker
+def test_link_quality_rate_both_sides(stack):
+    _wait_for_ready(stack)
+
+    for side in ("rover", "base"):
+        topic = QUALITY_TOPIC.format(side=side)
+        result = stack.exec(side, "ros2", "topic", "echo", "--once", topic, timeout=30.0)
+        assert result.returncode == 0, f"{side}: {result.stderr}"
+        assert f"side: {side}" in result.stdout, result.stdout
+
+    counts: dict[str, int] = {}
+    for side in ("rover", "base"):
+        path = stack.run_dir / side / "link_quality.jsonl"
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not path.is_file():
+            time.sleep(0.5)
+        counts[side] = len(_read_quality(stack.run_dir, side))
+
+    window_s = 6.0
+    time.sleep(window_s)
+    for side in ("rover", "base"):
+        after = len(_read_quality(stack.run_dir, side))
+        rate = (after - counts[side]) / window_s
+        assert 0.8 * EXPECTED_QUALITY_HZ <= rate <= 1.2 * EXPECTED_QUALITY_HZ, (
+            f"{side} published {rate:.2f} quality samples per second"
+        )
+
+
+@pytest.mark.docker
+def test_rtt_reflects_delay_on_both_directions(stack):
+    _wait_for_ready(stack)
+    peers = {"rover": "base", "base": "rover"}
+    ifaces = {
+        side: _iface(stack, side, _peer_ip(stack, side, peer)) for side, peer in peers.items()
+    }
+    try:
+        for side, iface in ifaces.items():
+            added = stack.exec(
+                side,
+                "tc",
+                "qdisc",
+                "add",
+                "dev",
+                iface,
+                "root",
+                "netem",
+                "delay",
+                f"{int(PROBE_DELAY_MS)}ms",
+                timeout=30.0,
+            )
+            assert added.returncode == 0, f"{side}: {added.stderr}"
+
+        applied_ns = time.time_ns()
+        expected_ms = 2.0 * PROBE_DELAY_MS
+        low = expected_ms * (1.0 - DELAY_TOLERANCE)
+        high = expected_ms * (1.0 + DELAY_TOLERANCE)
+        deadline = time.monotonic() + 20.0
+        measured: float | None = None
+        while time.monotonic() < deadline:
+            recent = [
+                record
+                for record in _read_quality(stack.run_dir, "rover")
+                if record.get("t_ns", 0) > applied_ns
+            ]
+            if recent:
+                measured = recent[-1].get("rtt_p50_ms")
+                if measured is not None and low <= measured <= high:
+                    break
+            time.sleep(1.0)
+        assert measured is not None, "no rover quality sample after the delay was applied"
+        assert low <= measured <= high, (
+            f"rover rtt_p50_ms {measured:.1f} outside {low:.0f}-{high:.0f} for "
+            f"{PROBE_DELAY_MS:.0f} ms per direction"
+        )
+    finally:
+        for side, iface in ifaces.items():
+            stack.exec(side, "tc", "qdisc", "del", "dev", iface, "root", timeout=30.0)
+
+
+def _observe_topic(env: dict, topic: str, seconds: int = 5) -> list[str]:
+    result = subprocess.run(
+        COMPOSE_BASE
+        + [
+            "exec",
+            "-T",
+            "rover",
+            "env",
+            "PYTHONUNBUFFERED=1",
+            "timeout",
+            "-s",
+            "KILL",
+            str(seconds),
+            "ros2",
+            "topic",
+            "echo",
+            topic,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60.0,
+    )
+    return [block for block in result.stdout.split("---") if block.strip()]
+
+
+@pytest.mark.docker
+def test_budget_allocation_on_tuned_profile(stack):
+    _wait_for_ready(stack)
+    result = stack.exec("rover", "ros2", "topic", "echo", "--once", ALLOCATION_TOPIC, timeout=30.0)
+    assert result.returncode == 0, result.stderr
+    text = result.stdout
+
+    capacity_match = re.search(r"capacity_kbps: ([0-9.]+)", text)
+    assert capacity_match, text
+    capacity_kbps = float(capacity_match.group(1))
+
+    classes = re.findall(r"^- ([a-z_]+)$", text, re.MULTILINE)
+    kbps = [float(value) for value in re.findall(r"^- ([0-9.]+)$", text, re.MULTILINE)]
+    assert classes == ["estop", "teleop", "telemetry", "science", "video", "link"], text
+    assert len(kbps) == 6, text
+    assert sum(kbps) <= capacity_kbps + 1e-6, (classes, kbps, capacity_kbps)
+
+    # The ABR target is republished every second, so a lost best-effort
+    # command cannot leave the encoder stale.
+    commands = _observe_topic(stack.env, "/rl/video/bitrate_cmd", seconds=4)
+    assert len(commands) >= 2, commands
+    for block in commands:
+        value = re.search(r"bitrate_kbps: ([0-9]+)", block)
+        assert value and 150 <= int(value.group(1)) <= 2500, block
+        assert "reason: abr" in block, block
+
+
+@pytest.fixture(scope="module")
+def baseline_stack():
+    image = os.environ.get("RL_IMAGE", "rover-link:dev")
+    project = f"rl-it-baseline-{uuid.uuid4().hex[:8]}"
+    run_name = f"it-baseline-{uuid.uuid4().hex[:8]}"
+    (REPO_ROOT / "runs" / run_name).mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.update(
+        COMPOSE_PROJECT_NAME=project,
+        RL_IMAGE=image,
+        RL_PROFILE="baseline",
+        RL_RUN_DIR=f"/runs/{run_name}",
+    )
+    up = subprocess.run(
+        COMPOSE_BASE + ["up", "-d"], env=env, capture_output=True, text=True, timeout=600.0
+    )
+    if up.returncode != 0:
+        subprocess.run(
+            COMPOSE_BASE + ["down", "-v", "--remove-orphans"],
+            env=env,
+            capture_output=True,
+            timeout=300.0,
+        )
+        pytest.fail(f"baseline compose up failed:\n{up.stdout}\n{up.stderr}")
+    try:
+        yield env
+    finally:
+        subprocess.run(
+            COMPOSE_BASE + ["down", "-v", "--remove-orphans"],
+            env=env,
+            capture_output=True,
+            timeout=300.0,
+        )
+
+
+@pytest.mark.docker
+def test_governor_passive_on_baseline_profile(baseline_stack):
+    env = baseline_stack
+    deadline = time.monotonic() + 60.0
+    logs = ""
+    while time.monotonic() < deadline:
+        logs = subprocess.run(
+            COMPOSE_BASE + ["logs", "rover"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+        ).stdout
+        if "governor stays passive" in logs:
+            break
+        time.sleep(2.0)
+    assert "governor stays passive" in logs, logs[-2000:]
+
+    allocations = _observe_topic(env, ALLOCATION_TOPIC)
+    assert len(allocations) >= 2, f"baseline allocation was not published: {allocations}"
+    for block in allocations:
+        capacity = re.search(r"capacity_kbps: ([0-9.]+)", block)
+        assert capacity and float(capacity.group(1)) == 0.0, block
+        kbps = [float(value) for value in re.findall(r"^- ([0-9.]+)$", block, re.MULTILINE)]
+        assert len(kbps) == 6 and all(value == 0.0 for value in kbps), block
+
+    commands = _observe_topic(env, "/rl/video/bitrate_cmd")
+    assert len(commands) >= 2, f"baseline pin was not published: {commands}"
+    for block in commands:
+        assert "bitrate_kbps: 2000" in block, block
+        assert "reason: baseline" in block, block
