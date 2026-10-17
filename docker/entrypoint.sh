@@ -133,6 +133,10 @@ with open(log_path, encoding="utf-8", errors="replace") as log, \
 PY
 scraper_pid=$!
 
+# Job control gives the launch job a normal SIGINT disposition; without it a
+# background job in a non-interactive shell inherits SIGINT ignored and ros2
+# launch can never handle the forwarded interrupt.
+set -m
 ros2 launch rover_link_bringup "${side}.launch.py" &
 launch_pid=$!
 
@@ -142,7 +146,12 @@ forward_sigint() {
 trap forward_sigint INT TERM
 
 status=0
-wait "$launch_pid" || status=$?
+# After the trap fires, wait until the launch process has actually exited.
+# Until then it may still be shutting its nodes down, and stopping the
+# router first would tear the transport out from under them.
+while kill -0 "$launch_pid" 2>/dev/null; do
+  wait "$launch_pid" || status=$?
+done
 
 kill -TERM "$scraper_pid" 2>/dev/null || true
 kill -TERM -- "-$router_pid" 2>/dev/null || true
