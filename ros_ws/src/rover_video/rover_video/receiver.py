@@ -1,0 +1,168 @@
+"""Pure receive-side video accounting for the receiver node.
+
+This module has no ROS or GStreamer dependency: the node feeds it the frames
+it receives and completes, and it returns the ``video_rx.jsonl`` records, the
+running stall state and the ``ReceiverReport`` numbers. Keeping the logic
+here lets synthetic streams exercise gaps, loss and keyframe recovery without
+a graph or a decoder.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+
+from rover_video.displayable import DisplayableTracker
+from rover_video.stall import StallStats, StallTracker
+
+DEFAULT_REPORT_WINDOW_S = 2.0
+
+
+@dataclass(frozen=True)
+class FrameRecord:
+    """One line of ``video_rx.jsonl`` (PRD section 9)."""
+
+    frame_seq: int
+    t_recv_ns: int
+    t_decoded_ns: int | None
+    decode_ok: bool
+    displayable: bool
+    keyframe: bool
+
+    def to_json(self) -> dict:
+        return {
+            "frame_seq": self.frame_seq,
+            "t_recv_ns": self.t_recv_ns,
+            "t_decoded_ns": self.t_decoded_ns,
+            "decode_ok": self.decode_ok,
+            "displayable": self.displayable,
+            "keyframe": self.keyframe,
+        }
+
+
+@dataclass(frozen=True)
+class ReceiverReportValues:
+    """The fields of one ``ReceiverReport`` message."""
+
+    window_s: float
+    video_rx_kbps: float
+    total_rx_kbps: float
+    frame_loss_pct: float
+    max_gap_ms: float
+
+
+class ReceiverStats:
+    """Sliding-window receive statistics behind ``ReceiverReport``.
+
+    ``frame_loss_pct`` comes from ``frame_seq`` gaps among the frames received
+    in the window (frames the encoder sent but the receiver never saw); it is
+    not inferred from the nominal 15 fps, so a slow encoder is not counted as
+    loss. With no frame in the window the percentage is 100 once any frame has
+    ever arrived, and 0 before the stream starts. ``max_gap_ms`` is the
+    largest interval between consecutive receipts inside the window, anchored
+    by the last receipt before it. The receiver subscribes only to video
+    frames, so ``total_rx_kbps`` counts the same bytes as ``video_rx_kbps``.
+    """
+
+    def __init__(self, window_s: float = DEFAULT_REPORT_WINDOW_S) -> None:
+        if window_s <= 0:
+            raise ValueError("window_s must be positive")
+        self._window_s = window_s
+        self._window_ns = int(window_s * 1e9)
+        self._frames: deque[tuple[int, int, int]] = deque()  # (t_recv_ns, seq, bytes)
+        self._first_t_ns: int | None = None
+        self._last_seq: int | None = None
+
+    def note_frame(self, frame_seq: int, t_recv_ns: int, nbytes: int) -> None:
+        frame_seq = int(frame_seq)
+        t_recv_ns = int(t_recv_ns)
+        if self._first_t_ns is None or t_recv_ns < self._first_t_ns:
+            self._first_t_ns = t_recv_ns
+        self._frames.append((t_recv_ns, frame_seq, int(nbytes)))
+        self._last_seq = frame_seq
+        self._prune(t_recv_ns)
+
+    def _prune(self, now_ns: int) -> None:
+        cutoff = now_ns - self._window_ns
+        while len(self._frames) > 1 and self._frames[1][0] < cutoff:
+            self._frames.popleft()
+
+    def report(self, now_ns: int) -> ReceiverReportValues:
+        now_ns = int(now_ns)
+        if self._first_t_ns is None or now_ns <= self._first_t_ns:
+            return ReceiverReportValues(0.0, 0.0, 0.0, 0.0, 0.0)
+
+        window_start = now_ns - self._window_ns
+        window_s = min(self._window_s, (now_ns - self._first_t_ns) / 1e9)
+
+        # First receipt wins for duplicates.
+        seen: dict[int, tuple[int, int]] = {}
+        for t_recv_ns, frame_seq, nbytes in self._frames:
+            if t_recv_ns >= window_start and frame_seq not in seen:
+                seen[frame_seq] = (t_recv_ns, nbytes)
+        anchor_t_ns = (
+            self._frames[0][0] if self._frames and self._frames[0][0] < window_start else None
+        )
+
+        rx_bytes = sum(nbytes for _, nbytes in seen.values())
+        rx_kbps = rx_bytes * 8 / 1000 / window_s
+
+        if seen:
+            seqs = list(seen)
+            expected = max(seqs) - min(seqs) + 1
+            loss_pct = 100.0 * max(0, expected - len(seqs)) / expected
+        else:
+            loss_pct = 100.0 if self._last_seq is not None else 0.0
+
+        receipts = sorted(t for t, _ in seen.values())
+        if anchor_t_ns is not None:
+            receipts.insert(0, anchor_t_ns)
+        if len(receipts) >= 2:
+            max_gap_ms = max(b - a for a, b in zip(receipts, receipts[1:], strict=False)) / 1e6
+        else:
+            max_gap_ms = 0.0
+
+        return ReceiverReportValues(
+            window_s=window_s,
+            video_rx_kbps=rx_kbps,
+            total_rx_kbps=rx_kbps,
+            frame_loss_pct=loss_pct,
+            max_gap_ms=max_gap_ms,
+        )
+
+
+class ReceiverCore:
+    """Displayability and stall accounting over completed frames.
+
+    Frames are completed in ``frame_seq`` order: a frame that decoded is
+    completed when its buffer comes out, and a frame that never decoded is
+    completed when a later frame decodes or after the node's pending timeout.
+    The stall tracker is fed the receive time, matching the harness metrics
+    (``metrics.stall_stats`` windows by ``t_recv_ns``).
+    """
+
+    def __init__(self, fps: float = 15.0, window_s: float = 10.0) -> None:
+        self._displayable = DisplayableTracker()
+        self._stall = StallTracker(fps=fps, window_s=window_s)
+
+    def on_completed(
+        self,
+        frame_seq: int,
+        t_recv_ns: int,
+        keyframe: bool,
+        decode_ok: bool,
+        t_decoded_ns: int | None,
+    ) -> FrameRecord:
+        displayable = self._displayable.update(frame_seq, keyframe, decode_ok)
+        self._stall.add_frame(t_recv_ns, displayable)
+        return FrameRecord(
+            frame_seq=int(frame_seq),
+            t_recv_ns=int(t_recv_ns),
+            t_decoded_ns=None if t_decoded_ns is None else int(t_decoded_ns),
+            decode_ok=bool(decode_ok),
+            displayable=bool(displayable),
+            keyframe=bool(keyframe),
+        )
+
+    def stats(self, now_ns: int) -> StallStats:
+        return self._stall.stats(now_ns)
