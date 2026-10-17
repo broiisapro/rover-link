@@ -1,2 +1,215 @@
-def main(**options: object) -> int:
-    raise NotImplementedError
+"""Stack control: canonical compose invocation, up/down/status (FR-1.16).
+
+Every harness module runs Docker through :class:`Compose`, which builds the
+canonical invocation from decision K13::
+
+    docker compose --project-directory <repo> -f <repo>/docker/compose.yaml ...
+
+so the root ``.env`` applies and relative paths resolve against the repo
+root. ``up`` exports ``RL_PROFILE`` and ``RL_RUN_DIR`` for the containers and
+waits for ``/opt/rl/ready.sh`` on both sides; ``down`` is SIGINT-safe and
+always removes the project; ``status`` prints the compose state and the
+impairment qdisc of each side.
+
+All subprocess calls go through the injected ``run(argv, env)`` callable, so
+tests exercise the exact command lines with a fake runner.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from subprocess import CompletedProcess
+
+SIDES: tuple[str, ...] = ("rover", "base")
+PROFILES: tuple[str, ...] = ("baseline", "tuned")
+DEFAULT_RUN_DIR = "/runs/dev"
+
+Run = Callable[[Sequence[str], dict[str, str] | None], CompletedProcess]
+
+
+def run_command(cmd: Sequence[str], env: dict[str, str] | None = None) -> CompletedProcess:
+    """Run a command, capturing output. Replaced by tests."""
+    return subprocess.run(list(cmd), capture_output=True, text=True, env=env)
+
+
+class ComposeError(Exception):
+    """Raised when compose or an in-container command cannot be run."""
+
+
+def one_line(text: str) -> str:
+    return " ".join(text.split())
+
+
+def find_repo_root(start: Path | None = None) -> Path | None:
+    """Walk up from start to the directory containing docker/compose.yaml."""
+    base = (start or Path.cwd()).resolve()
+    for candidate in (base, *base.parents):
+        if (candidate / "docker" / "compose.yaml").is_file():
+            return candidate
+    return None
+
+
+class Compose:
+    """Runs the canonical compose invocation for one repo checkout."""
+
+    def __init__(
+        self,
+        *,
+        run: Run = run_command,
+        repo_root: Path | str | None = None,
+        env: dict[str, str] | None = None,
+        start: Path | None = None,
+    ) -> None:
+        self.run = run
+        root = Path(repo_root) if repo_root is not None else find_repo_root(start)
+        if root is None:
+            raise ComposeError("no docker/compose.yaml found in this directory or its parents")
+        self.repo_root = root
+        self.env = dict(os.environ if env is None else env)
+
+    def command(self, *args: str) -> list[str]:
+        return [
+            "docker",
+            "compose",
+            "--project-directory",
+            str(self.repo_root),
+            "-f",
+            str(self.repo_root / "docker" / "compose.yaml"),
+            *args,
+        ]
+
+    def run_compose(
+        self,
+        *args: str,
+        overrides: dict[str, str] | None = None,
+    ) -> CompletedProcess:
+        env = dict(self.env)
+        if overrides:
+            env.update(overrides)
+        result = self.run(self.command(*args), env)
+        if result.returncode != 0:
+            reason = one_line(result.stderr) or one_line(result.stdout) or "no output"
+            raise ComposeError(f"docker compose {' '.join(args)} failed: {reason}")
+        return result
+
+    def compose_output(
+        self,
+        *args: str,
+        overrides: dict[str, str] | None = None,
+    ) -> CompletedProcess:
+        """Like ``run_compose`` but tolerates a non-zero exit code."""
+        env = dict(self.env)
+        if overrides:
+            env.update(overrides)
+        return self.run(self.command(*args), env)
+
+    def exec_in(self, side: str, argv: Sequence[str]) -> CompletedProcess:
+        """Run argv in one side's container; signature used by NetemBackend."""
+        if side not in SIDES:
+            raise ComposeError(f"unknown side: {side!r}")
+        return self.run(self.command("exec", "-T", side, *argv), self.env)
+
+    def _require_docker(self) -> None:
+        result = self.run(["docker", "info"], self.env)
+        if result.returncode != 0:
+            reason = one_line(result.stderr) or one_line(result.stdout) or "no output"
+            raise ComposeError(f"docker is not available: {reason}")
+
+    def up(self, *, profile: str = "tuned", run_dir: str | None = None) -> None:
+        """Start both containers and wait until both sides report ready."""
+        if profile not in PROFILES:
+            raise ComposeError(f"unknown profile: {profile!r}")
+        run_dir = run_dir or self.env.get("RL_RUN_DIR") or DEFAULT_RUN_DIR
+        self._require_docker()
+        self.run_compose(
+            "up",
+            "-d",
+            overrides={"RL_PROFILE": profile, "RL_RUN_DIR": run_dir},
+        )
+        for side in SIDES:
+            ready = self.exec_in(side, ["/opt/rl/ready.sh", "--timeout", "60"])
+            if ready.returncode != 0:
+                reason = one_line(ready.stdout) or one_line(ready.stderr) or "no output"
+                # Do not leave a half-ready stack behind.
+                try:
+                    self.down()
+                except ComposeError:
+                    pass
+                raise ComposeError(f"stack not ready on {side}: {reason}")
+        print(f"STACK UP: profile={profile} run_dir={run_dir}")
+
+    def down(self) -> None:
+        """Stop the stack and remove the project, even after an interrupt."""
+        stop_error: str | None = None
+        try:
+            self.run_compose("stop", "-t", "15")
+        except KeyboardInterrupt:
+            pass
+        except ComposeError as exc:
+            stop_error = str(exc)
+        try:
+            self.run_compose("down", "-v", "--remove-orphans")
+        except KeyboardInterrupt:
+            # A second interrupt while removing: run compose down once more,
+            # non-interactively, and report whatever happens.
+            self.run_compose("down", "-v", "--remove-orphans")
+        if stop_error is not None:
+            print(
+                f"WARNING: compose stop failed, project removed anyway: {stop_error}",
+                file=sys.stderr,
+            )
+        print("STACK DOWN")
+
+    def status(self) -> int:
+        """Print the compose state and each side's netem qdisc."""
+        self._require_docker()
+        ps = self.compose_output("ps", "--format", "{{.Service}} {{.State}}")
+        if ps.returncode != 0:
+            reason = one_line(ps.stderr) or one_line(ps.stdout) or "no output"
+            raise ComposeError(f"docker compose ps failed: {reason}")
+        lines = [line for line in ps.stdout.splitlines() if line.strip()]
+        print(f"STACK STATUS: {'running' if lines else 'stopped'}")
+        for line in lines:
+            print(f"  {line}")
+        if lines:
+            for side in SIDES:
+                result = self.exec_in(side, ["tc", "qdisc", "show"])
+                if result.returncode != 0:
+                    reason = one_line(result.stderr) or one_line(result.stdout) or "no output"
+                    print(f"{side} qdisc: unavailable: {reason}")
+                    continue
+                netem = [line.strip() for line in result.stdout.splitlines() if "netem" in line]
+                if netem:
+                    for line in netem:
+                        print(f"{side} qdisc: {line}")
+                else:
+                    print(f"{side} qdisc: none")
+        return 0
+
+
+def main(
+    *,
+    action: str,
+    run: Run = run_command,
+    repo_root: Path | str | None = None,
+    env: dict[str, str] | None = None,
+    start: Path | None = None,
+    **options: object,
+) -> int:
+    compose = Compose(run=run, repo_root=repo_root, env=env, start=start)
+    if action == "up":
+        compose.up(
+            profile=str(options.get("profile", "tuned")),
+            run_dir=str(options["run_dir"]) if options.get("run_dir") else None,
+        )
+        return 0
+    if action == "down":
+        compose.down()
+        return 0
+    if action == "status":
+        return compose.status()
+    raise ComposeError(f"unknown compose action: {action!r}")
