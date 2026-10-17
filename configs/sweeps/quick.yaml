@@ -1,0 +1,43 @@
+# Rover Link quick sweep (PRD section 6, the definition-of-done matrix):
+# 6 conditions x 2 profiles x 1 repetition x 30 s. The full suite runs this
+# in under 12 minutes on the development machine.
+#
+# Schema:
+#   duration_s:  measurement window in seconds (messages counted on
+#                [t_warm_ns, t_end_ns] by t_sent_ns)
+#   warmup_s:    excluded window after apply (decision K27 default: 5 s)
+#   conditions:  {id, loss_pct, loss_model: bernoulli|gemodel,
+#                 ge: {p, r, h, k}, delay_ms, jitter_ms,
+#                 rate_kbit: null = no cap, limit_pkts: null = derived}
+#   profiles:    baseline | tuned
+#
+# Condition IDs are fixed by PRD section 6; the resume line reads
+# c03_l20_d100_r2000 and c04_l5_d100_r800 from this matrix.
+duration_s: 30
+warmup_s: 5
+conditions:
+  - id: c00_clean_d50
+    loss_pct: 0
+    delay_ms: 50
+  - id: c01_l5_d100
+    loss_pct: 5
+    delay_ms: 100
+  - id: c02_l10_d100_r2000
+    loss_pct: 10
+    delay_ms: 100
+    rate_kbit: 2000
+  - id: c03_l20_d100_r2000
+    loss_pct: 20
+    delay_ms: 100
+    rate_kbit: 2000
+  - id: c04_l5_d100_r800
+    loss_pct: 5
+    delay_ms: 100
+    rate_kbit: 800
+  - id: c05_l40_d300_r1000
+    loss_pct: 40
+    delay_ms: 300
+    rate_kbit: 1000
+profiles:
+  - baseline
+  - tuned

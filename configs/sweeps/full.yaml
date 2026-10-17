@@ -1,0 +1,107 @@
+# Rover Link full sweep (PRD section 6): a loss sweep, a latency sweep, a
+# rate sweep and two bursty-loss cells, de-duplicated by condition ID
+# (17 unique conditions), x 2 profiles x 3 repetitions x 60 s. Published
+# results come from this matrix with --reps 3.
+#
+# Schema:
+#   duration_s:  measurement window in seconds (messages counted on
+#                [t_warm_ns, t_end_ns] by t_sent_ns)
+#   warmup_s:    excluded window after apply (decision K27 default: 5 s)
+#   conditions:  {id, loss_pct, loss_model: bernoulli|gemodel,
+#                 ge: {p, r, h, k}, delay_ms, jitter_ms,
+#                 rate_kbit: null = no cap, limit_pkts: null = derived}
+#   profiles:    baseline | tuned
+#
+# The bursty cells use netem `loss gemodel p r 1-h 1-k` with an average loss
+# of about 10% and a mean bad-state burst of 1/r packets (4 and 8 here).
+duration_s: 60
+warmup_s: 5
+conditions:
+  # Loss sweep: loss 0-40% at 100 ms / 2000 kbit.
+  - id: l0_d100_r2000
+    loss_pct: 0
+    delay_ms: 100
+    rate_kbit: 2000
+  - id: l5_d100_r2000
+    loss_pct: 5
+    delay_ms: 100
+    rate_kbit: 2000
+  - id: l10_d100_r2000
+    loss_pct: 10
+    delay_ms: 100
+    rate_kbit: 2000
+  - id: l20_d100_r2000
+    loss_pct: 20
+    delay_ms: 100
+    rate_kbit: 2000
+  - id: l30_d100_r2000
+    loss_pct: 30
+    delay_ms: 100
+    rate_kbit: 2000
+  - id: l40_d100_r2000
+    loss_pct: 40
+    delay_ms: 100
+    rate_kbit: 2000
+  # Latency sweep: 50-500 ms at 5% / 2000 kbit (the 100 ms cell above is
+  # the same condition, hence de-duplicated).
+  - id: l5_d50_r2000
+    loss_pct: 5
+    delay_ms: 50
+    rate_kbit: 2000
+  - id: l5_d200_r2000
+    loss_pct: 5
+    delay_ms: 200
+    rate_kbit: 2000
+  - id: l5_d300_r2000
+    loss_pct: 5
+    delay_ms: 300
+    rate_kbit: 2000
+  - id: l5_d500_r2000
+    loss_pct: 5
+    delay_ms: 500
+    rate_kbit: 2000
+  # Rate sweep: unlimited to 500 kbit at 5% / 100 ms (the 2000 kbit cell
+  # above is de-duplicated).
+  - id: l5_d100
+    loss_pct: 5
+    delay_ms: 100
+  - id: l5_d100_r4000
+    loss_pct: 5
+    delay_ms: 100
+    rate_kbit: 4000
+  - id: l5_d100_r1000
+    loss_pct: 5
+    delay_ms: 100
+    rate_kbit: 1000
+  - id: l5_d100_r800
+    loss_pct: 5
+    delay_ms: 100
+    rate_kbit: 800
+  - id: l5_d100_r500
+    loss_pct: 5
+    delay_ms: 100
+    rate_kbit: 500
+  # Bursty loss at 100 ms / 2000 kbit: ~10% average, 4- and 8-packet bursts.
+  - id: ge10_b4_d100_r2000
+    loss_pct: 10.1
+    loss_model: gemodel
+    ge:
+      p: 0.0278
+      r: 0.25
+      h: 0.0
+      k: 0.999
+    delay_ms: 100
+    rate_kbit: 2000
+  - id: ge10_b8_d100_r2000
+    loss_pct: 10.1
+    loss_model: gemodel
+    ge:
+      p: 0.01389
+      r: 0.125
+      h: 0.0
+      k: 0.999
+    delay_ms: 100
+    rate_kbit: 2000
+profiles:
+  - baseline
+  - tuned
