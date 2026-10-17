@@ -1,0 +1,5 @@
+.orchestration/
+.worktrees/
+.env
+runs/
+.DS_Store
