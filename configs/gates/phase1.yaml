@@ -1,0 +1,116 @@
+# Phase 1 gates (PRD section 12), evaluated against a results directory with
+# `rover-link gate <dir> --gates configs/gates/phase1.yaml`.
+#
+# Each gate lists checks that must all pass. A check selects rows of
+# summary.csv by condition and/or profile (omitted = any row), aggregates the
+# selected column over reps with the gate's `agg` (median), and compares the
+# result with `op`/`value`. `scope: every_row` applies the comparison to every
+# selected row instead of the aggregate. `other_profile` compares the subject
+# aggregate against the same condition and column for another profile. A NaN
+# anywhere in the data a check uses fails that check. Gate G9 reads
+# bypass.json (decision K28); a missing file fails it.
+
+agg: median
+gates:
+  - id: G1
+    title: clean teleop p50 in range
+    checks:
+      - condition: c00_clean_d50
+        profile: tuned
+        column: teleop_p50_ms
+        op: between
+        value: [50, 75]
+
+  - id: G2
+    title: RTT is twice the configured one-way delay
+    checks:
+      - condition: c00_clean_d50
+        profile: tuned
+        column: rtt_p50_ms
+        op: between
+        value: [85, 115]
+      - condition: c01_l5_d100
+        profile: tuned
+        column: rtt_p50_ms
+        op: between
+        value: [170, 230]
+
+  - id: G3
+    title: teleop p95 under loss and below baseline
+    checks:
+      - condition: c03_l20_d100_r2000
+        profile: tuned
+        column: teleop_p95_ms
+        op: "<="
+        value: 400
+      - condition: c03_l20_d100_r2000
+        profile: tuned
+        column: teleop_p95_ms
+        op: "<"
+        other_profile: baseline
+
+  - id: G4
+    title: telemetry delivery under loss
+    checks:
+      - condition: c03_l20_d100_r2000
+        profile: tuned
+        column: telemetry_delivery
+        op: ">="
+        value: 0.75
+
+  - id: G5
+    title: video stalls under a cap and below baseline
+    checks:
+      - condition: c04_l5_d100_r800
+        profile: tuned
+        column: video_stall_pct
+        op: "<="
+        value: 10
+      - condition: c04_l5_d100_r800
+        profile: tuned
+        column: video_stall_pct
+        op: "<"
+        other_profile: baseline
+
+  - id: G6
+    title: science integrity and reliable delivery
+    checks:
+      - scope: every_row
+        profile: tuned
+        column: science_crc_fail
+        op: "=="
+        value: 0
+      - condition: c02_l10_d100_r2000
+        profile: tuned
+        column: science_delivery
+        op: ">="
+        value: 0.95
+
+  - id: G7
+    title: every condition read back
+    checks:
+      - scope: every_row
+        column: readback_ok
+        op: "=="
+        value: true
+
+  - id: G8
+    title: every bag closed and populated
+    checks:
+      - scope: every_row
+        column: bag_ok
+        op: "=="
+        value: true
+
+  - id: G9
+    title: bypass and failsafe check
+    bypass:
+      blackout_delivered:
+        op: "=="
+        value: 0
+      failsafe_ms:
+        op: "<="
+        value: 600
+      rearm_ms:
+        op: "<="
+        value: 3000
