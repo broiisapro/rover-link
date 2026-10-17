@@ -1,2 +1,170 @@
+"""Markdown report and resume line for analyzed sweep results (FR-1.19, FR-1.24).
+
+``report.md`` contains the full summary table, states the backend, the
+netem-seeding limitation and that every result is emulated, and carries a
+fidelity note when the relay backend was used. ``--resume-line`` prints the
+resume line filled from fixed definitions: X is the tuned ``teleop_p95_ms``
+median at ``l20_d100_r2000``, B the baseline median there, Y is
+``100 * (1 - tuned / baseline)`` of ``video_stall_pct`` at ``l5_d100_r800``
+(integers, rounded half up), and Z is ``failsafe_ms`` from ``bypass.json``
+when the file is present. A contended row or a NaN used by the definitions
+refuses the line with an error.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from statistics import median
+from typing import Any
+
+import pandas as pd
+
+from rover_link_harness.schemas import SUMMARY_COLUMNS
+
+REPORT_FILE = "report.md"
+BYPASS_FILE = "bypass.json"
+TELEOP_CONDITION = "l20_d100_r2000"
+VIDEO_CONDITION = "l5_d100_r800"
+
+EMULATION_NOTE = (
+    "Every result in this report is emulated: the rover and base are two "
+    "containers on one machine and the radio is a Linux traffic-shaping "
+    "emulation. There is no rover, radio or camera hardware."
+)
+SEEDING_NOTE = (
+    "netem's randomness cannot be seeded, so each cell is repeated and the "
+    "figures in summary.csv report one row per repetition; the plots use the "
+    "median with the min-max range over repetitions."
+)
+
+
+def read_summary(directory: Path) -> list[dict[str, Any]]:
+    path = directory / "summary.csv"
+    if not path.exists():
+        raise ValueError(f"{path} not found")
+    return pd.read_csv(path).to_dict("records")
+
+
+def read_bypass(directory: Path) -> dict[str, Any] | None:
+    path = directory / BYPASS_FILE
+    if not path.exists():
+        return None
+    return json.loads(path.read_text())
+
+
+def _is_nan(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return value is None
+    try:
+        return math.isnan(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _format(value: Any, column: str) -> str:
+    if _is_nan(value):
+        return "nan"
+    if isinstance(value, bool):
+        return str(value)
+    if column in ("loss_pct", "teleop_delivery", "telemetry_delivery", "science_delivery"):
+        return f"{float(value):.4g}"
+    if isinstance(value, float):
+        return f"{value:.4g}"
+    return str(value)
+
+
+def _backends(rows: list[dict[str, Any]]) -> list[str]:
+    return sorted({str(row["backend"]) for row in rows if row.get("backend")})
+
+
+def render_report(rows: list[dict[str, Any]]) -> str:
+    backends = _backends(rows)
+    lines = [
+        "# Rover Link — sweep report",
+        "",
+        EMULATION_NOTE,
+        "",
+        f"Backend(s): {', '.join(backends) if backends else 'unknown'}.",
+        "",
+        SEEDING_NOTE,
+    ]
+    if "relay" in backends:
+        lines += [
+            "",
+            "Fidelity note: at least one cell used the userspace relay backend "
+            "(`backend: relay`), which approximates delay, loss and rate limiting "
+            "in userspace and is not equivalent to kernel netem.",
+        ]
+    lines += ["", "## Summary", ""]
+    header = "| " + " | ".join(SUMMARY_COLUMNS) + " |"
+    divider = "|" + "|".join(["---"] * len(SUMMARY_COLUMNS)) + "|"
+    lines.append(header)
+    lines.append(divider)
+    for row in rows:
+        cells = [_format(row.get(column), column) for column in SUMMARY_COLUMNS]
+        lines.append("| " + " | ".join(cells) + " |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def round_half_up(value: float) -> int:
+    return math.floor(value + 0.5)
+
+
+def _select(rows: list[dict[str, Any]], suffix: str, profile: str) -> list[dict[str, Any]]:
+    return [
+        row
+        for row in rows
+        if (str(row.get("condition_id")) == suffix or str(row.get("condition_id")).endswith(suffix))
+        and str(row.get("profile")) == profile
+    ]
+
+
+def _aggregate(rows: list[dict[str, Any]], suffix: str, profile: str, column: str) -> float:
+    selected = _select(rows, suffix, profile)
+    if not selected:
+        raise ValueError(f"no {profile} rows for condition *{suffix} in summary.csv")
+    values = [float(row[column]) for row in selected]
+    contended = [row for row in selected if bool(row.get("contended"))]
+    if contended:
+        labels = ", ".join(
+            f"{row['condition_id']}/{row['profile']}#{row['rep']}" for row in contended
+        )
+        raise ValueError(f"resume line refuses contended data: {labels}")
+    if any(math.isnan(value) for value in values):
+        raise ValueError(f"resume line refuses NaN in {column} for condition *{suffix} ({profile})")
+    return float(median(values))
+
+
+def render_resume_line(rows: list[dict[str, Any]], bypass: dict[str, Any] | None) -> str:
+    tuned_teleop = _aggregate(rows, TELEOP_CONDITION, "tuned", "teleop_p95_ms")
+    baseline_teleop = _aggregate(rows, TELEOP_CONDITION, "baseline", "teleop_p95_ms")
+    tuned_stall = _aggregate(rows, VIDEO_CONDITION, "tuned", "video_stall_pct")
+    baseline_stall = _aggregate(rows, VIDEO_CONDITION, "baseline", "video_stall_pct")
+    if baseline_stall == 0:
+        raise ValueError("resume line cannot compute the stall reduction: baseline stall is 0")
+
+    teleop_ms = round_half_up(tuned_teleop)
+    stock_ms = round_half_up(baseline_teleop)
+    stall_cut = round_half_up(100.0 * (1.0 - tuned_stall / baseline_stall))
+
+    line = (
+        f"Rover Link — teleop p95 {teleop_ms} ms at 20% loss (stock {stock_ms} ms); "
+        f"video stalls cut {stall_cut}% under an 800 kbit/s cap"
+    )
+    failsafe_ms = bypass.get("failsafe_ms") if bypass else None
+    if failsafe_ms is not None:
+        line += f"; failsafe {round_half_up(float(failsafe_ms))} ms"
+    return line
+
+
 def main(**options: object) -> int:
-    raise NotImplementedError
+    directory = Path(str(options["directory"]))
+    rows = read_summary(directory)
+    bypass = read_bypass(directory)
+    (directory / REPORT_FILE).write_text(render_report(rows))
+    if bool(options.get("resume_line")):
+        print(render_resume_line(rows, bypass))
+    return 0

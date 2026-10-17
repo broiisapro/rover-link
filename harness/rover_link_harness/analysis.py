@@ -17,6 +17,8 @@ from typing import Any
 import pandas as pd
 
 from rover_link_harness.metrics import BAG_REQUIRED_TOPICS, bag_topic_counts, summarize_cell
+from rover_link_harness.plots import write_plots
+from rover_link_harness.report import REPORT_FILE, render_report
 from rover_link_harness.schemas import SUMMARY_COLUMNS, SummaryRow
 
 SUMMARY_FILE = "summary.csv"
@@ -119,9 +121,11 @@ def analyze(directory: Path) -> dict[str, Any]:
         json.dumps({"required_topics": list(BAG_REQUIRED_TOPICS), "cells": bags_cells}, indent=2)
         + "\n"
     )
+    plots = write_plots(rows, directory)
+    (directory / REPORT_FILE).write_text(render_report([row.model_dump() for row in rows]))
     meta = build_meta(directory, cells, rows)
     (directory / META_FILE).write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
-    return {"cells": cells, "rows": rows, "meta": meta}
+    return {"cells": cells, "rows": rows, "meta": meta, "plots": plots}
 
 
 def main(**options: object) -> int:
