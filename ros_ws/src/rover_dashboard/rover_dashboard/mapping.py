@@ -213,10 +213,6 @@ class DashboardLogger:
         self.dropped = 0
         self.errors = 0
 
-    @property
-    def mapper(self) -> EntityMapper:
-        return self._mapper
-
     def submit(self, topic: str, cls: str, message: Any, t_ns: int) -> bool:
         try:
             self._queue.put_nowait((topic, cls, message, t_ns))
