@@ -1,0 +1,329 @@
+"""netem impairment backend: build, apply and verify ``tc netem`` conditions.
+
+The module is split so the interesting logic is pure and unit-testable:
+
+- ``build_netem_args(params)`` renders a :class:`ConditionParams` into the
+  arguments that follow ``netem`` in a ``tc qdisc replace`` command.
+- ``parse_readback(tc_json)`` normalises the JSON from ``tc -j qdisc show``
+  into the same units the condition is expressed in.
+- ``readback_matches(params, readback)`` is the single implementation of
+  "does this readback match the requested condition" (decision K29); the
+  analysis imports it for ``readback_ok``.
+- ``NetemBackend`` runs the commands in both containers through an injected
+  ``ContainerExec`` callable, resolves each side's radio interface with
+  ``ip -o route get <peer-ip>`` and raises :class:`ImpairError` on any
+  readback mismatch.
+
+Units follow decision K19, copied from the kickoff ``tc -j`` fixtures:
+
+- delay and jitter are reported in **seconds** by ``tc``;
+- rate is reported in **bytes per second**;
+- loss is reported as a **fraction**.
+
+Every rate in this module is in kbit/s and the builder emits only ``kbit``
+(``kbps`` in tc means kilobytes per second and is never emitted). Rates are
+applied per direction, so a condition of "delay 100, loss 5" means 100 ms and
+5% independently on each side's egress.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Callable, Sequence
+from subprocess import CompletedProcess
+
+from rover_link_harness.impair.base import ImpairError
+from rover_link_harness.schemas import ConditionParams, ProbeResult, Readback
+
+ContainerExec = Callable[[str, Sequence[str]], CompletedProcess]
+
+SIDES: tuple[str, ...] = ("rover", "base")
+PEER: dict[str, str] = {"rover": "base", "base": "rover"}
+
+MSS_BYTES = 1500
+BUFFER_FRACTION = 0.1
+MIN_LIMIT_PKTS = 10
+
+DELAY_TOLERANCE_MS = 0.5
+LOSS_TOLERANCE = 0.001
+RATE_TOLERANCE_KBIT = 1e-6
+GE_TOLERANCE = 0.001
+
+_NO_QDISC_MARKERS = (
+    "no such file or directory",
+    "cannot delete qdisc with handle of zero",
+    "invalid handle",
+)
+
+
+def default_limit(rate_kbit: int | float | None) -> int | None:
+    """Default netem ``limit``: about 100 ms of full-size packets.
+
+    Returns ``None`` when there is no rate clause, so the builder omits the
+    option and netem's own default applies.
+    """
+    if not rate_kbit:
+        return None
+    packets = math.ceil(float(rate_kbit) * 1000 * BUFFER_FRACTION / (8 * MSS_BYTES))
+    return max(MIN_LIMIT_PKTS, packets)
+
+
+def _number(value: float) -> str:
+    return f"{value:g}"
+
+
+def build_netem_args(params: ConditionParams) -> list[str]:
+    """Render the arguments after ``netem`` for ``tc qdisc replace``.
+
+    Order matches FR-1.17: ``delay <d>ms [<j>ms distribution normal]
+    loss <p>% | loss gemodel <p> <r> <1-h> <1-k> rate <r>kbit limit <n>``.
+    """
+    args = ["delay", f"{params.delay_ms}ms"]
+    if params.jitter_ms:
+        args += [f"{params.jitter_ms}ms", "distribution", "normal"]
+    if params.loss_model == "gemodel":
+        ge = params.ge
+        if ge is None:
+            raise ImpairError("gemodel loss requires ge parameters (p, r, h, k)")
+        args += [
+            "loss",
+            "gemodel",
+            _number(ge.p),
+            _number(ge.r),
+            _number(1 - ge.h),
+            _number(1 - ge.k),
+        ]
+    else:
+        args += ["loss", f"{_number(params.loss_pct)}%"]
+    if params.rate_kbit:
+        args += ["rate", f"{int(params.rate_kbit)}kbit"]
+    limit = params.limit_pkts if params.limit_pkts is not None else default_limit(params.rate_kbit)
+    if limit is not None:
+        args += ["limit", str(int(limit))]
+    return args
+
+
+def parse_interface(ip_route_output: str) -> str | None:
+    """Extract the interface from ``ip -o route get <ip>`` output."""
+    fields = ip_route_output.split()
+    try:
+        index = fields.index("dev")
+    except ValueError:
+        return None
+    if index + 1 >= len(fields):
+        return None
+    return fields[index + 1]
+
+
+def parse_readback(tc_json: list | dict) -> dict:
+    """Normalise ``tc -j qdisc show`` output into condition units.
+
+    Accepts the raw JSON list or an already-normalised dict (returned as is).
+    A missing or non-netem root qdisc yields ``present: False``.
+    """
+    if isinstance(tc_json, dict):
+        return tc_json
+    entry = None
+    for candidate in tc_json:
+        if isinstance(candidate, dict) and candidate.get("kind") == "netem":
+            entry = candidate
+            break
+    parsed: dict = {
+        "present": entry is not None,
+        "kind": entry.get("kind") if entry else None,
+        "delay_ms": 0.0,
+        "jitter_ms": 0.0,
+        "loss_model": "bernoulli",
+        "loss_pct": 0.0,
+        "ge": None,
+        "rate_kbit": None,
+        "limit_pkts": None,
+    }
+    if entry is None:
+        return parsed
+
+    options = entry.get("options") or {}
+    delay = options.get("delay") or {}
+    parsed["delay_ms"] = float(delay.get("delay", 0.0)) * 1000.0
+    parsed["jitter_ms"] = float(delay.get("jitter", 0.0)) * 1000.0
+
+    loss_random = options.get("loss-random")
+    loss_gemodel = options.get("loss-gemodel")
+    if loss_gemodel is not None:
+        parsed["loss_model"] = "gemodel"
+        parsed["ge"] = {
+            "p": float(loss_gemodel.get("p", 0.0)),
+            "r": float(loss_gemodel.get("r", 0.0)),
+            "h": 1.0 - float(loss_gemodel.get("1-h", 1.0)),
+            "k": 1.0 - float(loss_gemodel.get("1-k", 1.0)),
+        }
+    elif loss_random is not None:
+        parsed["loss_pct"] = float(loss_random.get("loss", 0.0)) * 100.0
+
+    rate = options.get("rate")
+    if rate is not None and float(rate.get("rate", 0.0)) > 0:
+        parsed["rate_kbit"] = float(rate["rate"]) * 8.0 / 1000.0
+
+    limit = options.get("limit")
+    if limit is not None:
+        parsed["limit_pkts"] = int(limit)
+    return parsed
+
+
+def readback_matches(params: ConditionParams, readback: list | dict) -> bool:
+    """True when a parsed ``tc -j`` readback matches the requested condition.
+
+    Tolerances (decision K19): delay and jitter within ±0.5 ms, Bernoulli loss
+    within ±0.001, rates exact after unit conversion, GE parameters within
+    ±0.001. For gemodel conditions the average ``loss_pct`` is not compared;
+    the model parameters are. When no rate is requested, a rate clause in the
+    readback is a mismatch. ``limit`` is compared only when the request
+    produces one (an explicit ``limit_pkts`` or a default from the rate).
+    """
+    data = parse_readback(readback)
+    if not data.get("present"):
+        return False
+    if abs(float(data.get("delay_ms", 0.0)) - params.delay_ms) > DELAY_TOLERANCE_MS:
+        return False
+    if abs(float(data.get("jitter_ms", 0.0)) - params.jitter_ms) > DELAY_TOLERANCE_MS:
+        return False
+
+    if params.loss_model == "gemodel":
+        if data.get("loss_model") != "gemodel" or not data.get("ge"):
+            return False
+        ge = data["ge"]
+        if params.ge is None:
+            return False
+        for key in ("p", "r", "h", "k"):
+            if abs(float(ge[key]) - float(getattr(params.ge, key))) > GE_TOLERANCE:
+                return False
+    else:
+        if data.get("loss_model") != "bernoulli":
+            return False
+        if abs(float(data.get("loss_pct", 0.0)) - params.loss_pct) > LOSS_TOLERANCE:
+            return False
+
+    readback_rate = data.get("rate_kbit")
+    if params.rate_kbit:
+        if readback_rate is None:
+            return False
+        if abs(float(readback_rate) - float(params.rate_kbit)) > RATE_TOLERANCE_KBIT:
+            return False
+    elif readback_rate:
+        return False
+
+    expected_limit = (
+        params.limit_pkts if params.limit_pkts is not None else default_limit(params.rate_kbit)
+    )
+    if expected_limit is not None and data.get("limit_pkts") != int(expected_limit):
+        return False
+    return True
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
+
+
+class NetemBackend:
+    """``ImpairBackend`` that applies ``tc netem`` inside both containers.
+
+    ``exec_in(side, argv)`` must run ``argv`` in the named side's container
+    and return a :class:`subprocess.CompletedProcess`. The backend never
+    assumes an interface name: each side's radio interface is resolved from
+    ``getent hosts <peer>`` followed by ``ip -o route get <peer-ip>``.
+    """
+
+    name = "netem"
+
+    def __init__(self, exec_in: ContainerExec, sides: Sequence[str] = SIDES) -> None:
+        self._exec_in = exec_in
+        self._sides = tuple(sides)
+        self._interfaces: dict[str, str] = {}
+
+    def _run(self, side: str, argv: Sequence[str]) -> CompletedProcess:
+        result = self._exec_in(side, list(argv))
+        if result.returncode != 0:
+            reason = _one_line(result.stderr or result.stdout)
+            raise ImpairError(f"{side}: {' '.join(argv)} failed: {reason}")
+        return result
+
+    def interface(self, side: str) -> str:
+        """Resolve and cache the radio interface of one side."""
+        cached = self._interfaces.get(side)
+        if cached:
+            return cached
+        peer = PEER.get(side, side)
+        hosts = self._run(side, ["getent", "hosts", peer])
+        fields = hosts.stdout.split()
+        if not fields:
+            raise ImpairError(f"{side}: could not resolve {peer}")
+        peer_ip = fields[0]
+        route = self._run(side, ["ip", "-o", "route", "get", peer_ip])
+        interface = parse_interface(route.stdout)
+        if interface is None:
+            raise ImpairError(f"{side}: could not find the interface for {peer_ip}")
+        self._interfaces[side] = interface
+        return interface
+
+    def probe(self) -> ProbeResult:
+        """Try a minimal netem qdisc on each side and remove it again."""
+        for side in self._sides:
+            try:
+                interface = self.interface(side)
+                self._run(
+                    side,
+                    ["tc", "qdisc", "add", "dev", interface, "root", "netem", "delay", "1ms"],
+                )
+            except ImpairError as exc:
+                return ProbeResult(available=False, detail=str(exc))
+            self._run(side, ["tc", "qdisc", "del", "dev", interface, "root"])
+        return ProbeResult(available=True, detail="qdisc netem accepted on both sides")
+
+    def apply(self, cond: ConditionParams) -> Readback:
+        """Apply the condition to both radio egress paths and verify readback."""
+        args = build_netem_args(cond)
+        interfaces = {side: self.interface(side) for side in self._sides}
+        for side in self._sides:
+            self._run(
+                side,
+                [
+                    "tc",
+                    "qdisc",
+                    "replace",
+                    "dev",
+                    interfaces[side],
+                    "root",
+                    "netem",
+                    *args,
+                ],
+            )
+
+        readback: dict[str, list] = {}
+        for side in self._sides:
+            result = self._run(side, ["tc", "-j", "qdisc", "show", "dev", interfaces[side]])
+            try:
+                raw = json.loads(result.stdout)
+            except json.JSONDecodeError as exc:
+                raise ImpairError(f"{side}: tc -j output is not JSON: {exc}") from exc
+            if not readback_matches(cond, raw):
+                raise ImpairError(
+                    f"{side}: netem readback does not match the condition: "
+                    f"{json.dumps(parse_readback(raw), sort_keys=True)}"
+                )
+            readback[side] = raw
+        return Readback(rover=readback["rover"], base=readback["base"], ok=True)
+
+    def clear(self) -> None:
+        """Remove the root qdisc on both sides; a missing qdisc is fine."""
+        for side in self._sides:
+            interface = self.interface(side)
+            result = self._exec_in(side, ["tc", "qdisc", "del", "dev", interface, "root"])
+            if result.returncode == 0:
+                continue
+            reason = (result.stderr or result.stdout).lower()
+            if any(marker in reason for marker in _NO_QDISC_MARKERS):
+                continue
+            raise ImpairError(
+                f"{side}: tc qdisc del failed: {_one_line(result.stderr or result.stdout)}"
+            )
