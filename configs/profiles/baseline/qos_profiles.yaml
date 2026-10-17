@@ -1,0 +1,56 @@
+# Baseline profile: stock rmw_zenoh behaviour. Every class is reliable,
+# keep_last 10, volatile, with no Zenoh priority or congestion control.
+classes:
+  estop:
+    reliability: reliable
+    history: keep_last
+    depth: 10
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: null
+    congestion_control: null
+
+  teleop:
+    reliability: reliable
+    history: keep_last
+    depth: 10
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: null
+    congestion_control: null
+
+  telemetry:
+    reliability: reliable
+    history: keep_last
+    depth: 10
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: null
+    congestion_control: null
+
+  science:
+    reliability: reliable
+    history: keep_last
+    depth: 10
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: null
+    congestion_control: null
+
+  video:
+    reliability: reliable
+    history: keep_last
+    depth: 10
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: null
+    congestion_control: null
+
+  link:
+    reliability: reliable
+    history: keep_last
+    depth: 10
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: null
+    congestion_control: null
