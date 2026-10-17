@@ -79,6 +79,14 @@ def test_hold_after_decrease():
     )
 
 
+def test_floor_holds_when_the_budget_is_below_it():
+    controller = AbrController()
+    assert controller.step(_report(loss_pct=10.0), _link(), 0.0, 0.0) == 150
+    assert controller.current_kbps == 150
+    # Already at the floor: no further change is emitted.
+    assert controller.step(_report(loss_pct=10.0), _link(), 100.0, 10.0) is None
+
+
 def test_governor_has_no_ground_truth():
     for key in os.environ:
         assert not key.startswith("RL_COND_"), f"ground truth env {key}"

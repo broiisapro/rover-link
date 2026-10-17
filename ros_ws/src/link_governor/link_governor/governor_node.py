@@ -1,10 +1,192 @@
-"""Rover-side bandwidth governor. Stub until the governor workstream lands."""
+"""Rover-side bandwidth governor node (FR-1.9, FR-1.12).
 
-from rover_link_common.stub import run_stub
+Every second the governor folds the latest receiver report and link-quality
+sample into a capacity estimate, allocates the budget, drives the ABR and
+publishes ``BudgetAllocation`` / ``BitrateCommand``. It also pushes the
+telemetry tier to ``/sim_node`` and the science rate to ``/science_node``
+through an rclpy parameter client; absent nodes are logged once and retried
+on later ticks. On the baseline profile the governor stays passive: no
+allocation, no bitrate commands, no parameter writes.
+"""
+
+from __future__ import annotations
+
+import os
+
+import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rclpy.parameter_client import AsyncParameterClient
+from rover_link_common.budget import load_budget
+from rover_link_common.classes import TopicClass
+from rover_link_common.events import now_ns
+from rover_link_common.qos import profile_for
+from rover_link_msgs.msg import BitrateCommand, BudgetAllocation, LinkQuality, ReceiverReport
+
+from link_governor.governor import GovernorCore, GovernorRunner
+
+ALLOCATION_TOPIC = "/rl/budget/allocation"
+BITRATE_TOPIC = "/rl/video/bitrate_cmd"
+QUALITY_TOPIC = "/rl/link/quality/rover"
+REPORT_TOPIC = "/rl/video/receiver_report"
+TICK_PERIOD_S = 1.0
+SIM_NODE = "sim_node"
+SCIENCE_NODE = "science_node"
+
+
+class RosGovernorPublisher:
+    """BudgetAllocation and BitrateCommand publishers."""
+
+    def __init__(self, node: Node, profile: str) -> None:
+        self._allocation_pub = node.create_publisher(
+            BudgetAllocation,
+            ALLOCATION_TOPIC,
+            profile_for(TopicClass.LINK, profile, ALLOCATION_TOPIC),
+        )
+        self._bitrate_pub = node.create_publisher(
+            BitrateCommand,
+            BITRATE_TOPIC,
+            profile_for(TopicClass.LINK, profile, BITRATE_TOPIC),
+        )
+
+    def publish_allocation(
+        self, capacity_kbps: float, allocation: dict[TopicClass, float], t_ns: int
+    ) -> None:
+        msg = BudgetAllocation()
+        msg.t_ns = int(t_ns)
+        msg.capacity_kbps = float(capacity_kbps)
+        msg.classes = [cls.value for cls in TopicClass]
+        msg.kbps = [float(allocation[cls]) for cls in TopicClass]
+        self._allocation_pub.publish(msg)
+
+    def publish_bitrate(self, bitrate_kbps: int, reason: str) -> None:
+        msg = BitrateCommand()
+        msg.bitrate_kbps = int(bitrate_kbps)
+        msg.reason = reason
+        self._bitrate_pub.publish(msg)
+
+
+class RosParameterSink:
+    """Sets one parameter on one remote node, retrying until it is accepted.
+
+    A missing node, a node without the parameter declared yet (the foundation
+    stubs) or a transport error leaves the request pending and a periodic
+    timer retries it, so the value lands as soon as the target node is ready.
+    """
+
+    def __init__(self, node: Node, remote_name: str, log=None, retry_period_s: float = 5.0) -> None:
+        self.remote_name = remote_name
+        self._client = AsyncParameterClient(node, remote_name)
+        self._log = log
+        self._pending: tuple[str, float] | None = None
+        self._logged_failure = False
+        node.create_timer(retry_period_s, self._retry)
+
+    def ready(self) -> bool:
+        return self._client.services_are_ready()
+
+    def set(self, name: str, value: float) -> None:
+        self._pending = (name, float(value))
+        self._send(name, float(value))
+
+    def _retry(self) -> None:
+        if self._pending is not None:
+            self._send(*self._pending)
+
+    def _send(self, name: str, value: float) -> None:
+        if not self.ready():
+            return
+        future = self._client.set_parameters([Parameter(name, value=value)])
+
+        def on_done(done_future, parameter_name: str = name) -> None:
+            try:
+                response = done_future.result()
+            except Exception as exc:
+                self._report_failure(parameter_name, str(exc))
+                return
+            for result in response.results:
+                if not result.successful:
+                    self._report_failure(parameter_name, result.reason or "rejected")
+                    return
+            if self._pending == (parameter_name, value):
+                self._pending = None
+            self._logged_failure = False
+
+        future.add_done_callback(on_done)
+
+    def _report_failure(self, name: str, detail: str) -> None:
+        if self._log is not None and not self._logged_failure:
+            self._log(f"parameter {name} on {self.remote_name} not accepted yet: {detail}")
+            self._logged_failure = True
+
+
+class GovernorNode(Node):
+    """The ROS wrapper around :class:`GovernorRunner`."""
+
+    def __init__(self) -> None:
+        super().__init__("governor_node")
+        profile = os.environ.get("RL_PROFILE", "")
+        if not profile:
+            self.get_logger().error("RL_PROFILE is not set")
+            self.destroy_node()
+            rclpy.shutdown()
+            raise SystemExit(2)
+
+        try:
+            cfg = load_budget(profile)
+        except ValueError as exc:
+            self.get_logger().error(str(exc))
+            self.destroy_node()
+            rclpy.shutdown()
+            raise SystemExit(2) from None
+
+        logger = self.get_logger()
+        self.runner = GovernorRunner(
+            GovernorCore(cfg),
+            RosGovernorPublisher(self, profile),
+            RosParameterSink(self, SIM_NODE, logger.warning),
+            RosParameterSink(self, SCIENCE_NODE, logger.warning),
+            log=logger.warning,
+        )
+        self._report: ReceiverReport | None = None
+        self._link: LinkQuality | None = None
+
+        qos = profile_for(TopicClass.LINK, profile)
+        self.create_subscription(ReceiverReport, REPORT_TOPIC, self._on_report, qos)
+        self.create_subscription(LinkQuality, QUALITY_TOPIC, self._on_link, qos)
+        self.create_timer(TICK_PERIOD_S, self._tick)
+        if cfg.enabled:
+            logger.info("governor active with the tuned budget")
+        else:
+            logger.info("budget disabled (baseline): governor stays passive")
+
+    def _on_report(self, msg: ReceiverReport) -> None:
+        self._report = msg
+
+    def _on_link(self, msg: LinkQuality) -> None:
+        self._link = msg
+
+    def _tick(self) -> None:
+        if self._report is None or self._link is None:
+            return
+        stamp = now_ns()
+        self.runner.tick(self._report, self._link, stamp / 1e9, stamp)
 
 
 def main() -> None:
-    run_stub("link_governor", "governor_node")
+    rclpy.init()
+    node: GovernorNode | None = None
+    try:
+        node = GovernorNode()
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

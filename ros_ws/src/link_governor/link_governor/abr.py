@@ -5,6 +5,10 @@ link-quality samples, never the impairment settings. It multiplies the
 bitrate down on loss or a rising round-trip time and adds a fixed step per
 second when the receiver keeps up, emits at most one change per second, and
 holds for 3 s after a decrease.
+
+The 150 kbit/s floor always applies: when the video budget is below it, the
+controller holds the minimum instead of emitting a zero or sub-minimum
+bitrate that the encoder cannot represent as a stream.
 """
 
 from __future__ import annotations
@@ -68,7 +72,7 @@ class AbrController:
             return None
 
         high = min(MAX_KBPS, float(budget_video_kbps))
-        low = min(MIN_KBPS, high)
+        low = MIN_KBPS
         loss_pct = float(report.frame_loss_pct)
         rtt_min = self._rtt_min()
 

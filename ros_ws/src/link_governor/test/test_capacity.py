@@ -7,7 +7,11 @@ from link_governor.capacity import CapacityEstimator, loss_corrected_kbps
 
 
 def _report(total_rx_kbps: float = 0.0, frame_loss_pct: float = 0.0) -> SimpleNamespace:
-    return SimpleNamespace(total_rx_kbps=total_rx_kbps, frame_loss_pct=frame_loss_pct)
+    return SimpleNamespace(
+        video_rx_kbps=total_rx_kbps,
+        total_rx_kbps=total_rx_kbps,
+        frame_loss_pct=frame_loss_pct,
+    )
 
 
 def _link(rx_kbps: float = 0.0) -> SimpleNamespace:
@@ -34,6 +38,13 @@ def test_capacity_uses_best_of_report_and_monitor():
     assert estimator.update(_report(total_rx_kbps=300.0), _link(rx_kbps=500.0), 0.0) == 500.0
 
 
+def test_reports_without_throughput_hold_the_estimate():
+    estimator = CapacityEstimator()
+    # Non-video traffic alone is not evidence that video bandwidth is absent.
+    assert estimator.update(_report(total_rx_kbps=0.0), _link(rx_kbps=1000.0), 0.0) == 2000.0
+    assert estimator.update(_report(total_rx_kbps=1500.0), _link(), 1.0) == 1500.0
+
+
 def test_capacity_clamps_and_survives_nan():
     estimator = CapacityEstimator(min_kbps=100.0, max_kbps=2000.0)
     assert estimator.update(_report(total_rx_kbps=50.0), _link(), 0.0) == 100.0
@@ -41,5 +52,5 @@ def test_capacity_clamps_and_survives_nan():
 
     estimator = CapacityEstimator()
     nan = float("nan")
-    assert estimator.update(_report(total_rx_kbps=nan), _link(rx_kbps=nan), 0.0) == 100.0
+    assert estimator.update(_report(total_rx_kbps=nan), _link(rx_kbps=nan), 0.0) == 2000.0
     assert estimator.update(_report(total_rx_kbps=800.0, frame_loss_pct=nan), _link(), 1.0) == 800.0
