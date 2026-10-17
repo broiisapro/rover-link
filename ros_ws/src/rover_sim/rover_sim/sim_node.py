@@ -1,12 +1,18 @@
-"""Rover simulator node (FR-1.5).
+"""Rover simulator node (FR-1.5, FR-1.7 rover side).
 
 Integrates differential-drive kinematics at 50 Hz from the latest accepted
 ``TeleopCommand``; commands older than 300 ms are discarded with a log line.
+A link-loss watchdog zeroes the commanded velocity when no heartbeat arrives
+for 500 ms and re-arms after 1.0 s of continuous healthy heartbeats; an
+explicit ``EStop(engaged=true)`` wins and is only cleared by
+``EStop(engaged=false)``.
+
 ``RoverState`` is published at the current telemetry tier (parameter
 ``tier_hz``, 10, 5 or 2 Hz, changeable at runtime) and every published state
-is logged to ``telemetry_tx.jsonl`` with its serialized size and the tier in
-force. The integration uses wall-clock ``dt``, so delayed ticks cannot make
-the simulated motion drift from real time.
+is logged to ``telemetry_tx.jsonl``; received heartbeats go to
+``heartbeat_rx.jsonl`` and every watchdog transition to
+``estop_events.jsonl``. The integration uses wall-clock ``dt``, so delayed
+ticks cannot make the simulated motion drift from real time.
 """
 
 from __future__ import annotations
@@ -20,34 +26,42 @@ from rclpy.serialization import serialize_message
 from rover_link_common import events
 from rover_link_common.classes import TopicClass
 from rover_link_common.qos import profile_for
-from rover_link_msgs.msg import RoverState, TeleopCommand
+from rover_link_msgs.msg import EStop, Heartbeat, RoverState, TeleopCommand
 
 from rover_sim.commands import CommandFilter
 from rover_sim.kinematics import Pose, battery_pct, step
+from rover_sim.watchdog import ARMED, Watchdog
 
 INTEGRATION_HZ = 50.0
 DEFAULT_TIER_HZ = 10.0
 TIER_CHOICES = (10.0, 5.0, 2.0)
 STATE_TOPIC = "/rl/rover/state"
 COMMAND_TOPIC = "/rl/teleop/cmd"
+HEARTBEAT_TOPIC = "/rl/estop/heartbeat"
+ESTOP_TOPIC = "/rl/estop/cmd"
 
 
 def main() -> None:
     rclpy.init()
     node = rclpy.create_node("sim_node")
-    writer = None
+    writers: list[events.EventWriter] = []
     try:
         profile = os.environ.get("RL_PROFILE")
         if not profile:
             node.get_logger().error("RL_PROFILE is not set")
             raise SystemExit(2)
 
-        writer = events.EventWriter(events.stream_path("telemetry_tx"))
+        telemetry_writer = events.EventWriter(events.stream_path("telemetry_tx"))
+        heartbeat_writer = events.EventWriter(events.stream_path("heartbeat_rx"))
+        estop_writer = events.EventWriter(events.stream_path("estop_events"))
+        writers = [telemetry_writer, heartbeat_writer, estop_writer]
+
         publisher = node.create_publisher(
             RoverState, STATE_TOPIC, profile_for(TopicClass.TELEMETRY, profile, STATE_TOPIC)
         )
 
         node.declare_parameter("tier_hz", DEFAULT_TIER_HZ)
+        watchdog = Watchdog()
         state = {
             "pose": Pose(),
             "filter": CommandFilter(),
@@ -55,11 +69,18 @@ def main() -> None:
             "seq": 0,
             "tier_hz": float(node.get_parameter("tier_hz").value),
             "last_step_ns": events.now_ns(),
+            "applied_v": 0.0,
+            "applied_w": 0.0,
         }
         if state["tier_hz"] not in TIER_CHOICES:
             node.get_logger().error(f"tier_hz must be one of {TIER_CHOICES}")
             raise SystemExit(2)
         timers: dict[str, object] = {"publish": None}
+
+        def log_estop_events() -> None:
+            for name, t_ns in watchdog.drain_events():
+                estop_writer.write({"event": name, "t_ns": t_ns})
+                node.get_logger().info(f"estop event: {name}")
 
         def publish_state() -> None:
             pose = state["pose"]
@@ -69,13 +90,13 @@ def main() -> None:
                 x=pose.x,
                 y=pose.y,
                 yaw=pose.yaw,
-                v=state["filter"].linear_x,
-                w=state["filter"].angular_z,
+                v=state["applied_v"],
+                w=state["applied_w"],
                 battery_pct=battery_pct(state["elapsed_s"]),
-                estop_state=RoverState.ARMED,
+                estop_state=watchdog.state,
             )
             publisher.publish(message)
-            writer.write(
+            telemetry_writer.write(
                 {
                     "seq": state["seq"],
                     "t_sent_ns": message.t_sent_ns,
@@ -90,9 +111,15 @@ def main() -> None:
             dt = (now_ns - state["last_step_ns"]) / 1e9
             state["last_step_ns"] = now_ns
             state["elapsed_s"] += dt
-            state["pose"] = step(
-                state["pose"], state["filter"].linear_x, state["filter"].angular_z, dt
-            )
+            watchdog.update(now_ns)
+            log_estop_events()
+            if watchdog.state == ARMED:
+                state["applied_v"] = state["filter"].linear_x
+                state["applied_w"] = state["filter"].angular_z
+            else:
+                state["applied_v"] = 0.0
+                state["applied_w"] = 0.0
+            state["pose"] = step(state["pose"], state["applied_v"], state["applied_w"], dt)
 
         def on_command(message: TeleopCommand) -> None:
             now_ns = events.now_ns()
@@ -108,6 +135,22 @@ def main() -> None:
                     f"discarded stale command seq={message.seq} "
                     f"age_ms={(now_ns - message.t_sent_ns) / 1e6:.1f}"
                 )
+
+        def on_heartbeat(message: Heartbeat) -> None:
+            t_recv_ns = events.now_ns()
+            heartbeat_writer.write(
+                {
+                    "seq": message.seq,
+                    "t_sent_ns": message.t_sent_ns,
+                    "t_recv_ns": t_recv_ns,
+                }
+            )
+            watchdog.on_heartbeat(t_recv_ns)
+            log_estop_events()
+
+        def on_estop(message: EStop) -> None:
+            watchdog.on_estop(events.now_ns(), message.engaged)
+            log_estop_events()
 
         def on_set_parameters(params: list) -> SetParametersResult:
             for parameter in params:
@@ -133,6 +176,18 @@ def main() -> None:
             on_command,
             profile_for(TopicClass.TELEOP, profile, COMMAND_TOPIC),
         )
+        node.create_subscription(
+            Heartbeat,
+            HEARTBEAT_TOPIC,
+            on_heartbeat,
+            profile_for(TopicClass.ESTOP, profile, HEARTBEAT_TOPIC),
+        )
+        node.create_subscription(
+            EStop,
+            ESTOP_TOPIC,
+            on_estop,
+            profile_for(TopicClass.ESTOP, profile, ESTOP_TOPIC),
+        )
         node.create_timer(1.0 / INTEGRATION_HZ, integrate)
         timers["publish"] = node.create_timer(1.0 / state["tier_hz"], publish_state)
         node.get_logger().info(
@@ -142,7 +197,7 @@ def main() -> None:
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        if writer is not None:
+        for writer in writers:
             writer.close()
         node.destroy_node()
         try:
