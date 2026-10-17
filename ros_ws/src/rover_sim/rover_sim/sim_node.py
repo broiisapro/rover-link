@@ -61,7 +61,7 @@ def main() -> None:
         )
 
         node.declare_parameter("tier_hz", DEFAULT_TIER_HZ)
-        watchdog = Watchdog()
+        watchdog = Watchdog(start_ns=events.now_ns())
         state = {
             "pose": Pose(),
             "filter": CommandFilter(),

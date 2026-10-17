@@ -37,12 +37,42 @@ def test_failsafe_after_500ms_silence():
     assert watchdog.drain_events() == []
 
 
-def test_no_engagement_before_the_first_heartbeat():
-    watchdog = Watchdog()
-    for tick in range(1, 20):
-        watchdog.update(tick * 100_000_000)
+def test_engages_when_no_heartbeat_ever_arrives():
+    start = 1_000_000_000
+    watchdog = Watchdog(start_ns=start)
+
+    for tick in range(1, 5):
+        watchdog.update(start + tick * 100_000_000)
     assert watchdog.state == ARMED
     assert watchdog.drain_events() == []
+
+    watchdog.update(start + TIMEOUT_NS)
+    assert watchdog.state == ARMED
+
+    watchdog.update(start + TIMEOUT_NS + 1)
+    assert watchdog.state == LINK_LOSS
+    assert watchdog.drain_events() == [(FAILSAFE_ENGAGED, start + TIMEOUT_NS + 1)]
+
+
+def test_heartbeat_before_timeout_prevents_startup_engagement():
+    watchdog = Watchdog(start_ns=0)
+    watchdog.on_heartbeat(300_000_000)
+    watchdog.update(400_000_000)
+    assert watchdog.state == ARMED
+    assert watchdog.drain_events() == []
+
+
+def test_rearms_after_a_startup_engagement():
+    watchdog = Watchdog(start_ns=0)
+    watchdog.update(TIMEOUT_NS + 1)
+    assert watchdog.state == LINK_LOSS
+    assert watchdog.drain_events() == [(FAILSAFE_ENGAGED, TIMEOUT_NS + 1)]
+
+    t = 1_000_000_000
+    for i in range(11):
+        watchdog.on_heartbeat(t + i * 100_000_000)
+    assert watchdog.state == ARMED
+    assert watchdog.drain_events() == [(FAILSAFE_REARMED, t + REARM_NS)]
 
 
 def test_rearm_after_one_second_of_continuous_heartbeats():
