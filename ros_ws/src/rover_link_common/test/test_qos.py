@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import pytest
 import rclpy.qos
 from rover_link_common import topics
 from rover_link_common.classes import TopicClass
@@ -81,3 +82,61 @@ def test_no_inline_qosprofile():
         if "QoSProfile(" in path.read_text(encoding="utf-8"):
             offenders.append(str(path))
     assert not offenders, f"QoSProfile constructed outside rover_link_common: {offenders}"
+
+
+def _write_profile(tmp_path: Path, body: str) -> None:
+    profile_dir = tmp_path / "profiles" / "broken"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / "qos_profiles.yaml").write_text(body, encoding="utf-8")
+
+
+def test_unknown_profile_raises(monkeypatch, tmp_path):
+    monkeypatch.setenv("RL_CONFIG_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="unknown profile"):
+        profile_for(TopicClass.ESTOP, "missing")
+
+
+def test_unknown_field_raises(monkeypatch, tmp_path):
+    _write_profile(
+        tmp_path,
+        "classes:\n"
+        "  estop:\n"
+        "    reliability: reliable\n"
+        "    history: keep_last\n"
+        "    depth: 1\n"
+        "    durability: volatile\n"
+        "    surprise: 1\n",
+    )
+    monkeypatch.setenv("RL_CONFIG_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="unknown field"):
+        profile_for(TopicClass.ESTOP, "broken")
+
+
+def test_unknown_class_in_file_raises(monkeypatch, tmp_path):
+    _write_profile(
+        tmp_path,
+        "classes:\n"
+        "  teleop2:\n"
+        "    reliability: reliable\n"
+        "    history: keep_last\n"
+        "    depth: 1\n"
+        "    durability: volatile\n",
+    )
+    monkeypatch.setenv("RL_CONFIG_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="unknown class"):
+        profile_for(TopicClass.ESTOP, "broken")
+
+
+def test_deadline_ms_becomes_duration(monkeypatch, tmp_path):
+    _write_profile(
+        tmp_path,
+        "classes:\n"
+        "  estop:\n"
+        "    reliability: reliable\n"
+        "    history: keep_last\n"
+        "    depth: 1\n"
+        "    durability: volatile\n"
+        "    deadline_ms: 100\n",
+    )
+    monkeypatch.setenv("RL_CONFIG_DIR", str(tmp_path))
+    assert profile_for(TopicClass.ESTOP, "broken").deadline.nanoseconds == 100_000_000
