@@ -1,0 +1,68 @@
+# Tuned profile: per-class QoS plus Zenoh priority and congestion control
+# (PRD section 9). Overrides apply to topics that differ from their class.
+classes:
+  estop:
+    reliability: reliable
+    history: keep_last
+    depth: 1
+    durability: transient_local
+    deadline_ms: null
+    zenoh_priority: real_time
+    congestion_control: block
+
+  teleop:
+    reliability: best_effort
+    history: keep_last
+    depth: 1
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: interactive_high
+    congestion_control: drop
+
+  telemetry:
+    reliability: best_effort
+    history: keep_last
+    depth: 1
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: data_high
+    congestion_control: drop
+
+  science:
+    reliability: reliable
+    history: keep_last
+    depth: 10
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: data
+    congestion_control: block
+
+  video:
+    reliability: best_effort
+    history: keep_last
+    depth: 2
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: data_low
+    congestion_control: drop
+
+  link:
+    reliability: best_effort
+    history: keep_last
+    depth: 5
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: interactive_low
+    congestion_control: drop
+
+# The heartbeat is fire-and-forget and must not wait behind the reliable,
+# transient-local e-stop command on the same class.
+overrides:
+  /rl/estop/heartbeat:
+    reliability: best_effort
+    history: keep_last
+    depth: 1
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: real_time
+    congestion_control: block

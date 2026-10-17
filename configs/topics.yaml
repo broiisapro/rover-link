@@ -1,0 +1,121 @@
+#Topic table: the frozen contract of topic names, message types, traffic
+# classes, publishing side and subscribing sides.
+topics:
+  - name: /rl/estop/heartbeat
+    type: rover_link_msgs/msg/Heartbeat
+    class: estop
+    pub: base
+    pub_node: rover_teleop/heartbeat_node
+    sub: [rover]
+
+  - name: /rl/estop/cmd
+    type: rover_link_msgs/msg/EStop
+    class: estop
+    pub: base
+    pub_node: rover_teleop/heartbeat_node
+    sub: [rover]
+
+  - name: /rl/teleop/cmd
+    type: rover_link_msgs/msg/TeleopCommand
+    class: teleop
+    pub: base
+    pub_node: rover_teleop/driver_node
+    sub: [rover]
+
+  - name: /rl/rover/state
+    type: rover_link_msgs/msg/RoverState
+    class: telemetry
+    pub: rover
+    pub_node: rover_sim/sim_node
+    sub: [base, rover]
+
+  - name: /rl/science/sample
+    type: rover_link_msgs/msg/ScienceSample
+    class: science
+    pub: rover
+    pub_node: rover_sim/science_node
+    sub: [base]
+
+  - name: /rl/video/frames
+    type: rover_link_msgs/msg/VideoFrame
+    class: video
+    pub: rover
+    pub_node: rover_video/encoder_node
+    sub: [base]
+
+  - name: /rl/video/receiver_report
+    type: rover_link_msgs/msg/ReceiverReport
+    class: link
+    pub: base
+    pub_node: rover_video/video_receiver_node
+    sub: [rover]
+
+  - name: /rl/video/stats
+    type: rover_link_msgs/msg/VideoStats
+    class: link
+    pub: base
+    pub_node: rover_video/video_receiver_node
+    sub: [base]
+
+  - name: /rl/video/bitrate_cmd
+    type: rover_link_msgs/msg/BitrateCommand
+    class: link
+    pub: rover
+    pub_node: link_governor/governor_node
+    sub: [rover]
+
+  - name: /rl/video/thumb
+    type: sensor_msgs/msg/Image
+    class: link
+    pub: base
+    pub_node: rover_video/video_receiver_node
+    sub: [base]
+
+  - name: /rl/link/probe/rover
+    type: rover_link_msgs/msg/LinkProbe
+    class: link
+    pub: rover
+    pub_node: link_monitor/monitor_node
+    sub: [base]
+
+  - name: /rl/link/probe/base
+    type: rover_link_msgs/msg/LinkProbe
+    class: link
+    pub: base
+    pub_node: link_monitor/monitor_node
+    sub: [rover]
+
+  - name: /rl/link/echo/rover
+    type: rover_link_msgs/msg/LinkProbe
+    class: link
+    pub: base
+    pub_node: link_monitor/monitor_node
+    sub: [rover]
+
+  - name: /rl/link/echo/base
+    type: rover_link_msgs/msg/LinkProbe
+    class: link
+    pub: rover
+    pub_node: link_monitor/monitor_node
+    sub: [base]
+
+  - name: /rl/link/quality/rover
+    type: rover_link_msgs/msg/LinkQuality
+    class: link
+    pub: rover
+    pub_node: link_monitor/monitor_node
+    sub: [rover, base]
+
+  - name: /rl/link/quality/base
+    type: rover_link_msgs/msg/LinkQuality
+    class: link
+    pub: base
+    pub_node: link_monitor/monitor_node
+    sub: [base]
+
+  - name: /rl/budget/allocation
+    type: rover_link_msgs/msg/BudgetAllocation
+    class: link
+    pub: rover
+    pub_node: link_governor/governor_node
+    sub: [rover]
