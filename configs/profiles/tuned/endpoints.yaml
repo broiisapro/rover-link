@@ -1,0 +1,11 @@
+# Zenoh router endpoints for the tuned profile. Starts identical to the
+# baseline; the tuned-profile workstream (Epic 06) adds UDP/priority links
+# here and in the JSON5 files.
+base_router_connect:
+  - tcp/rover:7447
+
+rover_router_listen:
+  - tcp/[::]:7447
+
+base_router_listen:
+  - tcp/[::]:7447

@@ -38,8 +38,10 @@ COPY docker/env.sh /opt/rl/env.sh
 COPY docker/ros2-wrapper.sh /usr/local/bin/ros2
 COPY docker/test-ros.sh /opt/rl/test-ros.sh
 COPY docker/entrypoint.sh /opt/rl/entrypoint.sh
+COPY docker/ready.py /opt/rl/ready.py
+COPY docker/ready.sh /opt/rl/ready.sh
 
-RUN chmod +x /opt/rl/env.sh /usr/local/bin/ros2 /opt/rl/test-ros.sh /opt/rl/entrypoint.sh
+RUN chmod +x /opt/rl/env.sh /usr/local/bin/ros2 /opt/rl/test-ros.sh /opt/rl/entrypoint.sh /opt/rl/ready.py /opt/rl/ready.sh
 
 ENV RMW_IMPLEMENTATION=rmw_zenoh_cpp \
     RL_CONFIG_DIR=/opt/rl/configs

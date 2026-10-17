@@ -1,0 +1,11 @@
+# Zenoh router endpoints for the baseline profile. The node sessions always
+# connect to their local router on 127.0.0.1:7447 (set by compose); these are
+# the router's own endpoints.
+base_router_connect:
+  - tcp/rover:7447
+
+rover_router_listen:
+  - tcp/[::]:7447
+
+base_router_listen:
+  - tcp/[::]:7447

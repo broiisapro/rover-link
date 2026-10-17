@@ -1,0 +1,57 @@
+# Rover Link compose topology. Used only as
+#   docker compose --project-directory . -f docker/compose.yaml <cmd>
+# from the repository root, so relative paths resolve against the root.
+#
+# rover is attached only to the internal radio network; base joins radio and
+# ground and is the only side that can reach the host.
+
+x-rl-service: &rl-service
+  image: ${RL_IMAGE:-rover-link:dev}
+  platform: linux/arm64
+  init: true
+  cap_add:
+    - NET_ADMIN
+  stop_grace_period: 15s
+  volumes:
+    - ./configs:/opt/rl/configs:ro
+    - ./runs:/runs
+
+x-rl-env: &rl-env
+  RMW_IMPLEMENTATION: rmw_zenoh_cpp
+  RL_PROFILE: ${RL_PROFILE:-tuned}
+  RL_RUN_DIR: ${RL_RUN_DIR:-/runs/dev}
+  RL_SEED: ${RL_SEED:-42}
+  RL_RERUN_MODE: ${RL_RERUN_MODE:-save}
+  RL_RERUN_URL: ${RL_RERUN_URL:-rerun+http://host.docker.internal:9876/proxy}
+  RL_RERUN_FILE: ${RL_RERUN_FILE:-}
+  ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-42}
+  RL_CONFIG_DIR: /opt/rl/configs
+  ZENOH_SESSION_CONFIG_URI: /opt/rl/configs/profiles/${RL_PROFILE:-tuned}/zenoh_session.json5
+  ZENOH_CONFIG_OVERRIDE: 'mode="client";connect/endpoints=["tcp/127.0.0.1:7447"];scouting/multicast/enabled=false;scouting/gossip/enabled=false'
+
+services:
+  rover:
+    <<: *rl-service
+    hostname: rover
+    networks:
+      - radio
+    environment:
+      <<: *rl-env
+      RL_SIDE: rover
+
+  base:
+    <<: *rl-service
+    hostname: base
+    networks:
+      - radio
+      - ground
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    environment:
+      <<: *rl-env
+      RL_SIDE: base
+
+networks:
+  radio:
+    internal: true
+  ground: {}
