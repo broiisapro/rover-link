@@ -10,6 +10,7 @@
   <exec_depend>rclpy</exec_depend>
   <exec_depend>rover_link_common</exec_depend>
   <exec_depend>rover_link_msgs</exec_depend>
+  <exec_depend>rover_sim</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
 
