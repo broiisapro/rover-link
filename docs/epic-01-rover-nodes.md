@@ -1,0 +1,122 @@
+# Epic 01 — Rover nodes
+
+## Goal
+
+The rover side of Phase 1: a scripted teleop driver and heartbeat/e-stop on
+base, and a kinematic simulator, link-loss failsafe, science generator and
+base-side loggers on the stack, so telemetry, teleop and science flow over the
+emulated radio as real behaviour instead of foundation stubs. The JSONL
+streams these nodes produce are the input to the harness analysis.
+
+## How it works
+
+| Node (side) | Behaviour | Streams |
+|---|---|---|
+| `rover_teleop/driver_node` (base) | `TeleopCommand` at 20 Hz on `/rl/teleop/cmd` from `configs/teleop_profile.yaml`, expanded with seeded jitter; one wall-clock timer publishes and logs | `teleop_tx.jsonl` |
+| `rover_teleop/heartbeat_node` (base) | `Heartbeat` at 10 Hz on `/rl/estop/heartbeat`; one `EStop` on `/rl/estop/cmd` (reliable, transient-local, depth 1) whenever `estop_engaged` changes, plus the initial state at startup | — |
+| `rover_teleop/teleop_receiver_node` (rover) | records every command with the wall-clock receive stamp and `stale = age > 300 ms` | `teleop_rx.jsonl` |
+| `rover_teleop/base_logger_node` (base) | records rover state and science samples, verifying the sample CRC-32 | `telemetry_rx.jsonl`, `science_rx.jsonl` |
+| `rover_sim/sim_node` (rover) | integrates differential-drive kinematics at 50 Hz from the latest accepted command; publishes `RoverState` at the `tier_hz` tier; runs the failsafe watchdog | `telemetry_tx.jsonl`, `heartbeat_rx.jsonl`, `estop_events.jsonl` |
+| `rover_sim/science_node` (rover) | `ScienceSample` at 1 Hz: 32768-byte payload from `RL_SEED` and the sequence, CRC-32 over it; gated by `ClassRateLimiter` when the profile's budget is enabled | `science_tx.jsonl` |
+
+The profile (`configs/teleop_profile.yaml`) is a loop of straight, turn and
+stop segments. `expand(spec, seed)` adds one seeded draw per segment length;
+velocities are used as authored, so a stop segment is exactly zero.
+
+The watchdog is a pure state machine: `ARMED`, `LINK_LOSS` when no heartbeat
+arrives for more than 500 ms (measured from the first heartbeat, or from
+startup if none ever arrives), and `OPERATOR` for an explicit e-stop, which
+wins over everything and is only left by `EStop(engaged=false)`. Re-arming
+needs 1.0 s of continuous healthy heartbeats; a gap wider than the timeout
+restarts that window. While not `ARMED`, commanded velocity is zero.
+
+## Key decisions and reasoning
+
+- **Exact kinematics.** `step(pose, v, w, dt)` integrates the unicycle model in
+  closed form, so the trajectory does not depend on the step size
+  (`test_step_size_does_not_change_the_result`); timers use wall-clock `dt`, so
+  a delayed tick cannot make simulated time drift. Battery drains linearly at
+  0.05 %/s, documented in `kinematics.py`.
+- **One timer per concern, log in the publish callback.** The driver writes
+  `teleop_tx.jsonl` from the same callback that publishes, so the stream and
+  the wire cannot diverge; the simulator has separate integration (50 Hz) and
+  publish (tier) timers, and recreates the publish timer on a tier change.
+- **Stale commands: record on the base side, discard in the simulator.** The
+  receiver logs the `stale` flag for every command (evidence for analysis) and
+  the simulator refuses to act on a command older than 300 ms, logging each
+  discard. A command exactly at 300 ms is still accepted; the tests pin that
+  boundary independently of the module constant.
+- **The failsafe engages on startup silence.** Silence is measured from
+  `start_ns` until the first heartbeat, so a rover whose heartbeat path is dead
+  from the start reports `LINK_LOSS` and never acts on teleop commands. A stack
+  start logs one brief `failsafe_engaged` and re-arms about a second after
+  heartbeats begin; the 5 s measurement warm-up excludes it, so `failsafe_trips`
+  counts real losses. (Tightened in the follow-up to the original watchdog.)
+- **Operator e-stop is sticky.** `EStop(engaged=true)` sets `OPERATOR` from any
+  state and heartbeats never clear it; leaving it returns to `ARMED` and the
+  next tick re-evaluates the link, so a clear during a blackout is immediately
+  followed by `failsafe_engaged`.
+- **Initial latched e-stop.** `heartbeat_node` publishes one `EStop` with
+  `reason: initial_state` at startup. Readiness requires one message per
+  subscribed topic on a fresh stack, and the command is transient-local, so a
+  rover that joins later immediately learns the operator state.
+- **Guarded shutdown.** Every node wraps `rclpy.try_shutdown()` and re-raises
+  only if the context is still valid afterwards. `try_shutdown()` alone still
+  races the rclpy signal handler's own `rcl_shutdown` under load
+  (`RCLError: rcl_shutdown already called`), which made every node exit 1 on
+  stack teardown; the guard and the same fix in `rover_link_common/stub.py`
+  remove it (nodes now report `process has finished cleanly`).
+- **Science gate charges payload bytes.** `ClassRateLimiter` is constructed
+  with `burst_bytes = 32768`, so one payload fits and the budget file's
+  32 KiB = 262.1 kbit arithmetic holds. A denied attempt retries every 100 ms
+  behind a 1 s nominal floor, so gated pacing follows the limiter and not the
+  retry cadence: at 64 kbit/s samples arrive every 4.1 s.
+
+## Interfaces for future epics
+
+- `/sim_node` parameter `tier_hz` (float, 10/5/2 only, others rejected with a
+  reason) and `/science_node` parameter `science_rate_kbps` (float, 0 =
+  unlimited) are the governor's levers (K30); the governor already writes both
+  at runtime.
+- `estop_events.jsonl` events (`failsafe_engaged`, `failsafe_rearmed`,
+  `operator_estop`, `operator_clear`) are the failsafe evidence for the sweep
+  metrics and the bypass check.
+- `telemetry_tx/rx`, `teleop_tx/rx`, `heartbeat_rx`, `science_tx/rx` follow the
+  frozen pydantic schemas; `sim_node` reports the applied (possibly zeroed)
+  `v`/`w` and the watchdog state in `RoverState`.
+- `/rl/rover/state` feeds the link monitor's simulated RSSI model and the
+  dashboard; `sim_node`'s pose is the only rover motion source in Phase 1.
+- The teleop profile is a pure function of `RL_SEED`, so a run's commands can
+  be reproduced offline from the seed.
+
+## Deviations from the plan
+
+- PRD §4 names `rover_teleop/receiver_node.py`; the foundation's frozen entry
+  point (and K15's `pub_node` table) calls it `teleop_receiver_node`. Same
+  node, same behaviour.
+- `science_rate_kbps` is a `DOUBLE` (K30), so the literal
+  `ros2 param set /science_node science_rate_kbps 64` is rejected
+  (`Wrong parameter type, expected 'Type.DOUBLE' got 'Type.INTEGER'`); the
+  checkpoint was run as `64.0`.
+- The initial `EStop` and the startup-silence engagement above are additions
+  to the issue text, both recorded with their reasoning.
+- The integration test command needs `RL_IMAGE` while `uv run` does not load
+  `.env`; `make test-integration` and CI set it, so
+  `RL_IMAGE=rover-link:<tag> uv run pytest tests/integration/test_rover_nodes.py -m docker -q`
+  is the local form.
+
+## Known limitations and deferred items
+
+- Heartbeat delivery is best-effort depth 1 by design. Under a heavily loaded
+  host a delivery gap above 500 ms trips the failsafe (one 730 ms gap observed
+  while six agents and CI shared the machine); it re-arms automatically, and
+  published sweeps run solo.
+- `estop_events.jsonl` can legitimately be empty on a clean start; consumers
+  must not require events, only validate those that exist.
+- The governor paced `science_rate_kbps` to 41-56 kbit/s on a clean-but-loaded
+  link while the reserve is 275; whether that estimate is intended is Epic 03's
+  tuning question, not a rover-node property.
+- The battery model is a documented linear drain with no recharge, persistence
+  or low-battery behaviour; nothing consumes it yet.
+- Video, link-monitor and dashboard nodes are other epics; `sim_node` does not
+  depend on them.
