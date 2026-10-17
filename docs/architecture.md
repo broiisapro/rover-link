@@ -1,0 +1,60 @@
+# Rover Link — architecture
+
+## Overview
+
+Rover Link is a ROS 2 Jazzy communications layer for a planetary-style rover on a lossy radio link, plus a host-side fault-injection harness that measures it. Everything runs on one machine: two Docker containers (`rover`, `base`) built from one `linux/arm64` image, joined only by an emulated radio network that Linux `tc netem` impairs. All data is synthetic and every result is emulated: there is no rover, radio or camera hardware.
+
+## Topology
+
+- `rover` is attached only to `radio` (`internal: true`). `base` is attached to `radio` and `ground` (a normal bridge that can reach the host via `host.docker.internal`, used only for the Rerun viewer stream).
+- Each container runs one Zenoh router (`rmw_zenohd`). ROS nodes run in Zenoh `client` mode connected only to `tcp/127.0.0.1:7447`. Multicast and gossip scouting are disabled. The base router connects to the rover router by compose DNS name (`rover`), so the router-to-router link is the only path across the radio.
+- The host harness controls containers only through `docker compose` and `docker compose exec`. No control traffic crosses the radio.
+- Both containers have `NET_ADMIN` so the harness can apply `tc netem` to each container's radio interface (found with `ip -o route get <peer-ip>`, never assumed to be `eth0`).
+- Config files are bind-mounted read-only from `configs/`; run outputs are bind-mounted read-write from `runs/`.
+- Compose is always invoked from the repo root as `docker compose --project-directory . -f docker/compose.yaml <cmd>`, so the root `.env` sets `COMPOSE_PROJECT_NAME` and relative paths resolve against the repo root. Each checkout uses its own project name, so several stacks can run side by side.
+
+## Traffic classes
+
+| Class | Topics | Tuned ROS QoS | Zenoh priority | Congestion control | Link (tuned) |
+|---|---|---|---|---|---|
+| estop | `/rl/estop/cmd` | reliable, keep_last 1, transient_local | real_time | block | TCP (`rel=1`) |
+| estop | `/rl/estop/heartbeat` | best_effort, keep_last 1 | real_time | block | UDP (`rel=0`) |
+| teleop | `/rl/teleop/cmd` | best_effort, keep_last 1 | interactive_high | drop | UDP |
+| telemetry | `/rl/rover/state` | best_effort, keep_last 1 | data_high | drop | UDP |
+| science | `/rl/science/sample` | reliable, keep_last 10 | data | block | TCP |
+| video | `/rl/video/frames` | best_effort, keep_last 2 | data_low | drop | UDP |
+| link | probes, echoes, quality, receiver reports, local control topics | best_effort, keep_last 5 | interactive_low | drop | UDP |
+
+Baseline: every class reliable, keep_last 10, no priority overrides, stock rmw_zenoh router/session configs except the connect endpoint (TCP only), fixed 2000 kbit/s video, no budget, no ABR.
+
+One source of truth: `configs/profiles/<profile>/qos_profiles.yaml`. The ROS fields feed `rover_link_common.qos.profile_for(cls, profile)`, the only place a `QoSProfile` is constructed. The Zenoh fields are rendered into `zenoh_session.json5` `qos/publication` entries by `make configs`.
+
+## Zenoh configuration facts (verified at kickoff against the rmw_zenoh 0.2.11 default configs)
+
+- Per-key overrides live under `qos.publication[]` with `key_exprs: [...]` and `config: {congestion_control, priority, express, reliability, allowed_destination}`. They apply to publications made by the session that loads the config, so they belong in the **session** config used by the nodes.
+- rmw_zenoh key expressions have the form `<domain_id>/<topic>/<type>/<type_hash>`, so a class is matched with `*/rl/<topic>/**`.
+- Endpoint metadata: `?prio=<a>-<b>;rel=<0|1>` (priority range by number: 1 real_time, 2 interactive_high, 3 interactive_low, 4 data_high, 5 data, 6 data_low, 7 background). Socket options use `#so_sndbuf=<n>;so_rcvbuf=<n>`.
+- `transport/unicast/max_links` defaults to 1 and must be raised for a TCP + UDP pair of links.
+- `transport/unicast/lowlatency` must stay `false`: it is incompatible with `transport/unicast/qos`.
+- Config files are selected with `ZENOH_ROUTER_CONFIG_URI` / `ZENOH_SESSION_CONFIG_URI`; individual keys can be overridden with `ZENOH_CONFIG_OVERRIDE="a/b=v;c/d=v"`.
+
+## Units and clocks
+
+- Every rate in the codebase is in kilobits per second. Variables suffixed `_kbps` mean kilobits per second. `tc` is always given `kbit`; `tc`'s `kbps` means kilobytes per second and is never emitted. The x264enc/x265enc `bitrate` property is kbit/s.
+- Every measurement timestamp is wall-clock `time.time_ns()`, never ROS time and never `use_sim_time`. Both containers share the Docker VM kernel clock, so one-way latency `t_recv_ns − t_sent_ns` is valid in this emulation.
+- Impairments apply per direction: "delay 100 ms, loss 20%" means 100 ms and 20% independently on each direction, so probe RTT ≈ 200 ms.
+
+## Measurement windows
+
+Only messages with `t_sent_ns ∈ [t_start + warmup, t_end]` count. Messages sent near the end still count as delivered if they arrive before collection (grace `2 s + 2×delay`). Delivery is unique-seq based. Latency percentiles use delivered samples only (`numpy.percentile(..., method="linear")`); delivery below 0.05 makes latency cells NaN, and gates treat NaN as FAIL. A video frame is displayable only if it decoded and no frame gap has occurred since the last keyframe; a stall is a gap between displayable frames above 200 ms (3 × 1/15 s).
+
+## Impairment backends
+
+`impair/base.py` defines the `ImpairBackend` protocol (`probe`, `apply`, `clear`). `netem` applies `tc qdisc replace ... root netem` inside each container and reads back `tc -j qdisc show`; a readback mismatch is an error. If `sch_netem` is unavailable in the Docker VM kernel, a userspace relay backend is used and every result is labelled `backend: relay` with a fidelity note. netem's randomness cannot be seeded, so published sweeps use three repetitions.
+
+Kickoff probe result: _(filled in after the probe runs)_
+
+## Repository layout
+
+See `README.md` for usage. Top level: `docker/` (image, compose, entrypoint), `configs/` (topics, profiles, sweeps, gates), `ros_ws/src/` (ROS packages), `harness/` (host Python package `rover_link_harness` and its tests), `tests/integration/` (Docker-backed tests), `results/published/` (committed results).
+
