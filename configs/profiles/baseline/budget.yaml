@@ -1,23 +1,24 @@
 # Baseline disables the bandwidth budget: no rate limiter, fixed rates.
+# The governor does not use these numbers while `enabled` is false; they mirror
+# the tuned profile so a profile switch cannot silently change semantics.
 enabled: false
 
-# Class reserves and caps. Placeholder numbers, tuned in Epic 03.
 classes:
   estop:
+    reserve_kbps: 10.0
+    max_kbps: 50.0
+  teleop:
     reserve_kbps: 20.0
     max_kbps: 100.0
-  teleop:
-    reserve_kbps: 100.0
-    max_kbps: 500.0
   link:
-    reserve_kbps: 50.0
-    max_kbps: 300.0
+    reserve_kbps: 25.0
+    max_kbps: 200.0
   telemetry:
-    reserve_kbps: 100.0
-    max_kbps: 500.0
+    reserve_kbps: 15.0
+    max_kbps: 100.0
   science:
-    reserve_kbps: 100.0
-    max_kbps: 1000.0
+    reserve_kbps: 275.0
+    max_kbps: 600.0
   video:
     reserve_kbps: 150.0
     max_kbps: 2500.0
@@ -27,6 +28,6 @@ video_max_kbps: 2500.0
 
 # Telemetry downsampling tiers as (min_alloc_kbps, hz), highest tier first.
 telemetry_tiers:
-  - [400.0, 10.0]
-  - [150.0, 5.0]
+  - [15.0, 10.0]
+  - [5.0, 5.0]
   - [0.0, 2.0]
