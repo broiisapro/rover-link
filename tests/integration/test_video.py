@@ -1,0 +1,209 @@
+"""Video pipeline stack checks (Epic 02).
+
+Runs against a real stack: the encoder's frame rate at base, displayability
+on a clean link, a live bitrate command changing the encoder's byte rate,
+receiver reports reaching the rover, and the containers' resource use.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+FRAMES_TOPIC = "/rl/video/frames"
+BITRATE_TOPIC = "/rl/video/bitrate_cmd"
+REPORT_TOPIC = "/rl/video/receiver_report"
+
+# The production pattern (ball) is cheap content: its natural rate is about
+# 134 kbit/s at any target at or above ~150 kbit/s. A command far below that
+# is the only way to see the live change in the byte rate on this content.
+LOW_BITRATE_KBPS = 50
+HIGH_BITRATE_KBPS = 2000
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    records = []
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if line:
+                records.append(json.loads(line))
+    return records
+
+
+def _wait_for_records(path: Path, count: int, timeout_s: float = 30.0) -> list[dict]:
+    deadline = time.monotonic() + timeout_s
+    records = _read_jsonl(path)
+    while len(records) < count and time.monotonic() < deadline:
+        time.sleep(0.5)
+        records = _read_jsonl(path)
+    return records
+
+
+def _kbps(records: list[dict], t_lo_ns: int, t_hi_ns: int) -> float:
+    window = [record for record in records if t_lo_ns <= record["t_sent_ns"] <= t_hi_ns]
+    total_bytes = sum(record["bytes"] for record in window)
+    duration_s = (t_hi_ns - t_lo_ns) / 1e9
+    return total_bytes * 8 / 1000 / duration_s
+
+
+@pytest.mark.docker
+def test_frames_rate_at_base(stack):
+    """`/rl/video/frames` arrives at base at the nominal 15 Hz."""
+    video_rx = stack.run_dir / "base" / "video_rx.jsonl"
+    assert len(_wait_for_records(video_rx, 30)) >= 30, "no video frames reached base"
+
+    result = stack.exec(
+        "base",
+        "bash",
+        "-c",
+        f"timeout -s KILL 8 ros2 topic hz {FRAMES_TOPIC} 2>&1 | tail -3",
+        timeout=30.0,
+    )
+    assert result.returncode == 0, result.stderr
+    rates = re.findall(r"average rate: ([0-9.]+)", result.stdout)
+    assert rates, f"no average rate in:\n{result.stdout}"
+    rate = float(rates[-1])
+    assert 13.0 <= rate <= 17.0, f"frame rate {rate} Hz is not about 15 Hz"
+
+
+@pytest.mark.docker
+def test_most_frames_displayable_on_clean_link(stack):
+    """At least 95 % of received frames are displayable on an unimpaired link."""
+    video_rx = stack.run_dir / "base" / "video_rx.jsonl"
+    records = _wait_for_records(video_rx, 200, timeout_s=40.0)
+    assert len(records) >= 200, f"only {len(records)} video_rx records"
+
+    now_ns = time.time_ns()
+    window = [record for record in records if record["t_recv_ns"] > now_ns - 10_000_000_000]
+    assert len(window) >= 120, f"only {len(window)} records in the last 10 s"
+    displayable = [record for record in window if record["displayable"]]
+    ratio = len(displayable) / len(window)
+    assert ratio >= 0.95, f"displayable ratio {ratio:.3f} below 0.95"
+    assert any(record["keyframe"] for record in window), "no keyframe in the window"
+
+
+@pytest.mark.docker
+def test_bitrate_command_changes_frame_bytes_rate(stack):
+    """A low BitrateCommand lowers the measured frame byte rate within 5 s.
+
+    The governor republishes its ABR target once per second (the readiness
+    contract expects the topic to keep flowing), which would overwrite a
+    manual command within a second. The governor is stopped first so this
+    test observes the encoder's own live bitrate control; nothing else in
+    the stack depends on it.
+    """
+    stack.exec("rover", "pkill", "-f", "governor_node", timeout=30.0)
+    time.sleep(1.0)
+
+    video_tx = stack.run_dir / "rover" / "video_tx.jsonl"
+    records = _wait_for_records(video_tx, 90)
+    assert len(records) >= 90, f"only {len(records)} video_tx records"
+
+    now_ns = time.time_ns()
+    before = _kbps(records, now_ns - 4_000_000_000, now_ns)
+    assert before > 90.0, f"baseline rate {before:.1f} kbit/s is not the expected ball rate"
+
+    publish = stack.exec(
+        "rover",
+        "ros2",
+        "topic",
+        "pub",
+        "--once",
+        BITRATE_TOPIC,
+        "rover_link_msgs/msg/BitrateCommand",
+        f"{{bitrate_kbps: {LOW_BITRATE_KBPS}, reason: manual}}",
+        timeout=30.0,
+    )
+    assert publish.returncode == 0, publish.stderr
+
+    time.sleep(5.0)
+    records = _read_jsonl(video_tx)
+    after_ns = time.time_ns()
+    after = _kbps(records, after_ns - 4_000_000_000, after_ns)
+    assert after < 0.8 * before, f"rate did not drop: {before:.1f} -> {after:.1f} kbit/s"
+    assert after < 80.0, (
+        f"rate after the command is {after:.1f} kbit/s, not near {LOW_BITRATE_KBPS}"
+    )
+
+    bitrate_records = _read_jsonl(stack.run_dir / "rover" / "bitrate.jsonl")
+    applied = [record for record in bitrate_records if record["reason"] == "manual"]
+    assert applied, "no manual bitrate.jsonl record"
+    assert applied[-1]["bitrate_kbps"] == LOW_BITRATE_KBPS
+
+    stack.exec(
+        "rover",
+        "ros2",
+        "topic",
+        "pub",
+        "--once",
+        BITRATE_TOPIC,
+        "rover_link_msgs/msg/BitrateCommand",
+        f"{{bitrate_kbps: {HIGH_BITRATE_KBPS}, reason: manual}}",
+        timeout=30.0,
+    )
+
+
+@pytest.mark.docker
+def test_receiver_reports_reach_the_rover(stack):
+    """`/rl/video/receiver_report` is received on the rover with sane fields."""
+    result = stack.exec(
+        "rover",
+        "bash",
+        "-c",
+        f"timeout -s KILL 8 ros2 topic echo --once {REPORT_TOPIC} 2>&1",
+        timeout=30.0,
+    )
+    assert result.returncode == 0, result.stderr
+    output = result.stdout
+    assert "frame_loss_pct" in output, output
+    window_s = re.search(r"window_s: ([0-9.]+)", output)
+    loss = re.search(r"frame_loss_pct: ([0-9.]+)", output)
+    rx_kbps = re.search(r"video_rx_kbps: ([0-9.]+)", output)
+    assert window_s and float(window_s.group(1)) == pytest.approx(2.0, abs=0.1)
+    assert loss and float(loss.group(1)) < 10.0, f"clean-link loss is {loss and loss.group(1)}"
+    assert rx_kbps and float(rx_kbps.group(1)) > 10.0, f"rx rate is {rx_kbps and rx_kbps.group(1)}"
+
+
+@pytest.mark.docker
+def test_container_cpu_and_memory_are_reasonable(stack):
+    """Both containers stay well below the project's resource budget."""
+    totals = {"cpu_pct": 0.0, "mem_mib": 0.0}
+    for _ in range(3):
+        for service in ("rover", "base"):
+            result = subprocess.run(
+                [
+                    "docker",
+                    "stats",
+                    "--no-stream",
+                    "--format",
+                    "{{.CPUPerc}} {{.MemUsage}}",
+                    stack.container_id(service),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60.0,
+            )
+            assert result.returncode == 0, result.stderr
+            cpu_text, mem_text = result.stdout.strip().split(None, 1)
+            totals["cpu_pct"] = max(totals["cpu_pct"], float(cpu_text.rstrip("%")))
+            match = re.match(r"([0-9.]+)\s*([KMG]iB)", mem_text)
+            assert match, f"unparsed docker stats memory: {mem_text!r}"
+            mem_value, mem_unit = match.groups()
+            mem_mib = float(mem_value) * {"KiB": 1 / 1024, "MiB": 1.0, "GiB": 1024.0}[mem_unit]
+            totals["mem_mib"] = max(totals["mem_mib"], mem_mib)
+        time.sleep(1.0)
+
+    print(
+        f"docker stats: peak cpu {totals['cpu_pct']:.1f} %, "
+        f"peak container memory {totals['mem_mib']:.0f} MiB"
+    )
+    assert totals["cpu_pct"] <= 400.0, f"a container used {totals['cpu_pct']:.0f} % CPU"
+    assert totals["mem_mib"] <= 3072.0, f"a container used {totals['mem_mib']:.0f} MiB"
