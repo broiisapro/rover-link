@@ -21,6 +21,7 @@ from rover_link_common import topics
 from rover_link_common.events import now_ns
 from rover_link_common.qos import profile_for
 
+from rover_dashboard.blueprint import blueprint
 from rover_dashboard.mapping import DashboardLogger
 
 DEFAULT_RERUN_URL = "rerun+http://host.docker.internal:9876/proxy"
@@ -78,7 +79,7 @@ def main() -> None:
         profile = os.environ.get("RL_PROFILE", "tuned")
         mode, url, file = resolve_settings(os.environ)
         stream = rr.RecordingStream("rover-link-dashboard")
-        stream.set_sinks(*build_sinks(mode, url, file))
+        stream.set_sinks(*build_sinks(mode, url, file), default_blueprint=blueprint())
 
         logger = DashboardLogger(stream)
         subscriptions = 0
