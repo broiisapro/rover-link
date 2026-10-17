@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    name: host-tests
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: sync
+        run: uv sync --frozen
+      - name: lint
+        run: make lint
+      - name: test
+        run: make test-host
+
+  ros-build-test:
+    name: ros-build-test
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 45
+    env:
+      RL_IMAGE: rover-link:ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: detect
+        id: detect
+        run: |
+          if [ -f docker/Dockerfile ]; then
+            echo "has_docker=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_docker=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: skip
+        if: steps.detect.outputs.has_docker == 'false'
+        run: |
+          echo "::notice::ros-build-test skipped: docker/Dockerfile not present yet"
+      - name: test ros
+        if: steps.detect.outputs.has_docker == 'true'
+        run: make test-ros
+      - name: remove image
+        if: always()
+        run: docker image rm -f "$RL_IMAGE" || true
+
+  integration-smoke:
+    name: integration-smoke
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 45
+    concurrency:
+      group: docker-integration
+      cancel-in-progress: false
+    env:
+      RL_IMAGE: rover-link:ci-int-${{ github.run_id }}-${{ github.run_attempt }}
+      COMPOSE_PROJECT_NAME: rl-ci-${{ github.run_id }}-${{ github.job }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: detect
+        id: detect
+        run: |
+          if [ -f docker/Dockerfile ]; then
+            echo "has_docker=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_docker=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -d tests/integration ]; then
+            echo "has_itests=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_itests=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f harness/rover_link_harness/probe.py ]; then
+            echo "has_probe=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_probe=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: skip
+        if: steps.detect.outputs.has_docker == 'false'
+        run: |
+          echo "::notice::integration-smoke skipped: docker/Dockerfile not present yet"
+      - name: sync
+        if: steps.detect.outputs.has_docker == 'true'
+        run: uv sync --frozen
+      - name: build image
+        if: steps.detect.outputs.has_docker == 'true'
+        run: make image
+      - name: integration tests
+        if: steps.detect.outputs.has_docker == 'true' && steps.detect.outputs.has_itests == 'true'
+        run: make test-integration
+      - name: probe
+        if: steps.detect.outputs.has_docker == 'true' && steps.detect.outputs.has_probe == 'true'
+        run: uv run rover-link probe
+      - name: compose down
+        if: always()
+        run: |
+          if [ -f docker/compose.yaml ]; then
+            docker compose --project-directory . -f docker/compose.yaml down -v --remove-orphans || true
+          fi
+      - name: remove image
+        if: always()
+        run: docker image rm -f "$RL_IMAGE" || true
