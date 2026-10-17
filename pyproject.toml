@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rover-link-harness"
+version = "0.1.0"
+description = "Host-side fault-injection harness for Rover Link."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = "Apache-2.0"
+dependencies = [
+    "typer>=0.27.3",
+    "pydantic>=2.14.1",
+    "pyyaml>=6.0.3",
+    "numpy>=2.5.4",
+    "pandas>=3.0.6",
+    "matplotlib>=3.11.2",
+    "mcap>=1.5.0",
+    "mcap-ros2-support>=0.5.7",
+    "rerun-sdk==0.39.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "ruff>=0.17.1",
+]
+
+[project.scripts]
+rover-link = "rover_link_harness.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["harness/rover_link_harness"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["ros_ws/build", "ros_ws/install", "ros_ws/log"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["harness/tests"]
+addopts = "--strict-markers"
+markers = [
+    "docker: requires Docker and builds/starts containers",
+]
