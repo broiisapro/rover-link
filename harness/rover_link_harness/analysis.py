@@ -1,2 +1,131 @@
+"""Cell summarisation for analyzed sweep results (FR-1.14, FR-1.19).
+
+``analyze`` walks the K26 cell layout (``<dir>/<condition_id>/<profile>/rep<NN>/``
+with a ``done.marker``), summarises every cell into one ``summary.csv`` row in
+the frozen column order via ``metrics.summarize_cell``, records the per-topic
+MCAP counts in ``bags.json`` and a ``meta.json`` with the git SHAs, date,
+backends, reps, cell count, worst load average and a ``docker stats`` summary.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from rover_link_harness.metrics import BAG_REQUIRED_TOPICS, bag_topic_counts, summarize_cell
+from rover_link_harness.schemas import SUMMARY_COLUMNS, SummaryRow
+
+SUMMARY_FILE = "summary.csv"
+BAGS_FILE = "bags.json"
+META_FILE = "meta.json"
+DONE_MARKER = "done.marker"
+
+
+def find_cells(directory: Path) -> list[Path]:
+    """Return the completed cells (``rep*/done.marker`` present) under a directory."""
+    return sorted(marker.parent for marker in directory.glob(f"*/*/rep*/{DONE_MARKER}"))
+
+
+def bag_report(cell_dir: Path) -> dict[str, dict]:
+    """Per-side bag status and per-topic message counts for one cell."""
+    report: dict[str, dict] = {}
+    for side in ("rover", "base"):
+        name = f"bag_{side}"
+        try:
+            counts = bag_topic_counts(cell_dir / name)
+        except Exception as exc:
+            report[name] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        else:
+            report[name] = {"ok": True, "topics": counts}
+    return report
+
+
+def write_summary(path: Path, rows: list[SummaryRow]) -> None:
+    frame = pd.DataFrame([row.model_dump() for row in rows], columns=list(SUMMARY_COLUMNS))
+    frame.to_csv(path, index=False)
+
+
+def build_meta(directory: Path, cells: list[Path], rows: list[SummaryRow]) -> dict[str, Any]:
+    git_shas: set[str] = set()
+    backends: set[str] = set()
+    loads: list[float] = []
+    cpu_pcts: list[float] = []
+    mem_mibs: list[float] = []
+    containers: set[str] = set()
+
+    for cell in cells:
+        condition = json.loads((cell / "condition.json").read_text())
+        if condition.get("git_sha"):
+            git_shas.add(condition["git_sha"])
+        if condition.get("backend"):
+            backends.add(condition["backend"])
+
+        stats_path = cell / "host_stats.json"
+        if not stats_path.exists():
+            continue
+        stats = json.loads(stats_path.read_text())
+        if stats.get("load_avg_max") is not None:
+            loads.append(float(stats["load_avg_max"]))
+        for sample in stats.get("docker_stats", []):
+            if sample.get("cpu_pct") is not None:
+                cpu_pcts.append(float(sample["cpu_pct"]))
+            if sample.get("mem_mib") is not None:
+                mem_mibs.append(float(sample["mem_mib"]))
+            if sample.get("name"):
+                containers.add(sample["name"])
+
+    return {
+        "date": datetime.now(UTC).isoformat(timespec="seconds"),
+        "cell_count": len(cells),
+        "condition_count": len({row.condition_id for row in rows}),
+        "reps": max(row.rep for row in rows),
+        "git_shas": sorted(git_shas),
+        "backends": sorted(backends),
+        "max_load_avg": max(loads) if loads else None,
+        "docker_stats": {
+            "max_cpu_pct": max(cpu_pcts) if cpu_pcts else None,
+            "max_mem_mib": max(mem_mibs) if mem_mibs else None,
+            "containers": sorted(containers),
+        },
+    }
+
+
+def analyze(directory: Path) -> dict[str, Any]:
+    cells = find_cells(directory)
+    if not cells:
+        raise ValueError(f"no completed cells under {directory}")
+
+    rows: list[SummaryRow] = []
+    bags_cells: list[dict[str, Any]] = []
+    for cell in cells:
+        row = summarize_cell(cell)
+        rows.append(row)
+        bags_cells.append(
+            {
+                "condition_id": row.condition_id,
+                "profile": row.profile,
+                "rep": row.rep,
+                "bag_ok": row.bag_ok,
+                "bags": bag_report(cell),
+            }
+        )
+
+    write_summary(directory / SUMMARY_FILE, rows)
+    (directory / BAGS_FILE).write_text(
+        json.dumps({"required_topics": list(BAG_REQUIRED_TOPICS), "cells": bags_cells}, indent=2)
+        + "\n"
+    )
+    meta = build_meta(directory, cells, rows)
+    (directory / META_FILE).write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+    return {"cells": cells, "rows": rows, "meta": meta}
+
+
 def main(**options: object) -> int:
-    raise NotImplementedError
+    directory = Path(str(options["directory"]))
+    result = analyze(directory)
+    print(f"ANALYZE COMPLETE: {len(result['rows'])} cells -> {directory / SUMMARY_FILE}")
+    return 0
