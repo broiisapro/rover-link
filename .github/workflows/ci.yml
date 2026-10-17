@@ -58,9 +58,6 @@ jobs:
     name: integration-smoke
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 45
-    concurrency:
-      group: docker-integration
-      cancel-in-progress: false
     env:
       RL_IMAGE: rover-link:ci-int-${{ github.run_id }}-${{ github.run_attempt }}
       COMPOSE_PROJECT_NAME: rl-ci-${{ github.run_id }}-${{ github.job }}
