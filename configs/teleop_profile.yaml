@@ -1,0 +1,29 @@
+# Scripted teleop profile for driver_node (FR-1.6).
+#
+# The nominal segments below repeat forever. Segment lengths are expanded with
+# a seeded, bounded jitter so a run is deterministic given RL_SEED but repeated
+# runs still differ; velocities are used as authored, so a stop segment means
+# exactly zero command.
+jitter_duration_s: 0.5
+segments:
+  - duration_s: 6.0
+    linear_x: 0.5
+    angular_z: 0.0
+  - duration_s: 3.0
+    linear_x: 0.3
+    angular_z: 0.6
+  - duration_s: 3.0
+    linear_x: 0.0
+    angular_z: 0.0
+  - duration_s: 5.0
+    linear_x: 0.4
+    angular_z: -0.5
+  - duration_s: 4.0
+    linear_x: -0.3
+    angular_z: 0.0
+  - duration_s: 2.0
+    linear_x: 0.0
+    angular_z: 0.8
+  - duration_s: 2.0
+    linear_x: 0.0
+    angular_z: 0.0
