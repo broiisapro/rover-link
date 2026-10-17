@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from rover_link_msgs.msg import LinkQuality, ReceiverReport
 
 MIN_SCIENCE_KBPS = 1.0
+BASELINE_BITRATE_KBPS = 2000
 
 
 @dataclass(frozen=True)
@@ -75,18 +76,28 @@ class GovernorCore:
 
     def update(self, report: ReceiverReport, link: LinkQuality, now_s: float) -> GovernorDecision:
         if not self.cfg.enabled:
-            return GovernorDecision(False, 0.0, None, None, None, None)
+            # Baseline: no measured budget and no ABR, but the frozen
+            # readiness contract expects both governor topics, so a static
+            # zero allocation and the fixed pin are returned every tick.
+            return GovernorDecision(
+                enabled=False,
+                capacity_kbps=0.0,
+                allocation={cls: 0.0 for cls in TopicClass},
+                bitrate_kbps=BASELINE_BITRATE_KBPS,
+                tier_hz=None,
+                science_rate_kbps=None,
+            )
 
         capacity_kbps = self.capacity.update(report, link, now_s)
         allocation = allocate(capacity_kbps, self.cfg)
-        bitrate_kbps = self.abr.step(report, link, allocation[TopicClass.VIDEO], now_s)
+        self.abr.step(report, link, allocation[TopicClass.VIDEO], now_s)
         tier_hz = tier_hz_for(allocation[TopicClass.TELEMETRY], self.cfg.telemetry_tiers)
         science_rate_kbps = max(allocation[TopicClass.SCIENCE], MIN_SCIENCE_KBPS)
         return GovernorDecision(
             enabled=True,
             capacity_kbps=capacity_kbps,
             allocation=allocation,
-            bitrate_kbps=bitrate_kbps,
+            bitrate_kbps=self.abr.current_kbps,
             tier_hz=tier_hz,
             science_rate_kbps=science_rate_kbps,
         )
@@ -136,15 +147,20 @@ class GovernorRunner:
         now_s: float,
         t_ns: int | None = None,
     ) -> GovernorDecision:
-        """Run one governor cycle and apply its side effects."""
+        """Run one governor cycle and apply its side effects.
+
+        The allocation and the current bitrate target are published every
+        tick, not only when a value changes: a one-shot best-effort command
+        can be lost on a lossy link, and the frozen readiness contract waits
+        for at least one message on each governor topic.
+        """
         decision = self.core.update(report, link, now_s)
-        if not decision.enabled:
-            return decision
         stamp = int(now_s * 1e9) if t_ns is None else int(t_ns)
         assert decision.allocation is not None
+        assert decision.bitrate_kbps is not None
         self.publisher.publish_allocation(decision.capacity_kbps, decision.allocation, stamp)
-        if decision.bitrate_kbps is not None:
-            self.publisher.publish_bitrate(decision.bitrate_kbps, "abr")
+        reason = "abr" if decision.enabled else "baseline"
+        self.publisher.publish_bitrate(decision.bitrate_kbps, reason)
         if decision.tier_hz is not None:
             self._apply(self.tier_sink, "tier_hz", decision.tier_hz)
         if decision.science_rate_kbps is not None:

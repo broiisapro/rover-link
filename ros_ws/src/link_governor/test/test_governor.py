@@ -87,26 +87,37 @@ def test_tuned_tick_publishes_allocation_and_bitrate():
     assert science.calls == [("science_rate_kbps", 275.0)]
 
 
-def test_budget_disabled_stays_passive():
+def test_baseline_publishes_only_the_static_pin():
     runner, publisher, tier, science, _ = _runner("baseline")
     decision = runner.tick(_report(2000.0), _make_link(rx_kbps=2000.0), 0.0)
+    runner.tick(_report(2000.0), _make_link(rx_kbps=2000.0), 1.0)
 
     assert decision.enabled is False
-    assert decision.allocation is None
-    assert decision.bitrate_kbps is None
-    assert publisher.allocations == []
-    assert publisher.bitrates == []
+    assert decision.tier_hz is None
+    assert decision.science_rate_kbps is None
+    assert len(publisher.allocations) == 2
+    for capacity_kbps, allocation, _ in publisher.allocations:
+        assert capacity_kbps == 0.0
+        assert set(allocation) == set(TopicClass)
+        assert all(value == 0.0 for value in allocation.values())
+    assert publisher.bitrates == [(2000, "baseline"), (2000, "baseline")]
+
+    # No ABR and no parameter writes on baseline.
+    assert all(reason == "baseline" for _, reason in publisher.bitrates)
     assert tier.calls == []
     assert science.calls == []
 
 
 def test_parameters_are_set_only_on_change():
-    runner, _, tier, science, _ = _runner()
+    runner, publisher, tier, science, _ = _runner()
     runner.tick(_report(2000.0), _make_link(rx_kbps=2000.0), 0.0)
     runner.tick(_report(2000.0), _make_link(rx_kbps=2000.0), 1.0)
 
     assert tier.calls == [("tier_hz", 10.0)]
     assert science.calls == [("science_rate_kbps", 275.0)]
+    # The bitrate target is republished every tick so a lost best-effort
+    # command cannot leave the encoder stale.
+    assert publisher.bitrates == [(1655, "abr"), (1655, "abr")]
 
 
 def test_absent_parameter_node_is_retried():
