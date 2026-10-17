@@ -1,9 +1,15 @@
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from mcap.reader import make_reader
 
-from rover_link_harness.schemas import SummaryRow
+from rover_link_harness.impair.netem import readback_matches
+from rover_link_harness.schemas import ConditionJson, SummaryRow
+
+BAG_REQUIRED_TOPICS = ("/rl/rover/state", "/rl/link/quality/rover")
+CONTENDED_LOAD_AVG = 8.0
 
 
 @dataclass(frozen=True)
@@ -127,9 +133,161 @@ def stall_stats(
     return StallStats(stall_pct, stalls_per_min, displayable_fps)
 
 
+def _read_jsonl(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def _read_json(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    return json.loads(path.read_text())
+
+
+def bag_topic_counts(bag_dir: Path) -> dict[str, int]:
+    """Return per-topic message counts for the first MCAP file in ``bag_dir``.
+
+    Counts come from the MCAP summary statistics when present, otherwise from a
+    full message scan. Raises ``FileNotFoundError`` when the directory has no
+    MCAP file and lets the reader raise on an unreadable file.
+    """
+    mcap_files = sorted(bag_dir.glob("*.mcap"))
+    if not mcap_files:
+        raise FileNotFoundError(f"no .mcap file in {bag_dir}")
+
+    with open(mcap_files[0], "rb") as stream:
+        reader = make_reader(stream)
+        summary = reader.get_summary()
+        if summary is not None and summary.statistics is not None:
+            counts: dict[str, int] = {}
+            for channel_id, count in summary.statistics.channel_message_counts.items():
+                channel = summary.channels.get(channel_id)
+                if channel is not None:
+                    counts[channel.topic] = counts.get(channel.topic, 0) + count
+            return counts
+
+    counts = {}
+    with open(mcap_files[0], "rb") as stream:
+        for _, channel, _ in make_reader(stream).iter_messages():
+            counts[channel.topic] = counts.get(channel.topic, 0) + 1
+    return counts
+
+
+def _bag_ok(cell_dir: Path) -> bool:
+    for side in ("rover", "base"):
+        try:
+            counts = bag_topic_counts(cell_dir / f"bag_{side}")
+        except Exception:
+            return False
+        if any(counts.get(topic, 0) <= 0 for topic in BAG_REQUIRED_TOPICS):
+            return False
+    return True
+
+
+def _readback_ok(condition: ConditionJson) -> bool:
+    readback = condition.readback or {}
+    for side in ("rover", "base"):
+        payload = readback.get(side)
+        if not payload:
+            return False
+        if not readback_matches(condition.params, payload):
+            return False
+    return True
+
+
+def _host_stats(cell_dir: Path) -> dict | None:
+    return _read_json(cell_dir / "host_stats.json")
+
+
+def _contended(cell_dir: Path) -> bool:
+    stats = _host_stats(cell_dir)
+    if not stats:
+        return False
+    return float(stats.get("load_avg_max", 0.0)) > CONTENDED_LOAD_AVG
+
+
+def _mean(values: list[float]) -> float:
+    return float(np.mean(values)) if values else float("nan")
+
+
 def summarize_cell(cell_dir: Path) -> SummaryRow:
     """Read one cell's streams and return the FR-1.19 summary row.
 
     Latency values are NaN when delivery is below 0.05; gates treat NaN as FAIL.
+    Missing streams yield NaN (or 0 for the integer counters) instead of an
+    error, ``readback_ok`` requires a matching ``tc -j`` readback for both
+    sides, ``bag_ok`` requires both bags to be readable with a non-empty
+    ``/rl/rover/state`` and ``/rl/link/quality/rover``, and ``contended`` is
+    ``load_avg_max > 8`` from ``host_stats.json`` (decision K26).
     """
-    raise NotImplementedError
+    condition = ConditionJson.model_validate_json((cell_dir / "condition.json").read_text())
+    t_lo_ns = condition.t_warm_ns
+    t_hi_ns = condition.t_end_ns
+
+    teleop_tx = _read_jsonl(cell_dir / "base" / "teleop_tx.jsonl")
+    teleop_rx = _read_jsonl(cell_dir / "rover" / "teleop_rx.jsonl")
+    telemetry_tx = _read_jsonl(cell_dir / "rover" / "telemetry_tx.jsonl")
+    telemetry_rx = _read_jsonl(cell_dir / "base" / "telemetry_rx.jsonl")
+    science_tx = _read_jsonl(cell_dir / "rover" / "science_tx.jsonl")
+    science_rx = _read_jsonl(cell_dir / "base" / "science_rx.jsonl")
+    video_rx = _read_jsonl(cell_dir / "base" / "video_rx.jsonl")
+    video_tx = _read_jsonl(cell_dir / "rover" / "video_tx.jsonl")
+    bitrate = _read_jsonl(cell_dir / "rover" / "bitrate.jsonl")
+    link_quality = _read_jsonl(cell_dir / "rover" / "link_quality.jsonl")
+    estop_events = _read_jsonl(cell_dir / "rover" / "estop_events.jsonl")
+    zenoh_events = _read_jsonl(cell_dir / "rover" / "zenoh_events.jsonl")
+    zenoh_events += _read_jsonl(cell_dir / "base" / "zenoh_events.jsonl")
+
+    teleop_latencies = latency_ms(teleop_tx, teleop_rx, t_lo_ns, t_hi_ns)
+    science_latencies = latency_ms(science_tx, science_rx, t_lo_ns, t_hi_ns)
+    stall = stall_stats(video_rx, t_lo_ns, t_hi_ns)
+
+    rtt_samples = [
+        float(record["rtt_p50_ms"]) for record in window(link_quality, t_lo_ns, t_hi_ns, key="t_ns")
+    ]
+    bitrate_samples = [
+        float(record["bitrate_kbps"]) for record in window(bitrate, t_lo_ns, t_hi_ns, key="t_ns")
+    ]
+    if not bitrate_samples:
+        bitrate_samples = [
+            float(record["bitrate_kbps"]) for record in window(video_tx, t_lo_ns, t_hi_ns)
+        ]
+    crc_fail = sum(1 for record in window(science_rx, t_lo_ns, t_hi_ns) if not record["crc_ok"])
+
+    return SummaryRow(
+        condition_id=condition.condition_id,
+        profile=condition.profile,
+        rep=condition.rep,
+        loss_pct=float(condition.params.loss_pct),
+        loss_model=condition.params.loss_model,
+        delay_ms=int(condition.params.delay_ms),
+        jitter_ms=int(condition.params.jitter_ms),
+        rate_kbit=condition.params.rate_kbit,
+        rtt_p50_ms=percentile(np.array(rtt_samples, dtype=float), 50),
+        teleop_p50_ms=percentile(teleop_latencies, 50),
+        teleop_p95_ms=percentile(teleop_latencies, 95),
+        teleop_delivery=delivery_ratio(teleop_tx, teleop_rx, t_lo_ns, t_hi_ns),
+        telemetry_delivery=delivery_ratio(telemetry_tx, telemetry_rx, t_lo_ns, t_hi_ns),
+        science_delivery=delivery_ratio(science_tx, science_rx, t_lo_ns, t_hi_ns),
+        science_p95_ms=percentile(science_latencies, 95),
+        science_crc_fail=crc_fail,
+        video_stall_pct=stall.pct,
+        video_stalls_per_min=stall.per_min,
+        video_displayable_fps=stall.displayable_fps,
+        video_bitrate_mean_kbps=_mean(bitrate_samples),
+        failsafe_trips=sum(
+            1
+            for record in window(estop_events, t_lo_ns, t_hi_ns, key="t_ns")
+            if record["event"] == "failsafe_engaged"
+        ),
+        zenoh_reconnects=sum(
+            1
+            for record in window(zenoh_events, t_lo_ns, t_hi_ns, key="t_ns")
+            if record["event"] == "session_lost"
+        ),
+        readback_ok=_readback_ok(condition),
+        bag_ok=_bag_ok(cell_dir),
+        backend=condition.backend,
+        contended=_contended(cell_dir),
+    )
