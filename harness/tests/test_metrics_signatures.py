@@ -1,5 +1,4 @@
 import inspect
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -35,33 +34,3 @@ def test_signature_matches_contract(name: str) -> None:
     for parameter_name, default in defaults.items():
         assert signature.parameters[parameter_name].default == default
     assert signature.return_annotation == EXPECTED_RETURNS[name]
-
-
-def test_window_not_implemented() -> None:
-    with pytest.raises(NotImplementedError):
-        metrics.window([], 0, 1)
-
-
-def test_latency_ms_not_implemented() -> None:
-    with pytest.raises(NotImplementedError):
-        metrics.latency_ms([], [], 0, 1)
-
-
-def test_delivery_ratio_not_implemented() -> None:
-    with pytest.raises(NotImplementedError):
-        metrics.delivery_ratio([], [], 0, 1)
-
-
-def test_percentile_not_implemented() -> None:
-    with pytest.raises(NotImplementedError):
-        metrics.percentile(np.array([]), 50.0)
-
-
-def test_stall_stats_not_implemented() -> None:
-    with pytest.raises(NotImplementedError):
-        metrics.stall_stats([], 0, 1)
-
-
-def test_summarize_cell_not_implemented() -> None:
-    with pytest.raises(NotImplementedError):
-        metrics.summarize_cell(Path("."))
