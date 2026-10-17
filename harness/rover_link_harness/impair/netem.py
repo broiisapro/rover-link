@@ -277,7 +277,7 @@ class NetemBackend:
                 )
             except ImpairError as exc:
                 return ProbeResult(available=False, detail=str(exc))
-            self._run(side, ["tc", "qdisc", "del", "dev", interface, "root"])
+            self._exec_in(side, ["tc", "qdisc", "del", "dev", interface, "root"])
         return ProbeResult(available=True, detail="qdisc netem accepted on both sides")
 
     def apply(self, cond: ConditionParams) -> Readback:
