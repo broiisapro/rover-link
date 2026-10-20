@@ -817,4 +817,40 @@
     },
   },
 
+  // BEGIN rendered by make configs
+  // Generated from qos_profiles.yaml and topics.yaml by make configs.
+  // Edit those files, not this block.
+  qos: {
+    publication: [
+      {
+        key_exprs: ["*/rl/estop/cmd/**"],
+        config: { congestion_control: "block", priority: "real_time", express: true },
+      },
+      {
+        key_exprs: ["*/rl/teleop/cmd/**"],
+        config: { congestion_control: "drop", priority: "interactive_high", express: true },
+      },
+      {
+        key_exprs: ["*/rl/rover/state/**"],
+        config: { congestion_control: "drop", priority: "data_high" },
+      },
+      {
+        key_exprs: ["*/rl/science/sample/**"],
+        config: { congestion_control: "block", priority: "data" },
+      },
+      {
+        key_exprs: ["*/rl/video/frames/**"],
+        config: { congestion_control: "drop", priority: "data_low" },
+      },
+      {
+        key_exprs: ["*/rl/video/receiver_report/**", "*/rl/video/stats/**", "*/rl/video/bitrate_cmd/**", "*/rl/video/thumb/**", "*/rl/link/probe/rover/**", "*/rl/link/probe/base/**", "*/rl/link/echo/rover/**", "*/rl/link/echo/base/**", "*/rl/link/quality/rover/**", "*/rl/link/quality/base/**", "*/rl/budget/allocation/**"],
+        config: { congestion_control: "drop", priority: "interactive_low" },
+      },
+      {
+        key_exprs: ["*/rl/estop/heartbeat/**"],
+        config: { congestion_control: "block", priority: "real_time", express: true },
+      },
+    ],
+  },
+  // END rendered by make configs
 }
