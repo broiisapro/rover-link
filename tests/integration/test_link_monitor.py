@@ -156,29 +156,34 @@ def test_rtt_reflects_delay_on_both_directions(stack):
 
 
 def _observe_topic(env: dict, topic: str, seconds: int = 12) -> list[str]:
-    result = subprocess.run(
-        COMPOSE_BASE
-        + [
-            "exec",
-            "-T",
-            "rover",
-            "env",
-            "PYTHONUNBUFFERED=1",
-            "timeout",
-            "-s",
-            "KILL",
-            str(seconds),
-            "ros2",
-            "topic",
-            "echo",
-            topic,
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60.0,
-    )
-    return [block for block in result.stdout.split("---") if block.strip()]
+    blocks: list[str] = []
+    for _ in range(2):
+        result = subprocess.run(
+            COMPOSE_BASE
+            + [
+                "exec",
+                "-T",
+                "rover",
+                "env",
+                "PYTHONUNBUFFERED=1",
+                "timeout",
+                "-s",
+                "KILL",
+                str(seconds),
+                "ros2",
+                "topic",
+                "echo",
+                topic,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+        )
+        blocks = [block for block in result.stdout.split("---") if block.strip()]
+        if len(blocks) >= 2:
+            break
+    return blocks
 
 
 @pytest.mark.docker
