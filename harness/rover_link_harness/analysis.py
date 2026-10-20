@@ -4,7 +4,8 @@
 with a ``done.marker``), summarises every cell into one ``summary.csv`` row in
 the frozen column order via ``metrics.summarize_cell``, records the per-topic
 MCAP counts in ``bags.json`` and a ``meta.json`` with the git SHAs, date,
-backends, reps, cell count, worst load average and a ``docker stats`` summary.
+backends, reps, run count (``run_count``, also kept as ``cell_count``),
+unique condition count, worst load average and a ``docker stats`` summary.
 """
 
 from __future__ import annotations
@@ -83,6 +84,7 @@ def build_meta(directory: Path, cells: list[Path], rows: list[SummaryRow]) -> di
     return {
         "date": datetime.now(UTC).isoformat(timespec="seconds"),
         "cell_count": len(cells),
+        "run_count": len(cells),
         "condition_count": len({row.condition_id for row in rows}),
         "reps": max(row.rep for row in rows),
         "git_shas": sorted(git_shas),
@@ -122,8 +124,8 @@ def analyze(directory: Path) -> dict[str, Any]:
         + "\n"
     )
     plots = write_plots(rows, directory)
-    (directory / REPORT_FILE).write_text(render_report([row.model_dump() for row in rows]))
     meta = build_meta(directory, cells, rows)
+    (directory / REPORT_FILE).write_text(render_report([row.model_dump() for row in rows], meta))
     (directory / META_FILE).write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
     return {"cells": cells, "rows": rows, "meta": meta, "plots": plots}
 

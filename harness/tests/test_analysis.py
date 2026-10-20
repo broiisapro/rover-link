@@ -281,6 +281,7 @@ def test_analyze_writes_summary_bags_and_meta(tmp_path: Path) -> None:
 
     meta = json.loads((tmp_path / "meta.json").read_text())
     assert meta["cell_count"] == 4
+    assert meta["run_count"] == 4
     assert meta["condition_count"] == 2
     assert meta["reps"] == 1
     assert meta["backends"] == ["netem"]

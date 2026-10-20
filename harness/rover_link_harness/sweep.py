@@ -13,6 +13,7 @@ Matrix YAML schema, documented at the top of every file in
 
     duration_s: int            # measurement window
     warmup_s: float = 5        # excluded window after apply (K27)
+    rerun_mode: str = "off"    # connect | save | both | off (K38)
     conditions:
       - id: str
         loss_pct: float
@@ -47,7 +48,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from rover_link_harness.compose import SIDES, Compose, ComposeError, Run, run_command
 from rover_link_harness.impair.base import ImpairBackend
@@ -98,8 +99,15 @@ class Matrix(BaseModel):
 
     duration_s: int
     warmup_s: float = 5.0
+    rerun_mode: Literal["connect", "save", "both", "off"] = "off"
     conditions: list[MatrixCondition]
     profiles: list[Literal["baseline", "tuned"]]
+
+    @field_validator("rerun_mode", mode="before")
+    @classmethod
+    def _unquoted_off(cls, value: object) -> object:
+        # YAML 1.1 reads an unquoted ``off`` as False.
+        return "off" if value is False else value
 
     def check_ids(self) -> None:
         seen = set()
@@ -478,6 +486,7 @@ def main(
     matrix = load_matrix(matrix_path)
     out_root = Path(str(options["out"]))
     compose = Compose(run=run, repo_root=repo_root, env=env)
+    compose.env["RL_RERUN_MODE"] = matrix.rerun_mode
     clock = clock or RealClock()
     backend = backend or NetemBackend(compose.exec_in)
     collector_factory = collector_factory or (

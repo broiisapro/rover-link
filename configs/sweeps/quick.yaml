@@ -6,6 +6,8 @@
 #   duration_s:  measurement window in seconds (messages counted on
 #                [t_warm_ns, t_end_ns] by t_sent_ns)
 #   warmup_s:    excluded window after apply (decision K27 default: 5 s)
+#   rerun_mode:  connect | save | both | off (default off; sweeps do not
+#                record the dashboard, decision K38)
 #   conditions:  {id, loss_pct, loss_model: bernoulli|gemodel,
 #                 ge: {p, r, h, k}, delay_ms, jitter_ms,
 #                 rate_kbit: null = no cap, limit_pkts: null = derived}
@@ -15,6 +17,7 @@
 # c03_l20_d100_r2000 and c04_l5_d100_r800 from this matrix.
 duration_s: 30
 warmup_s: 5
+rerun_mode: "off"
 conditions:
   - id: c00_clean_d50
     loss_pct: 0

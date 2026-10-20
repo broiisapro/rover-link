@@ -163,6 +163,7 @@ def test_report_markdown_on_analyzed_tree(analyzed_tree: Path) -> None:
 
     assert text.startswith("# Rover Link — sweep report")
     assert "| " + " | ".join(SUMMARY_COLUMNS) + " |" in text
+    assert "Runs: 12; conditions: 6" in text
 
 
 def test_bags_json_lists_all_cells(analyzed_tree: Path) -> None:
@@ -177,6 +178,7 @@ def test_meta_json_lists_the_tree(analyzed_tree: Path) -> None:
     meta = json.loads((analyzed_tree / "meta.json").read_text())
 
     assert meta["cell_count"] == 12
+    assert meta["run_count"] == 12
     assert meta["condition_count"] == 6
     assert meta["reps"] == 1
     assert meta["backends"] == ["netem"]
