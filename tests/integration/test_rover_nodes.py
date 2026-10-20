@@ -9,14 +9,19 @@ module fixture brings the stack up and always tears it down.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
+import uuid
 from pathlib import Path
 
 import pytest
 from rover_link_harness import schemas
+from rover_link_harness.compose import Compose
 
 pytestmark = pytest.mark.docker
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 STATE_TOPIC = "/rl/rover/state"
 TELEOP_TOPIC = "/rl/teleop/cmd"
@@ -111,6 +116,30 @@ def _wait_for_estop_state(stack, service: str, expected: int, timeout_s: float) 
             return
         time.sleep(1.0)
     raise AssertionError(f"estop_state is {fields.get('estop_state')!r}, expected {expected}")
+
+
+@pytest.mark.docker
+def test_baseline_stack_ready() -> None:
+    """A baseline stack reaches readiness on both sides.
+
+    The e-stop command is published once at startup and then once a second.
+    Under the baseline profile its QoS is volatile, so the rover's readiness
+    check misses the startup message unless the state is republished. This test
+    runs before the module-wide tuned stack is created, so only one stack is up.
+    """
+    run_name = f"it-baseline-ready-{uuid.uuid4().hex[:8]}"
+    (REPO_ROOT / "runs" / run_name).mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.update(
+        COMPOSE_PROJECT_NAME=f"rl-it-baseline-ready-{uuid.uuid4().hex[:8]}",
+        RL_IMAGE=env.get("RL_IMAGE", "rover-link:dev"),
+        RL_RERUN_MODE="off",
+    )
+    compose = Compose(repo_root=REPO_ROOT, env=env)
+    try:
+        compose.up(profile="baseline", run_dir=f"/runs/{run_name}")
+    finally:
+        compose.down()
 
 
 @pytest.mark.docker
