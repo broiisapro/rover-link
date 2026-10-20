@@ -41,3 +41,21 @@ telemetry_tiers:
   - [15.0, 10.0]
   - [5.0, 5.0]
   - [0.0, 2.0]
+
+# Capacity estimate (K41). The estimate probes upward while the link shows no
+# congestion signal (frame loss at or below loss_threshold_pct, and RTT p50
+# within rtt_inflation_ratio of its rtt_window_s minimum), backs off by
+# decrease_factor per second when either signal appears, never drops below
+# the delivered throughput of the last delivered_window_s, and is clamped to
+# [min_kbps, max_kbps]. max_kbps matches the video ceiling: capacity above
+# that cannot buy a higher bitrate.
+capacity:
+  initial_kbps: 2000.0
+  min_kbps: 10.0
+  max_kbps: 2500.0
+  increase_kbps_per_s: 100.0
+  decrease_factor: 0.8
+  loss_threshold_pct: 5.0
+  rtt_inflation_ratio: 1.5
+  rtt_window_s: 10.0
+  delivered_window_s: 5.0

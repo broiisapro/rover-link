@@ -17,7 +17,7 @@ from rover_link_common.budget import BudgetConfig, allocate
 from rover_link_common.classes import TopicClass
 
 from link_governor.abr import DEFAULT_INITIAL_KBPS, AbrController
-from link_governor.capacity import CapacityEstimator
+from link_governor.capacity import CapacityConfig, CapacityEstimator
 
 if TYPE_CHECKING:
     from rover_link_msgs.msg import LinkQuality, ReceiverReport
@@ -69,10 +69,19 @@ class ParameterSink(Protocol):
 class GovernorCore:
     """Capacity estimate -> budget -> ABR -> tier/science decisions."""
 
-    def __init__(self, cfg: BudgetConfig, initial_kbps: int = DEFAULT_INITIAL_KBPS) -> None:
+    def __init__(
+        self,
+        cfg: BudgetConfig,
+        initial_kbps: int = DEFAULT_INITIAL_KBPS,
+        capacity_cfg: CapacityConfig | None = None,
+    ) -> None:
         self.cfg = cfg
         self.abr = AbrController(initial_kbps)
-        self.capacity = CapacityEstimator()
+        self.capacity = (
+            CapacityEstimator.from_config(capacity_cfg)
+            if capacity_cfg is not None
+            else CapacityEstimator(initial_kbps=initial_kbps)
+        )
 
     def update(self, report: ReceiverReport, link: LinkQuality, now_s: float) -> GovernorDecision:
         if not self.cfg.enabled:

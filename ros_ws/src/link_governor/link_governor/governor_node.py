@@ -24,6 +24,7 @@ from rover_link_common.events import now_ns
 from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import BitrateCommand, BudgetAllocation, LinkQuality, ReceiverReport
 
+from link_governor.capacity import load_capacity_config
 from link_governor.governor import GovernorCore, GovernorRunner
 
 ALLOCATION_TOPIC = "/rl/budget/allocation"
@@ -135,6 +136,7 @@ class GovernorNode(Node):
 
         try:
             cfg = load_budget(profile)
+            capacity_cfg = load_capacity_config(profile)
         except ValueError as exc:
             self.get_logger().error(str(exc))
             self.destroy_node()
@@ -143,7 +145,7 @@ class GovernorNode(Node):
 
         logger = self.get_logger()
         self.runner = GovernorRunner(
-            GovernorCore(cfg),
+            GovernorCore(cfg, capacity_cfg=capacity_cfg),
             RosGovernorPublisher(self, profile),
             RosParameterSink(self, SIM_NODE, logger.warning),
             RosParameterSink(self, SCIENCE_NODE, logger.warning),
