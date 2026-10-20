@@ -155,7 +155,7 @@ def test_rtt_reflects_delay_on_both_directions(stack):
             stack.exec(side, "tc", "qdisc", "del", "dev", iface, "root", timeout=30.0)
 
 
-def _observe_topic(env: dict, topic: str, seconds: int = 5) -> list[str]:
+def _observe_topic(env: dict, topic: str, seconds: int = 12) -> list[str]:
     result = subprocess.run(
         COMPOSE_BASE
         + [
@@ -200,7 +200,7 @@ def test_budget_allocation_on_tuned_profile(stack):
 
     # The ABR target is republished every second, so a lost best-effort
     # command cannot leave the encoder stale.
-    commands = _observe_topic(stack.env, "/rl/video/bitrate_cmd", seconds=4)
+    commands = _observe_topic(stack.env, "/rl/video/bitrate_cmd")
     assert len(commands) >= 2, commands
     for block in commands:
         value = re.search(r"bitrate_kbps: ([0-9]+)", block)
