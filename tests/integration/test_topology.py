@@ -1,46 +1,48 @@
-"""Tuned transport topology (FR-1.4).
+"""Tuned transport topology and no-bypass checks (FR-1.1, FR-1.2, FR-1.4).
 
 The tuned profile opens a reliable TCP link and a best-effort UDP link between
-the two routers. This module checks the live stack: both links exist in the
-rover's socket table and router log, video traffic keeps flowing, and the UDP
-datagram counters increase while it does.
+the two routers; the baseline profile keeps the stock single TCP link. Every
+test runs the real two-container stack and always tears it down.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import random
 import re
+import subprocess
 import time
+import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+COMPOSE_BASE = [
+    "docker",
+    "compose",
+    "--project-directory",
+    str(REPO_ROOT),
+    "-f",
+    str(REPO_ROOT / "docker" / "compose.yaml"),
+]
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 ROUTER_LOG = "zenohd.log"
 VIDEO_RX = "video_rx.jsonl"
+REQUIRED_TOPICS = {"/rl/rover/state", "/rl/video/frames", "/rl/link/quality/rover"}
+
+
+def _is_loopback(peer: str) -> bool:
+    host = peer.rsplit(":", 1)[0].strip("[]")
+    return host.startswith("127.") or host in ("::1", "::ffff:127.0.0.1")
 
 
 def _records(path: Path) -> list[dict]:
     if not path.is_file():
         return []
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-
-
-def _wait_for_router(stack, side: str, timeout_s: float = 30.0) -> None:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        result = stack.exec(side, "ss", "-tln", timeout=30.0)
-        if result.returncode == 0 and ":7447" in result.stdout:
-            return
-        time.sleep(0.2)
-    raise AssertionError(f"router did not listen on {side} within {timeout_s:.0f} s")
-
-
-def _wait_for_ready(stack) -> None:
-    for side in ("rover", "base"):
-        _wait_for_router(stack, side)
-        result = stack.exec(side, "/opt/rl/ready.sh", timeout=90.0)
-        assert result.returncode == 0, f"{side} is not ready:\n{result.stdout}\n{result.stderr}"
 
 
 def _router_log(stack, side: str) -> str:
@@ -58,6 +60,142 @@ def _udp_datagrams(stack, side: str) -> int:
         if len(fields) >= 2 and fields[0] == "UdpOutDatagrams":
             return int(fields[1])
     raise AssertionError(f"no UdpOutDatagrams counter in:\n{result.stdout}")
+
+
+@dataclass
+class ProfileStack:
+    profile: str
+    env: dict[str, str]
+    run_dir: Path
+
+    def compose(self, *args: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            COMPOSE_BASE + list(args),
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def exec(self, service: str, *cmd: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
+        return self.compose("exec", "-T", service, *cmd, timeout=timeout)
+
+    def wait_for_router(self, side: str, timeout_s: float = 40.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            result = self.exec(side, "ss", "-tln", timeout=30.0)
+            if result.returncode == 0 and ":7447" in result.stdout:
+                return
+            time.sleep(0.2)
+        raise AssertionError(f"router did not listen on {side} within {timeout_s:.0f} s")
+
+    def wait_for_ready(self) -> None:
+        for side in ("rover", "base"):
+            self.wait_for_router(side)
+            result = self.exec(side, "/opt/rl/ready.sh", timeout=120.0)
+            assert result.returncode == 0, f"{side} is not ready:\n{result.stdout}\n{result.stderr}"
+
+
+@pytest.fixture(scope="module", params=["baseline", "tuned"])
+def profile_stack(request) -> ProfileStack:
+    profile = request.param
+    image = os.environ.get("RL_IMAGE", "rover-link:dev")
+    present = subprocess.run(["docker", "image", "inspect", image], capture_output=True, text=True)
+    if present.returncode != 0:
+        pytest.fail(f"image {image!r} not found; build it first (make image) or set RL_IMAGE")
+
+    project = f"rl-it-top-{random.randrange(0, 1 << 32):08x}"
+    run_name = f"it-top-{uuid.uuid4().hex[:8]}"
+    run_dir = REPO_ROOT / "runs" / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.update(
+        COMPOSE_PROJECT_NAME=project,
+        RL_IMAGE=image,
+        RL_PROFILE=profile,
+        RL_RUN_DIR=f"/runs/{run_name}",
+        RL_RERUN_MODE="off",
+    )
+    up = subprocess.run(
+        COMPOSE_BASE + ["up", "-d"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600.0,
+    )
+    if up.returncode != 0:
+        subprocess.run(
+            COMPOSE_BASE + ["down", "-v", "--remove-orphans"],
+            env=env,
+            capture_output=True,
+            timeout=300.0,
+        )
+        pytest.fail(f"compose up failed:\n{up.stdout}\n{up.stderr}")
+
+    stack = ProfileStack(profile=profile, env=env, run_dir=run_dir)
+    try:
+        stack.wait_for_ready()
+        yield stack
+    finally:
+        subprocess.run(
+            COMPOSE_BASE + ["down", "-v", "--remove-orphans"],
+            env=env,
+            capture_output=True,
+            timeout=300.0,
+        )
+
+
+@pytest.mark.docker
+def test_rover_topics_visible_from_base(profile_stack):
+    deadline = time.monotonic() + 15.0
+    listed: set[str] = set()
+    while time.monotonic() < deadline:
+        result = profile_stack.exec("base", "ros2", "topic", "list", "--no-daemon", timeout=30.0)
+        if result.returncode == 0:
+            listed = set(result.stdout.split())
+            if REQUIRED_TOPICS <= listed:
+                return
+        time.sleep(1.0)
+    pytest.fail(
+        f"{profile_stack.profile}: missing topics after 15 s: "
+        f"{sorted(REQUIRED_TOPICS - listed)}; got: {sorted(listed)}"
+    )
+
+
+@pytest.mark.docker
+def test_only_router_link_crosses_radio(profile_stack):
+    result = profile_stack.exec("rover", "ss", "-tunpH", timeout=30.0)
+    assert result.returncode == 0, result.stderr
+
+    offenders = []
+    router_links = 0
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 6 or fields[1] not in ("ESTAB", "UNCONN"):
+            continue
+        peer = fields[5]
+        if _is_loopback(peer) or peer.endswith(":*") or peer == "*:*":
+            continue
+        if "rmw_zenohd" not in line:
+            offenders.append(line)
+        else:
+            router_links += 1
+    assert not offenders, (
+        f"{profile_stack.profile}: sockets other than the router cross the radio: {offenders}"
+    )
+    assert router_links >= 1, "no router socket crosses the radio; check the ss parsing"
+
+    udp = profile_stack.exec("rover", "ss", "-uanp", timeout=30.0)
+    assert udp.returncode == 0, udp.stderr
+    udp_router = [
+        line
+        for line in udp.stdout.splitlines()
+        if ":7447" in line and "rmw_zenohd" in line and line.startswith("UNCONN")
+    ]
+    if profile_stack.profile == "tuned":
+        assert udp_router, f"tuned profile has no best-effort UDP socket:\n{udp.stdout}"
+    else:
+        assert not udp_router, f"baseline profile must stay TCP-only:\n{udp.stdout}"
 
 
 @pytest.mark.docker
@@ -111,3 +249,20 @@ def test_tuned_uses_udp_for_best_effort(stack):
         f"udp proof: {after_frames - before_frames} video frames, "
         f"{after_udp - before_udp} UdpOutDatagrams in 6 s"
     )
+
+
+def _wait_for_router(stack, side: str, timeout_s: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        result = stack.exec(side, "ss", "-tln", timeout=30.0)
+        if result.returncode == 0 and ":7447" in result.stdout:
+            return
+        time.sleep(0.2)
+    raise AssertionError(f"router did not listen on {side} within {timeout_s:.0f} s")
+
+
+def _wait_for_ready(stack) -> None:
+    for side in ("rover", "base"):
+        _wait_for_router(stack, side)
+        result = stack.exec(side, "/opt/rl/ready.sh", timeout=90.0)
+        assert result.returncode == 0, f"{side} is not ready:\n{result.stdout}\n{result.stderr}"
