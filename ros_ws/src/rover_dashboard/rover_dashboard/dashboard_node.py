@@ -19,6 +19,7 @@ import rerun as rr
 from rclpy.executors import ExternalShutdownException
 from rover_link_common import topics
 from rover_link_common.events import now_ns
+from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
 
 from rover_dashboard.blueprint import blueprint
@@ -111,8 +112,7 @@ def main() -> None:
         if stream is not None:
             stream.disconnect()
         node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        try_shutdown()
 
 
 if __name__ == "__main__":
