@@ -202,6 +202,18 @@ def test_render_report_has_table_and_notes() -> None:
     assert "Fidelity note" not in text
 
 
+def test_render_report_takes_counts_from_meta() -> None:
+    text = report.render_report(resume_rows(), {"run_count": 102, "condition_count": 17, "reps": 3})
+
+    assert "Runs: 102; conditions: 17; repetitions per profile and condition: 3." in text
+
+
+def test_render_report_without_meta_has_no_counts() -> None:
+    text = report.render_report(resume_rows())
+
+    assert "Runs:" not in text
+
+
 def test_render_report_relay_fidelity_note() -> None:
     rows = resume_rows()
     rows[0]["backend"] = "relay"
@@ -226,6 +238,17 @@ def test_main_writes_report_and_prints_resume_line(
     assert out == [EXPECTED_LINE]
     assert (tmp_path / "report.md").exists()
     assert "| condition_id |" in (tmp_path / "report.md").read_text()
+
+
+def test_main_reads_counts_from_meta(tmp_path: Path) -> None:
+    write_summary(tmp_path, resume_rows())
+    (tmp_path / "meta.json").write_text(
+        json.dumps({"run_count": 18, "condition_count": 3, "reps": 3})
+    )
+
+    report.main(directory=str(tmp_path), resume_line=False)
+
+    assert "Runs: 18; conditions: 3" in (tmp_path / "report.md").read_text()
 
 
 def test_main_without_resume_line_is_quiet(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:

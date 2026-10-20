@@ -54,6 +54,13 @@ def read_bypass(directory: Path) -> dict[str, Any] | None:
     return json.loads(path.read_text())
 
 
+def read_meta(directory: Path) -> dict[str, Any] | None:
+    path = directory / "meta.json"
+    if not path.exists():
+        return None
+    return json.loads(path.read_text())
+
+
 def _is_nan(value: Any) -> bool:
     if value is None or isinstance(value, bool):
         return value is None
@@ -79,7 +86,7 @@ def _backends(rows: list[dict[str, Any]]) -> list[str]:
     return sorted({str(row["backend"]) for row in rows if row.get("backend")})
 
 
-def render_report(rows: list[dict[str, Any]]) -> str:
+def render_report(rows: list[dict[str, Any]], meta: dict[str, Any] | None = None) -> str:
     backends = _backends(rows)
     lines = [
         "# Rover Link — sweep report",
@@ -87,6 +94,14 @@ def render_report(rows: list[dict[str, Any]]) -> str:
         EMULATION_NOTE,
         "",
         f"Backend(s): {', '.join(backends) if backends else 'unknown'}.",
+    ]
+    if meta is not None and meta.get("run_count") is not None:
+        lines += [
+            "",
+            f"Runs: {meta['run_count']}; conditions: {meta['condition_count']}; "
+            f"repetitions per profile and condition: {meta.get('reps', 1)}.",
+        ]
+    lines += [
         "",
         SEEDING_NOTE,
     ]
@@ -164,7 +179,8 @@ def main(**options: object) -> int:
     directory = Path(str(options["directory"]))
     rows = read_summary(directory)
     bypass = read_bypass(directory)
-    (directory / REPORT_FILE).write_text(render_report(rows))
+    meta = read_meta(directory)
+    (directory / REPORT_FILE).write_text(render_report(rows, meta))
     if bool(options.get("resume_line")):
         print(render_resume_line(rows, bypass))
     return 0
