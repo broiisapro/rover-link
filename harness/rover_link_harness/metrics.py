@@ -137,7 +137,17 @@ def stall_stats(
 def _read_jsonl(path: Path) -> list[dict]:
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    lines = [line for line in path.read_text().splitlines() if line.strip()]
+    records: list[dict] = []
+    for index, line in enumerate(lines):
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            # A killed producer can leave the final write half-finished.
+            if index == len(lines) - 1:
+                break
+            raise
+    return records
 
 
 def _read_json(path: Path) -> dict | None:

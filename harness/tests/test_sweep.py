@@ -121,6 +121,9 @@ class FakeRun:
             return _completed(commands)
         if args[:2] == ["stop", "-t"]:
             return _completed(commands)
+        if args[:2] == ["config", "--images"]:
+            image = (env or {}).get("RL_IMAGE", "rover-link:dev")
+            return _completed(commands, stdout=f"{image}\n{image}\n")
         if args[:2] == ["stats", "--no-stream"]:
             return _completed(
                 commands,
@@ -364,6 +367,55 @@ def test_cell_writes_layout_and_metadata(tmp_path):
         condition["t_start_ns"],
         condition["t_end_ns"],
     )
+
+
+def test_each_cell_gets_a_fresh_backend(tmp_path):
+    factory = ContextFactory(tmp_path)
+    ctx = factory.context()
+    created: list[FakeBackend] = []
+
+    def backend_factory() -> FakeBackend:
+        backend = FakeBackend()
+        created.append(backend)
+        return backend
+
+    ctx.backend_factory = backend_factory
+    cells = expand_cells(load_matrix(QUICK), reps=1)[:2]
+
+    assert run_cells(ctx, cells) == 2
+    assert len(created) == 2
+    assert factory.backend.applied == []
+
+
+def test_condition_records_the_compose_image_id(tmp_path):
+    factory = ContextFactory(tmp_path)
+    matrix_path = tmp_path / "matrix.yaml"
+    matrix_path.write_text(
+        "duration_s: 8\nwarmup_s: 0\n"
+        "conditions:\n  - {id: c, loss_pct: 0, delay_ms: 0}\nprofiles: [tuned]\n",
+        encoding="utf-8",
+    )
+    env = {key: value for key, value in factory.compose.env.items() if key != "RL_IMAGE"}
+
+    code = sweep.main(
+        action="sweep",
+        run=factory.runner,
+        repo_root=factory.repo,
+        env=env,
+        clock=factory.clock,
+        backend=factory.backend,
+        collector_factory=factory.collector_factory,
+        git_sha="deadbeef",
+        matrix=str(matrix_path),
+        out=str(factory.out_root),
+        reps=1,
+    )
+
+    assert code == 0
+    condition = json.loads(
+        (factory.out_root / "c" / "tuned" / "rep01" / "condition.json").read_text()
+    )
+    assert condition["image_id"] == "sha256:image"
 
 
 def test_cell_timing_and_bags(tmp_path):

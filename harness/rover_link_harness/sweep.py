@@ -287,6 +287,7 @@ class CellContext:
     image_id: str
     clock: RealClock
     collector_factory: Callable[[], HostStatsCollector]
+    backend_factory: Callable[[], ImpairBackend] | None = None
 
 
 def start_bags(compose: Compose, cell_dir: str) -> None:
@@ -338,6 +339,11 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
     out_dir = ctx.out_root / rel
     run_dir_host.mkdir(parents=True, exist_ok=True)
 
+    # Every cell runs in fresh containers, and Docker can assign the radio
+    # network to a different interface name than in the previous cell. A new
+    # backend per cell re-resolves each side's radio interface instead of
+    # reusing a cached name that may now point at the ground network.
+    backend = ctx.backend_factory() if ctx.backend_factory is not None else ctx.backend
     collector = ctx.collector_factory()
     bags_started = False
     applied = False
@@ -358,7 +364,7 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
         wait_for_bags(ctx.compose, ctx.clock)
         bags_started = True
 
-        readback = ctx.backend.apply(cell.params)
+        readback = backend.apply(cell.params)
         applied = True
         t_start_ns = ctx.clock.now_ns()
         t_warm_ns = t_start_ns + int(ctx.warmup_s * 1e9)
@@ -371,7 +377,7 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
 
         stop_bags(ctx.compose, ctx.clock)
         bags_started = False
-        ctx.backend.clear()
+        backend.clear()
         applied = False
     except Exception as exc:  # keep the sweep alive on any cell-level error
         message = str(exc).strip()
@@ -384,7 +390,7 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
                 pass
         if applied:
             try:
-                ctx.backend.clear()
+                backend.clear()
             except Exception:
                 pass
         if collector_started:
@@ -404,7 +410,7 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
                 t_start_ns=t_start_ns,
                 t_warm_ns=t_warm_ns,
                 t_end_ns=t_end_ns,
-                backend=ctx.backend.name,
+                backend=backend.name,
                 git_sha=ctx.git_sha,
                 image_id=ctx.image_id,
                 seed=ctx.seed,
@@ -463,8 +469,15 @@ def default_git_sha(repo_root: Path) -> str:
     return result.stdout.strip() if result.returncode == 0 else "unknown"
 
 
-def default_image_id(run: Run, env: dict[str, str]) -> str:
-    image = env.get("RL_IMAGE", "rover-link:dev")
+def default_image_id(run: Run, env: dict[str, str], compose: Compose | None = None) -> str:
+    image = env.get("RL_IMAGE")
+    if not image and compose is not None:
+        result = compose.compose_output("config", "--images")
+        if result.returncode == 0:
+            images = sorted({line.strip() for line in result.stdout.splitlines() if line.strip()})
+            if images:
+                image = images[0]
+    image = image or "rover-link:dev"
     result = run(["docker", "image", "inspect", image, "--format", "{{.Id}}"], env)
     return result.stdout.strip() if result.returncode == 0 else "unknown"
 
@@ -488,7 +501,14 @@ def main(
     compose = Compose(run=run, repo_root=repo_root, env=env)
     compose.env["RL_RERUN_MODE"] = matrix.rerun_mode
     clock = clock or RealClock()
-    backend = backend or NetemBackend(compose.exec_in)
+    backend_factory: Callable[[], ImpairBackend] | None = None
+    if backend is None:
+
+        def make_backend() -> ImpairBackend:
+            return NetemBackend(compose.exec_in)
+
+        backend_factory = make_backend
+        backend = make_backend()
     collector_factory = collector_factory or (
         lambda: HostStatsCollector(compose=compose, clock=clock)
     )
@@ -524,9 +544,10 @@ def main(
         warmup_s=matrix.warmup_s,
         seed=int(compose.env.get("RL_SEED", "42")),
         git_sha=git_sha if git_sha is not None else default_git_sha(compose.repo_root),
-        image_id=image_id if image_id is not None else default_image_id(run, compose.env),
+        image_id=image_id if image_id is not None else default_image_id(run, compose.env, compose),
         clock=clock,
         collector_factory=collector_factory,
+        backend_factory=backend_factory,
     )
     resume = bool(options.get("resume", False))
     done = run_cells(ctx, cells, resume=resume)
