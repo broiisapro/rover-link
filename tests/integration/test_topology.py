@@ -7,6 +7,7 @@ test runs the real two-container stack and always tears it down.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import random
@@ -79,6 +80,33 @@ class ProfileStack:
 
     def exec(self, service: str, *cmd: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
         return self.compose("exec", "-T", service, *cmd, timeout=timeout)
+
+    def container_id(self, service: str) -> str:
+        result = self.compose("ps", "-q", service, timeout=30.0)
+        assert result.returncode == 0, result.stderr
+        ids = result.stdout.strip().splitlines()
+        assert ids, f"no container for service {service!r}"
+        return ids[0]
+
+    def inspect(self, service: str) -> dict:
+        result = subprocess.run(
+            ["docker", "inspect", self.container_id(service)],
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)[0]
+
+    def network_inspect(self, name: str) -> dict:
+        result = subprocess.run(
+            ["docker", "network", "inspect", name],
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)[0]
 
     def wait_for_router(self, side: str, timeout_s: float = 40.0) -> None:
         deadline = time.monotonic() + timeout_s
@@ -167,6 +195,16 @@ def test_only_router_link_crosses_radio(profile_stack):
     result = profile_stack.exec("rover", "ss", "-tunpH", timeout=30.0)
     assert result.returncode == 0, result.stderr
 
+    networks = profile_stack.inspect("rover")["NetworkSettings"]["Networks"]
+    radio_name = f"{profile_stack.env['COMPOSE_PROJECT_NAME']}_radio"
+    assert set(networks) == {radio_name}, (
+        f"{profile_stack.profile}: rover must be attached only to {radio_name}, "
+        f"got {sorted(networks)}"
+    )
+    radio = profile_stack.network_inspect(radio_name)
+    assert radio["Internal"] is True, f"radio network is not internal: {radio['Name']}"
+    subnet = ipaddress.ip_network(radio["IPAM"]["Config"][0]["Subnet"])
+
     offenders = []
     router_links = 0
     for line in result.stdout.splitlines():
@@ -176,12 +214,17 @@ def test_only_router_link_crosses_radio(profile_stack):
         peer = fields[5]
         if _is_loopback(peer) or peer.endswith(":*") or peer == "*:*":
             continue
-        if "rmw_zenohd" not in line:
-            offenders.append(line)
+        host = peer.rsplit(":", 1)[0].strip("[]").removeprefix("::ffff:")
+        try:
+            in_radio = ipaddress.ip_address(host) in subnet
+        except ValueError:
+            in_radio = False
+        if "rmw_zenohd" not in line or not in_radio:
+            offenders.append((line, str(subnet)))
         else:
             router_links += 1
     assert not offenders, (
-        f"{profile_stack.profile}: sockets other than the router cross the radio: {offenders}"
+        f"{profile_stack.profile}: sockets other than the router on the radio subnet: {offenders}"
     )
     assert router_links >= 1, "no router socket crosses the radio; check the ss parsing"
 
