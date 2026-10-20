@@ -36,7 +36,7 @@ END_MARKER = "// END rendered by make configs"
 EXPRESS_CLASSES = frozenset({"estop", "teleop"})
 
 
-def key_expression(topic: str, domain: bool = True) -> str:
+def key_expression(topic: str) -> str:
     """Return the rmw_zenoh key-expression pattern for a ROS topic.
 
     rmw_zenoh keys are ``<domain_id>/<topic>/<type>/<hash>`` with the topic's
