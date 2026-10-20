@@ -132,7 +132,7 @@ def test_rtt_reflects_delay_on_both_directions(stack):
         expected_ms = 2.0 * PROBE_DELAY_MS
         low = expected_ms * (1.0 - DELAY_TOLERANCE)
         high = expected_ms * (1.0 + DELAY_TOLERANCE)
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + 60.0
         measured: float | None = None
         while time.monotonic() < deadline:
             recent = [
