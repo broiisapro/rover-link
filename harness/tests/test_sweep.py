@@ -248,6 +248,45 @@ def test_full_matrix_is_deduplicated():
     assert len(cells) == 17 * 2 * 3
 
 
+def test_shipped_matrices_disable_dashboard_recording():
+    assert load_matrix(QUICK).rerun_mode == "off"
+    assert load_matrix(FULL).rerun_mode == "off"
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [("", "off"), ("rerun_mode: off\n", "off"), ("rerun_mode: save\n", "save")],
+)
+def test_main_passes_rerun_mode_to_the_stack(tmp_path, extra, expected):
+    factory = ContextFactory(tmp_path)
+    matrix_path = tmp_path / "matrix.yaml"
+    matrix_path.write_text(
+        "duration_s: 8\nwarmup_s: 0\n"
+        + extra
+        + "conditions:\n  - {id: c, loss_pct: 0, delay_ms: 0}\nprofiles: [tuned]\n",
+        encoding="utf-8",
+    )
+
+    code = sweep.main(
+        action="sweep",
+        run=factory.runner,
+        repo_root=factory.repo,
+        env=factory.compose.env,
+        clock=factory.clock,
+        backend=factory.backend,
+        collector_factory=factory.collector_factory,
+        git_sha="deadbeef",
+        image_id="sha256:image",
+        matrix=str(matrix_path),
+        out=str(factory.out_root),
+        reps=1,
+    )
+
+    assert code == 0
+    envs = [env for commands, env in factory.runner.calls if commands[6:8] == ["up", "-d"]]
+    assert envs and all(env is not None and env["RL_RERUN_MODE"] == expected for env in envs)
+
+
 def test_full_matrix_bursty_conditions():
     matrix = load_matrix(FULL)
     bursty = {condition.id: condition for condition in matrix.conditions}
