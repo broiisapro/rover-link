@@ -120,8 +120,15 @@ class ProfileStack:
     def wait_for_ready(self) -> None:
         for side in ("rover", "base"):
             self.wait_for_router(side)
-            result = self.exec(side, "/opt/rl/ready.sh", timeout=120.0)
-            assert result.returncode == 0, f"{side} is not ready:\n{result.stdout}\n{result.stderr}"
+            for _attempt in range(3):
+                result = self.exec(side, "/opt/rl/ready.sh", timeout=120.0)
+                # Zenoh 1.8 sometimes raises while closing the probe session
+                # after printing READY; the topics are ready, so accept that.
+                if result.returncode == 0 or result.stdout.startswith("READY:"):
+                    break
+                time.sleep(1.0)
+            else:
+                raise AssertionError(f"{side} is not ready:\n{result.stdout}\n{result.stderr}")
 
 
 @pytest.fixture(scope="module", params=["baseline", "tuned"])
@@ -307,5 +314,10 @@ def _wait_for_router(stack, side: str, timeout_s: float = 30.0) -> None:
 def _wait_for_ready(stack) -> None:
     for side in ("rover", "base"):
         _wait_for_router(stack, side)
-        result = stack.exec(side, "/opt/rl/ready.sh", timeout=90.0)
-        assert result.returncode == 0, f"{side} is not ready:\n{result.stdout}\n{result.stderr}"
+        for _attempt in range(3):
+            result = stack.exec(side, "/opt/rl/ready.sh", timeout=90.0)
+            if result.returncode == 0 or result.stdout.startswith("READY:"):
+                break
+            time.sleep(1.0)
+        else:
+            raise AssertionError(f"{side} is not ready:\n{result.stdout}\n{result.stderr}")
