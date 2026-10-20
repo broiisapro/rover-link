@@ -1,10 +1,11 @@
 name: CI
 
+# One manual run per wave (decision K43). The jobs run one after another so the
+# single self-hosted runner never runs two jobs at once, and every Docker step
+# is capped at one CPU in total (decision K34).
+
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -29,10 +30,13 @@ jobs:
 
   ros-build-test:
     name: ros-build-test
+    needs: host-tests
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       RL_IMAGE: rover-link:ci-${{ github.run_id }}-${{ github.run_attempt }}
+      RL_BUILDER: rl-ci-1cpu
+      RL_DOCKER_RUN_OPTS: --cpus=1
     steps:
       - uses: actions/checkout@v7
       - name: detect
@@ -43,6 +47,12 @@ jobs:
           else
             echo "has_docker=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: ensure one-cpu builder
+        if: steps.detect.outputs.has_docker == 'true'
+        run: |
+          docker buildx inspect rl-ci-1cpu >/dev/null 2>&1 || \
+            docker buildx create --name rl-ci-1cpu --driver docker-container \
+              --driver-opt cpu-quota=100000 --driver-opt cpu-period=100000
       - name: skip
         if: steps.detect.outputs.has_docker == 'false'
         run: |
@@ -56,11 +66,15 @@ jobs:
 
   integration-smoke:
     name: integration-smoke
+    needs: ros-build-test
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       RL_IMAGE: rover-link:ci-int-${{ github.run_id }}-${{ github.run_attempt }}
       COMPOSE_PROJECT_NAME: rl-ci-${{ github.run_id }}-${{ github.job }}
+      RL_BUILDER: rl-ci-1cpu
+      RL_CPUS_ROVER: "0.6"
+      RL_CPUS_BASE: "0.4"
     steps:
       - uses: actions/checkout@v7
       - name: detect
@@ -81,6 +95,12 @@ jobs:
           else
             echo "has_probe=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: ensure one-cpu builder
+        if: steps.detect.outputs.has_docker == 'true'
+        run: |
+          docker buildx inspect rl-ci-1cpu >/dev/null 2>&1 || \
+            docker buildx create --name rl-ci-1cpu --driver docker-container \
+              --driver-opt cpu-quota=100000 --driver-opt cpu-period=100000
       - name: skip
         if: steps.detect.outputs.has_docker == 'false'
         run: |

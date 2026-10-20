@@ -33,6 +33,7 @@ services:
   rover:
     <<: *rl-service
     hostname: rover
+    cpus: ${RL_CPUS_ROVER:-0}
     networks:
       - radio
     environment:
@@ -42,6 +43,7 @@ services:
   base:
     <<: *rl-service
     hostname: base
+    cpus: ${RL_CPUS_BASE:-0}
     networks:
       - radio
       - ground
