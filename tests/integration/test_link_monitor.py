@@ -295,3 +295,67 @@ def test_governor_passive_on_baseline_profile(baseline_stack):
     for block in commands:
         assert "bitrate_kbps: 2000" in block, block
         assert "reason: baseline" in block, block
+
+
+def _science_rate_kbps(stack) -> float:
+    result = stack.exec(
+        "rover", "ros2", "param", "get", "/science_node", "science_rate_kbps", timeout=60.0
+    )
+    assert result.returncode == 0, result.stderr
+    match = re.search(r"Double value is:\s*([0-9.]+)", result.stdout)
+    assert match, result.stdout
+    return float(match.group(1))
+
+
+def _science_sample_count(run_dir: Path) -> int:
+    path = run_dir / "rover" / "science_tx.jsonl"
+    if not path.is_file():
+        return 0
+    return len([line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()])
+
+
+@pytest.mark.docker
+def test_science_pacing_follows_allocation_on_clean_link(stack):
+    """Science paces its 32 KiB samples at the rate the governor negotiates.
+
+    The science limiter is a byte token bucket, so one sample needs
+    ``32768 * 8 / 1000`` kbit/s of allocation to run at 1 Hz. The governor
+    sets ``/science_node: science_rate_kbps`` from the science allocation; this
+    test reads that parameter and compares it with the observed sample rate,
+    which catches a limiter that ignores the parameter as well as one that
+    paces faster than its allocation allows.
+    """
+    _wait_for_ready(stack)
+    payload_kbps = 32768 * 8 / 1000.0
+
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline and _science_sample_count(stack.run_dir) < 5:
+        time.sleep(0.5)
+    assert _science_sample_count(stack.run_dir) >= 5, "science did not start publishing"
+
+    # The allocation is updated once per governor tick while the parameter
+    # write is asynchronous, so sample the negotiated rate across the window
+    # and accept any pacing the limiter could have used in it.
+    rates = [_science_rate_kbps(stack)]
+    before = _science_sample_count(stack.run_dir)
+    window_start_s = time.monotonic()
+    for _ in range(4):
+        time.sleep(3.0)
+        rates.append(_science_rate_kbps(stack))
+    after = _science_sample_count(stack.run_dir)
+    window_s = max(0.001, time.monotonic() - window_start_s)
+    measured = after - before
+    measured_hz = measured / window_s
+
+    expected_low = min(rates) / payload_kbps * window_s
+    expected_high = min(1.0, max(rates) / payload_kbps) * window_s
+    tolerance = max(1.5, 0.1 * window_s)
+    assert max(0.0, expected_low - tolerance) <= measured <= expected_high + tolerance, (
+        f"science sent {measured} samples in {window_s:.0f} s while the negotiated rate was "
+        f"{min(rates):.1f}-{max(rates):.1f} kbit/s "
+        f"(expected {expected_low:.1f}-{expected_high:.1f})"
+    )
+    if min(rates) >= payload_kbps:
+        assert 0.8 <= measured_hz <= 1.2, (
+            f"science rate {measured_hz:.2f} Hz is not about 1 Hz on a clean link"
+        )
