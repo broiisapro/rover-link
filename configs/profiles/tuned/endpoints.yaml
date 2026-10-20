@@ -1,11 +1,26 @@
-# Zenoh router endpoints for the tuned profile. Starts identical to the
-# baseline; the tuned-profile workstream (Epic 06) adds UDP/priority links
-# here and in the JSON5 files.
+# Zenoh router endpoints for the tuned profile.
+#
+# The base router opens two links to the rover router (FR-1.4): a reliable
+# TCP link (rel=1) for reliable classes (e-stop command, science) and a
+# best-effort UDP link (rel=0) for the rest. Zenoh selects the link from the
+# message's reliability, so teleop and video never queue behind a reliable
+# stream and TCP head-of-line blocking cannot stall control traffic. The
+# rover router listens on both locators; `transport/unicast/max_links` is
+# raised in both JSON5 files to admit the pair.
+#
+# The socket send buffer is deliberately small: at 800 kbit/s it holds about
+# two 16 KiB video frames, so a saturated best-effort flow cannot build the
+# multi-second kernel queue that defeats priority scheduling (PRD §17 risk 3).
+# Endpoint strings are passed through ZENOH_CONFIG_OVERRIDE, whose parser
+# splits on ';', so each endpoint carries one '?' metadata key and one '#'
+# socket option here (never two of either).
 base_router_connect:
-  - tcp/rover:7447
+  - tcp/rover:7447?rel=1#so_sndbuf=32768
+  - udp/rover:7447?rel=0#so_sndbuf=32768
 
 rover_router_listen:
-  - tcp/[::]:7447
+  - tcp/[::]:7447?rel=1#so_sndbuf=32768
+  - udp/[::]:7447?rel=0#so_sndbuf=32768
 
 base_router_listen:
   - tcp/[::]:7447
