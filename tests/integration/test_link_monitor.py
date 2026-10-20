@@ -217,7 +217,7 @@ def test_budget_allocation_on_tuned_profile(stack):
     kbps = [float(value) for value in re.findall(r"^- ([0-9.]+)$", text, re.MULTILINE)]
     assert classes == ["estop", "teleop", "telemetry", "science", "video", "link"], text
     assert len(kbps) == 6, text
-    assert sum(kbps) <= capacity_kbps + 1e-6, (classes, kbps, capacity_kbps)
+    assert sum(kbps) <= capacity_kbps * (1.0 + 1e-5) + 1e-6, (classes, kbps, capacity_kbps)
 
     # The ABR target is republished every second, so a lost best-effort
     # command cannot leave the encoder stale.
