@@ -1,11 +1,14 @@
 """Base-side heartbeat and explicit e-stop command (FR-1.7).
 
-Publishes ``Heartbeat`` at 10 Hz on ``/rl/estop/heartbeat`` and, whenever the
-``estop_engaged`` parameter changes value, one ``EStop`` on ``/rl/estop/cmd``.
-The e-stop command is reliable and transient-local at depth 1 through
-``profile_for``, so a late-joining rover still receives the last command; the
-initial operator state is latched at startup so that state is defined from the
-first moment the stack is up.
+Publishes ``Heartbeat`` at 10 Hz on ``/rl/estop/heartbeat`` and the current
+``EStop`` state on ``/rl/estop/cmd`` once a second. The state is also published
+immediately whenever the ``estop_engaged`` parameter changes value. The
+periodic republish is what lets a late-joining rover learn the operator state
+in the baseline profile, whose volatile QoS does not replay the startup
+message; the rover treats a repeated identical state as a no-op.
+
+Every publish carries the same last known ``engaged``/``reason`` pair, so a
+subscriber can never observe a state that was never set.
 """
 
 from __future__ import annotations
@@ -21,8 +24,33 @@ from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import EStop, Heartbeat
 
 RATE_HZ = 10.0
+REPUBLISH_HZ = 1.0
 HEARTBEAT_TOPIC = "/rl/estop/heartbeat"
 ESTOP_TOPIC = "/rl/estop/cmd"
+
+
+class EstopLatch:
+    """The operator e-stop state, with an explicit reason for each value."""
+
+    def __init__(self, engaged: bool = False) -> None:
+        self.engaged = engaged
+        self.reason = "initial_state"
+
+    def update(self, engaged: bool) -> bool:
+        """Apply a new operator value; return True when it changed."""
+        if engaged == self.engaged:
+            return False
+        self.engaged = engaged
+        self.reason = "operator_estop" if engaged else "operator_clear"
+        return True
+
+    def snapshot(self) -> tuple[bool, str]:
+        return self.engaged, self.reason
+
+
+def estop_message(latch: EstopLatch, t_sent_ns: int) -> EStop:
+    engaged, reason = latch.snapshot()
+    return EStop(engaged=engaged, reason=reason, t_sent_ns=t_sent_ns)
 
 
 def main() -> None:
@@ -42,23 +70,18 @@ def main() -> None:
         )
 
         node.declare_parameter("estop_engaged", False)
-        state = {
-            "engaged": bool(node.get_parameter("estop_engaged").value),
-            "seq": 0,
-        }
+        latch = EstopLatch(bool(node.get_parameter("estop_engaged").value))
+        state = {"seq": 0}
 
-        def publish_estop(engaged: bool, reason: str) -> None:
-            estop_pub.publish(EStop(engaged=engaged, reason=reason, t_sent_ns=events.now_ns()))
+        def publish_estop() -> None:
+            estop_pub.publish(estop_message(latch, events.now_ns()))
 
         def on_set_parameters(params: list) -> SetParametersResult:
             for parameter in params:
                 if parameter.name != "estop_engaged":
                     continue
-                engaged = bool(parameter.value)
-                if engaged != state["engaged"]:
-                    state["engaged"] = engaged
-                    reason = "operator_estop" if engaged else "operator_clear"
-                    publish_estop(engaged, reason)
+                if latch.update(bool(parameter.value)):
+                    publish_estop()
             return SetParametersResult(successful=True)
 
         node.add_on_set_parameters_callback(on_set_parameters)
@@ -68,7 +91,8 @@ def main() -> None:
             heartbeat_pub.publish(Heartbeat(seq=state["seq"], t_sent_ns=events.now_ns()))
 
         node.create_timer(1.0 / RATE_HZ, beat)
-        publish_estop(state["engaged"], "initial_state")
+        node.create_timer(1.0 / REPUBLISH_HZ, publish_estop)
+        publish_estop()
         node.get_logger().info("heartbeat and e-stop command ready")
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):

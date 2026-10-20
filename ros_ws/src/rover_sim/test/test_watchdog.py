@@ -161,6 +161,24 @@ def test_operator_clear_rechecks_the_link_on_the_next_tick():
     ]
 
 
+def test_repeated_estop_state_is_a_no_op():
+    watchdog = Watchdog()
+    watchdog.on_heartbeat(0)
+    watchdog.on_estop(100_000_000, engaged=True)
+    assert watchdog.drain_events() == [(OPERATOR_ESTOP, 100_000_000)]
+
+    watchdog.on_estop(200_000_000, engaged=True)
+    assert watchdog.state == OPERATOR
+    assert watchdog.drain_events() == []
+
+    watchdog.on_estop(300_000_000, engaged=False)
+    assert watchdog.drain_events() == [(OPERATOR_CLEAR, 300_000_000)]
+
+    watchdog.on_estop(400_000_000, engaged=False)
+    assert watchdog.state == ARMED
+    assert watchdog.drain_events() == []
+
+
 def test_clear_without_engagement_is_a_no_op():
     watchdog = Watchdog()
     watchdog.on_heartbeat(0)
