@@ -4,12 +4,18 @@ SHELL := /bin/bash
 export
 
 RL_IMAGE ?= rover-link:dev
+RL_BUILDER ?=
+RL_DOCKER_RUN_OPTS ?=
 COMPOSE := docker compose --project-directory . -f docker/compose.yaml
 
 .PHONY: image configs test-host test-ros test-integration viewer demo-live sweep-quick sweep-full lint fmt
 
 image:
-	docker build --platform linux/arm64 -f docker/Dockerfile -t $(RL_IMAGE) .
+	@if [ -n "$(RL_BUILDER)" ]; then \
+		docker buildx build --builder $(RL_BUILDER) --load --platform linux/arm64 -f docker/Dockerfile -t $(RL_IMAGE) .; \
+	else \
+		docker build --platform linux/arm64 -f docker/Dockerfile -t $(RL_IMAGE) .; \
+	fi
 
 configs:
 	uv run python -m rover_link_harness.render_zenoh
@@ -18,7 +24,7 @@ test-host:
 	uv run pytest harness/tests -q
 
 test-ros: image
-	docker run --rm --platform linux/arm64 $(RL_IMAGE) /opt/rl/test-ros.sh
+	docker run --rm --platform linux/arm64 $(RL_DOCKER_RUN_OPTS) $(RL_IMAGE) /opt/rl/test-ros.sh
 
 test-integration:
 	uv run pytest tests/integration -m docker -q
