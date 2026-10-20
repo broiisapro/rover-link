@@ -19,6 +19,7 @@ from rover_link_common import topics
 from rover_link_common.bytes import ByteCounter
 from rover_link_common.classes import TopicClass
 from rover_link_common.events import EventWriter, now_ns, stream_path
+from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import LinkProbe, LinkQuality, RoverState
 
@@ -175,8 +176,7 @@ def main() -> None:
         if node is not None:
             node.close()
             node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        try_shutdown()
 
 
 if __name__ == "__main__":

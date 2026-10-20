@@ -21,6 +21,7 @@ from rclpy.parameter_client import AsyncParameterClient
 from rover_link_common.budget import load_budget
 from rover_link_common.classes import TopicClass
 from rover_link_common.events import now_ns
+from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import BitrateCommand, BudgetAllocation, LinkQuality, ReceiverReport
 
@@ -187,8 +188,7 @@ def main() -> None:
     finally:
         if node is not None:
             node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        try_shutdown()
 
 
 if __name__ == "__main__":
