@@ -104,6 +104,15 @@ def test_link_quality_rate_both_sides(stack):
         )
 
 
+def _latest_rtt(run_dir: Path, side: str, not_before_ns: int = 0) -> float | None:
+    records = [
+        record for record in _read_quality(run_dir, side) if record.get("t_ns", 0) > not_before_ns
+    ]
+    if not records:
+        return None
+    return records[-1].get("rtt_p50_ms")
+
+
 @pytest.mark.docker
 def test_rtt_reflects_delay_on_both_directions(stack):
     _wait_for_ready(stack)
@@ -111,6 +120,12 @@ def test_rtt_reflects_delay_on_both_directions(stack):
     ifaces = {
         side: _iface(stack, side, _peer_ip(stack, side, peer)) for side, peer in peers.items()
     }
+    baseline_deadline = time.monotonic() + 30.0
+    baseline_ms: float | None = None
+    while time.monotonic() < baseline_deadline and baseline_ms is None:
+        baseline_ms = _latest_rtt(stack.run_dir, "rover")
+        time.sleep(1.0)
+    assert baseline_ms is not None, "no rover quality sample before the delay was applied"
     try:
         for side, iface in ifaces.items():
             added = stack.exec(
@@ -132,22 +147,23 @@ def test_rtt_reflects_delay_on_both_directions(stack):
         expected_ms = 2.0 * PROBE_DELAY_MS
         low = expected_ms * (1.0 - DELAY_TOLERANCE)
         high = expected_ms * (1.0 + DELAY_TOLERANCE)
+        # The monitor's window is 5 s: wait until it holds only delayed
+        # probes, then compare the rise with the pre-delay baseline. Under a
+        # loaded host the absolute RTT carries scheduling noise that cancels
+        # out this way, while a one-sided or doubled delay still fails.
+        settle_ns = 5_000_000_000
         deadline = time.monotonic() + 60.0
         measured: float | None = None
         while time.monotonic() < deadline:
-            recent = [
-                record
-                for record in _read_quality(stack.run_dir, "rover")
-                if record.get("t_ns", 0) > applied_ns
-            ]
-            if recent:
-                measured = recent[-1].get("rtt_p50_ms")
-                if measured is not None and low <= measured <= high:
-                    break
+            measured = _latest_rtt(stack.run_dir, "rover", applied_ns + settle_ns)
+            if measured is not None and low <= measured - baseline_ms <= high:
+                break
             time.sleep(1.0)
-        assert measured is not None, "no rover quality sample after the delay was applied"
-        assert low <= measured <= high, (
-            f"rover rtt_p50_ms {measured:.1f} outside {low:.0f}-{high:.0f} for "
+        assert measured is not None, "no settled rover quality sample after the delay was applied"
+        delta_ms = measured - baseline_ms
+        assert low <= delta_ms <= high, (
+            f"rover rtt_p50_ms rose by {delta_ms:.1f} (baseline {baseline_ms:.1f}, "
+            f"delayed {measured:.1f}) outside {low:.0f}-{high:.0f} for "
             f"{PROBE_DELAY_MS:.0f} ms per direction"
         )
     finally:
