@@ -64,7 +64,16 @@ def _topic_rate(stack, service: str, topic: str, seconds: float = 14.0) -> float
 
 def _read_stream(run_dir: Path, side: str, name: str) -> list[dict]:
     path = run_dir / side / name
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    records = []
+    for index, line in enumerate(lines):
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            if index == len(lines) - 1:
+                break
+            raise
+    return records
 
 
 def _wait_for_stream(
