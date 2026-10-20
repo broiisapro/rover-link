@@ -1,9 +1,14 @@
-"""Capacity estimate behaviour (FR-1.12 support)."""
+"""Capacity estimate behaviour (FR-1.12 support, decision K41)."""
 
 from types import SimpleNamespace
 
 import pytest
-from link_governor.capacity import CapacityEstimator, loss_corrected_kbps
+from link_governor.capacity import (
+    CapacityEstimator,
+    load_capacity_config,
+    loss_corrected_kbps,
+)
+from rover_link_common.budget import allocate, load_budget
 
 
 def _report(total_rx_kbps: float = 0.0, frame_loss_pct: float = 0.0) -> SimpleNamespace:
@@ -14,8 +19,8 @@ def _report(total_rx_kbps: float = 0.0, frame_loss_pct: float = 0.0) -> SimpleNa
     )
 
 
-def _link(rx_kbps: float = 0.0) -> SimpleNamespace:
-    return SimpleNamespace(rx_kbps=rx_kbps)
+def _link(rx_kbps: float = 0.0, rtt_p50_ms: float = 50.0) -> SimpleNamespace:
+    return SimpleNamespace(rx_kbps=rx_kbps, rtt_p50_ms=rtt_p50_ms)
 
 
 def test_loss_correction():
@@ -25,32 +30,132 @@ def test_loss_correction():
     assert loss_corrected_kbps(float("nan"), 10.0) == 0.0
 
 
-def test_capacity_is_windowed_maximum():
-    estimator = CapacityEstimator(window_s=5.0, min_kbps=100.0, max_kbps=20000.0)
-    assert estimator.update(_report(total_rx_kbps=1200.0), _link(), 0.0) == 1200.0
-    assert estimator.update(_report(total_rx_kbps=700.0), _link(), 1.0) == 1200.0
-    # Once the 1200 kbit/s sample ages out, the cap is reflected.
-    assert estimator.update(_report(total_rx_kbps=700.0), _link(), 6.0) == 700.0
+def test_capacity_probes_up_without_congestion():
+    estimator = CapacityEstimator(
+        initial_kbps=500.0,
+        min_kbps=100.0,
+        max_kbps=2500.0,
+        increase_kbps_per_s=100.0,
+    )
+    values = [
+        estimator.update(_report(total_rx_kbps=200.0), _link(), float(second))
+        for second in range(25)
+    ]
+
+    # The first update has no elapsed interval to measure, so it holds the
+    # initial value; after that the estimate climbs 100 kbit/s per second
+    # although demand stays at 200 kbit/s.
+    assert values[0] == pytest.approx(500.0)
+    assert values[1] == pytest.approx(600.0)
+    assert values[2] == pytest.approx(700.0)
+    assert values[-1] == pytest.approx(2500.0)
+    assert all(later >= earlier for earlier, later in zip(values, values[1:], strict=False))
 
 
-def test_capacity_uses_best_of_report_and_monitor():
-    estimator = CapacityEstimator()
-    assert estimator.update(_report(total_rx_kbps=300.0), _link(rx_kbps=500.0), 0.0) == 500.0
+def test_capacity_backs_off_on_loss_or_rtt():
+    lossy = CapacityEstimator(
+        initial_kbps=2000.0,
+        min_kbps=100.0,
+        max_kbps=2500.0,
+        decrease_factor=0.8,
+        loss_threshold_pct=5.0,
+    )
+    lossy.update(_report(total_rx_kbps=800.0), _link(), 0.0)
+    values = [
+        lossy.update(_report(total_rx_kbps=800.0, frame_loss_pct=20.0), _link(), float(second))
+        for second in range(1, 8)
+    ]
+    assert values[0] == pytest.approx(1600.0)
+    assert values[1] == pytest.approx(1280.0)
+    assert values[2] == pytest.approx(1024.0)
+    # Backoff stops at the recent delivered floor (800 kbit/s), not at zero.
+    assert values[-1] == pytest.approx(800.0)
+
+    delayed = CapacityEstimator(
+        initial_kbps=1000.0,
+        min_kbps=100.0,
+        max_kbps=2500.0,
+        increase_kbps_per_s=100.0,
+        rtt_inflation_ratio=1.5,
+        rtt_window_s=10.0,
+    )
+    for second in range(12):
+        delayed.update(_report(total_rx_kbps=500.0), _link(rtt_p50_ms=50.0), float(second))
+    before = delayed.capacity_kbps
+    backed_off = delayed.update(_report(total_rx_kbps=500.0), _link(rtt_p50_ms=100.0), 12.0)
+    assert before == pytest.approx(2100.0)
+    assert backed_off == pytest.approx(1680.0)
+    assert backed_off < before
+
+    # Loss and RTT at or below the thresholds keep the estimate probing up.
+    clean = CapacityEstimator(initial_kbps=1000.0, max_kbps=2500.0)
+    clean.update(_report(total_rx_kbps=500.0), _link(rtt_p50_ms=50.0), 0.0)
+    clean.update(_report(total_rx_kbps=500.0, frame_loss_pct=5.0), _link(rtt_p50_ms=50.0), 1.0)
+    assert clean.capacity_kbps == pytest.approx(1100.0)
+
+
+def test_no_death_spiral_when_demand_limited():
+    """Allocation feeds back into offered load on an uncapped link.
+
+    A windowed-maximum estimator settles at the offered load, which its own
+    allocation just limited; the probing estimator must keep climbing to the
+    configured maximum instead.
+    """
+    budget_cfg = load_budget("tuned")
+    capacity_cfg = load_capacity_config("tuned")
+    estimator = CapacityEstimator.from_config(capacity_cfg)
+    history: list[float] = []
+    offered_history: list[float] = []
+
+    capacity = estimator.capacity_kbps
+    for second in range(90):
+        allocation = allocate(capacity, budget_cfg)
+        offered = sum(allocation.values())
+        offered_history.append(offered)
+        capacity = estimator.update(_report(total_rx_kbps=offered), _link(), float(second))
+        history.append(capacity)
+
+    assert history[-1] == pytest.approx(capacity_cfg.max_kbps)
+    assert offered_history[-1] > 2000.0
+    assert all(later >= earlier for earlier, later in zip(history, history[1:], strict=False))
 
 
 def test_reports_without_throughput_hold_the_estimate():
-    estimator = CapacityEstimator()
+    estimator = CapacityEstimator(initial_kbps=1500.0)
     # Non-video traffic alone is not evidence that video bandwidth is absent.
-    assert estimator.update(_report(total_rx_kbps=0.0), _link(rx_kbps=1000.0), 0.0) == 2000.0
-    assert estimator.update(_report(total_rx_kbps=1500.0), _link(), 1.0) == 1500.0
+    assert estimator.update(_report(total_rx_kbps=0.0), _link(rx_kbps=1000.0), 0.0) == 1500.0
+    assert estimator.update(_report(total_rx_kbps=0.0), _link(rx_kbps=1000.0), 1.0) == 1500.0
 
 
-def test_capacity_clamps_and_survives_nan():
-    estimator = CapacityEstimator(min_kbps=100.0, max_kbps=2000.0)
-    assert estimator.update(_report(total_rx_kbps=50.0), _link(), 0.0) == 100.0
-    assert estimator.update(_report(total_rx_kbps=5000.0), _link(), 1.0) == 2000.0
+def test_capacity_respects_delivered_floor_and_bounds():
+    estimator = CapacityEstimator(initial_kbps=1200.0, min_kbps=100.0, max_kbps=2000.0)
+    assert estimator.update(_report(total_rx_kbps=50.0), _link(), 0.0) == 1200.0
+    # Delivered throughput is a demonstrated lower bound even when demand
+    # exceeds what the estimate currently allows.
+    assert estimator.update(_report(total_rx_kbps=1500.0), _link(), 1.0) == pytest.approx(1500.0)
+    assert (
+        CapacityEstimator(initial_kbps=5000.0, min_kbps=100.0, max_kbps=2000.0).capacity_kbps
+        == 2000.0
+    )
+    assert (
+        CapacityEstimator(initial_kbps=50.0, min_kbps=100.0, max_kbps=2000.0).capacity_kbps == 100.0
+    )
 
-    estimator = CapacityEstimator()
+
+def test_capacity_survives_nan():
+    estimator = CapacityEstimator(initial_kbps=2000.0)
     nan = float("nan")
     assert estimator.update(_report(total_rx_kbps=nan), _link(rx_kbps=nan), 0.0) == 2000.0
-    assert estimator.update(_report(total_rx_kbps=800.0, frame_loss_pct=nan), _link(), 1.0) == 800.0
+    assert estimator.update(
+        _report(total_rx_kbps=800.0, frame_loss_pct=nan), _link(rtt_p50_ms=nan), 1.0
+    ) == pytest.approx(2000.0)
+    assert estimator.update(
+        _report(total_rx_kbps=800.0), _link(rtt_p50_ms=nan), 2.0
+    ) == pytest.approx(2100.0)
+
+
+def test_tuned_capacity_config_is_bounded_by_the_video_ceiling():
+    cfg = load_capacity_config("tuned")
+    assert cfg.min_kbps < cfg.initial_kbps <= cfg.max_kbps
+    assert cfg.max_kbps == pytest.approx(2500.0)
+    assert cfg.decrease_factor == pytest.approx(0.8)

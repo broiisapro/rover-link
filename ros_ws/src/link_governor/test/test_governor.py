@@ -137,16 +137,23 @@ def test_absent_parameter_node_is_retried():
 
 def test_starved_link_pauses_science_and_drops_to_low_tier():
     runner, _, tier, science, _ = _runner()
-    decision = runner.tick(_report(50.0), _make_link(rx_kbps=50.0), 0.0)
+    # A tiny link reveals itself through sustained loss, not through low
+    # demand (K41): the estimator backs off until it reaches the delivered
+    # floor, which is where every reserve is starved.
+    decision = None
+    for second in range(25):
+        decision = runner.tick(_report(50.0, loss=50.0), _make_link(rx_kbps=50.0), float(second))
 
+    assert decision is not None
+    assert decision.capacity_kbps == pytest.approx(50.0)
     assert decision.allocation is not None
     assert decision.allocation[TopicClass.SCIENCE] == 0.0
     assert decision.allocation[TopicClass.VIDEO] == 0.0
     assert decision.science_rate_kbps == MIN_SCIENCE_KBPS
     assert decision.tier_hz == 2.0
     assert decision.bitrate_kbps == 150
-    assert tier.calls == [("tier_hz", 2.0)]
-    assert science.calls == [("science_rate_kbps", MIN_SCIENCE_KBPS)]
+    assert tier.calls[-1] == ("tier_hz", 2.0)
+    assert science.calls[-1] == ("science_rate_kbps", MIN_SCIENCE_KBPS)
 
 
 def test_tier_hz_mapping():
