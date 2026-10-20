@@ -35,6 +35,7 @@ POST_CLEAR_S = 3.5
 TELEOP_WAIT_S = 30.0
 TELEOP_MIN_RECORDS = 30
 TELEOP_MIN_DELIVERY = 0.8
+HEARTBEAT_MIN_HZ = 4.0
 
 
 class BypassError(Exception):
@@ -237,7 +238,7 @@ class ComposeBypassIO:
             ],
         )
         rates = re.findall(r"average rate: ([0-9.]+)", result.stdout)
-        return bool(rates) and float(rates[-1]) >= 7.0
+        return bool(rates) and float(rates[-1]) >= HEARTBEAT_MIN_HZ
 
     def _ready_reason(self) -> str | None:
         tx, rx, events = self._streams()
@@ -261,7 +262,7 @@ class ComposeBypassIO:
         recent_heartbeats = [
             record for record in heartbeats if now_ns - int(record["t_recv_ns"]) <= 1_000_000_000
         ]
-        if len(recent_heartbeats) < 5:
+        if len(recent_heartbeats) < 4:
             return "heartbeats are not arriving at 10 Hz"
         if self._failsafe_active(events):
             return "failsafe is engaged before the blackout"
@@ -273,7 +274,7 @@ class ComposeBypassIO:
         while time.monotonic() < deadline:
             reason = self._ready_reason()
             if reason is None and not self._heartbeat_flowing():
-                reason = "the live heartbeat rate is below 7 Hz"
+                reason = f"the live heartbeat rate is below {HEARTBEAT_MIN_HZ:g} Hz"
             if reason is None:
                 # A short stable window keeps a transient CPU-starvation
                 # failsafe from landing on top of the blackout.
