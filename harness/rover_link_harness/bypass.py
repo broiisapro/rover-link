@@ -15,7 +15,6 @@ result is written in the K28 schema and the CLI prints the exact PASSED line.
 from __future__ import annotations
 
 import json
-import re
 import sys
 import time
 from dataclasses import dataclass
@@ -23,7 +22,11 @@ from pathlib import Path
 from typing import Protocol
 
 from rover_link_harness.compose import Compose, ComposeError
-from rover_link_harness.impair.netem import NetemBackend
+from rover_link_harness.impair.netem import (
+    NetemBackend,
+    build_netem_args,
+    readback_matches,
+)
 from rover_link_harness.schemas import ConditionParams
 from rover_link_harness.sweep import load_matrix
 
@@ -72,8 +75,53 @@ class BypassIO(Protocol):
     def wait_for_teleop(self) -> None: ...
 
     def apply_blackout(self) -> int:
-        self.backend.apply(self.params)
-        return self._now()
+        """Apply both qdiscs and return the moment the base egress was impaired.
+
+        The base egress carries heartbeats and teleop toward the rover, so that
+        is the instant the watchdog starts counting from. Applying through the
+        backend would only return after both readbacks, which can be a few
+        hundred milliseconds late; here the qdiscs are applied with the same
+        builder and verified with the same readback comparison.
+        """
+        heartbeats = self._heartbeats()
+        if not heartbeats:
+            raise BypassError("no heartbeats before the blackout")
+        age_ns = self._now() - int(heartbeats[-1]["t_recv_ns"])
+        if age_ns > 250_000_000:
+            raise BypassError(
+                f"heartbeat is {age_ns / 1e6:.0f} ms old before the blackout; the link is unhealthy"
+            )
+        if self._failsafe_active(self._streams()[2]):
+            raise BypassError("failsafe is engaged before the blackout")
+        args = build_netem_args(self.params)
+        interfaces = {side: self.backend.interface(side) for side in ("rover", "base")}
+        start_ns = self._now()
+        for side in ("rover", "base"):
+            result = self.compose.exec_in(
+                side,
+                ["tc", "qdisc", "replace", "dev", interfaces[side], "root", "netem", *args],
+            )
+            if result.returncode != 0:
+                raise BypassError(
+                    f"{side}: tc qdisc replace failed: {one_line(result.stderr or result.stdout)}"
+                )
+            if side == "base":
+                start_ns = self._now()
+        for side in ("rover", "base"):
+            result = self.compose.exec_in(
+                side, ["tc", "-j", "qdisc", "show", "dev", interfaces[side]]
+            )
+            if result.returncode != 0:
+                raise BypassError(
+                    f"{side}: tc -j failed: {one_line(result.stderr or result.stdout)}"
+                )
+            try:
+                raw = json.loads(result.stdout)
+            except json.JSONDecodeError as exc:
+                raise BypassError(f"{side}: tc -j is not JSON: {exc}") from exc
+            if not readback_matches(self.params, raw):
+                raise BypassError(f"{side}: netem readback does not match the blackout")
+        return start_ns
 
     def sleep(self, seconds: float) -> None: ...
 
@@ -165,6 +213,10 @@ def evaluate(
     )
 
 
+def one_line(text: str | None) -> str:
+    return " ".join(str(text or "").split())
+
+
 def _read_jsonl(path: Path) -> list[dict]:
     if not path.is_file():
         return []
@@ -207,6 +259,10 @@ class ComposeBypassIO:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         try:
             self.compose.up(profile="tuned", run_dir=f"/runs/{self.run_id}")
+            # Resolve the radio interfaces before the readiness loop so the
+            # apply path after the final freshness check is only tc calls.
+            for side in ("rover", "base"):
+                self.backend.interface(side)
         except ComposeError as exc:
             raise BypassError(str(exc)) from exc
 
@@ -226,19 +282,6 @@ class ComposeBypassIO:
             if event.get("event") in ("failsafe_engaged", "failsafe_rearmed"):
                 last = event["event"]
         return last == "failsafe_engaged"
-
-    def _heartbeat_flowing(self) -> bool:
-        """Sample the live heartbeat topic; JSONL visibility can lag on a bind mount."""
-        result = self.compose.exec_in(
-            "rover",
-            [
-                "bash",
-                "-lc",
-                "timeout -k 2 2 ros2 topic hz /rl/estop/heartbeat --window 20 2>&1 || true",
-            ],
-        )
-        rates = re.findall(r"average rate: ([0-9.]+)", result.stdout)
-        return bool(rates) and float(rates[-1]) >= HEARTBEAT_MIN_HZ
 
     def _ready_reason(self) -> str | None:
         tx, rx, events = self._streams()
@@ -273,8 +316,6 @@ class ComposeBypassIO:
         last_reason = "no streams yet"
         while time.monotonic() < deadline:
             reason = self._ready_reason()
-            if reason is None and not self._heartbeat_flowing():
-                reason = f"the live heartbeat rate is below {HEARTBEAT_MIN_HZ:g} Hz"
             if reason is None:
                 # A short stable window keeps a transient CPU-starvation
                 # failsafe from landing on top of the blackout.
