@@ -549,11 +549,14 @@
   transport: {
     unicast: {
       /// Timeout in milliseconds when opening a link
-      /// ROS setting: increase the value to avoid timeout at launch time with a large number of Nodes starting all together
-      open_timeout: 60000,
+      /// Tuned: the base router opens a TCP and a UDP link at startup. If the
+      /// rover has not bound the UDP locator yet, the stock 60 s timeout
+      /// leaves the second link pending for a minute; 5 s retries quickly on
+      /// loopback/radio latencies while still tolerating a busy start.
+      open_timeout: 5000,
       /// Timeout in milliseconds when accepting a link
-      /// ROS setting: increase the value to avoid timeout at launch time with a large number of Nodes starting all together
-      accept_timeout: 60000,
+      /// Tuned: match open_timeout; both sides start together.
+      accept_timeout: 5000,
       /// Maximum number of links in pending state while performing the handshake for accepting it
       /// ROS setting: increase the value to support a large number of Nodes starting all together
       accept_pending: 10000,
@@ -561,7 +564,9 @@
       /// ROS setting: increase the value to support a large number of Nodes starting all together
       max_sessions: 10000,
       /// Maximum number of incoming links that are admitted per transport
-      max_links: 1,
+      /// Tuned: one reliable TCP and one best-effort UDP link to the peer
+      /// (FR-1.4); the stock default of 1 admits only one.
+      max_links: 4,
       /// Enables the LowLatency transport
       /// This option does not make LowLatency transport mandatory, the actual implementation of transport
       /// used will depend on Establish procedure and other party's settings
@@ -618,8 +623,12 @@
         /// Accepted values: 8bit, 16bit, 32bit, 64bit.
         sequence_number_resolution: "32bit",
         /// Link lease duration in milliseconds to announce to other zenoh nodes
-        /// ROS setting: increase the value to avoid lease expiration at launch time with a large number of Nodes starting all together
-        lease: 60000,
+        /// Tuned: 10 s with four keep-alives per lease (one every 2.5 s) keeps
+        /// the detection window short while needing all four probes to be lost
+        /// before a false expiry, which is 2.6 % per window at 40 % loss. The
+        /// stock 60 s lease with two keep-alives takes a minute to notice a
+        /// dead radio link and drops more often at 30-40 % loss (PRD §17 risk 4).
+        lease: 10000,
         /// Number of keep-alive messages in a link lease duration. If no data is sent, keep alive
         /// messages will be sent at the configured time interval.
         /// NOTE: In order to consider eventual packet loss and transmission latency and jitter,
@@ -631,7 +640,7 @@
         ///       target interval.
         /// ROS setting: decrease the value since Nodes are communicating over the loopback
         ///              where keep-alive messages have less chances to be lost.
-        keep_alive: 2,
+        keep_alive: 4,
         /// Batch size in bytes is expressed as a 16bit unsigned integer.
         /// Therefore, the maximum batch size is 2^16-1 (i.e. 65535).
         /// The default batch size value is the maximum batch size: 65535.
