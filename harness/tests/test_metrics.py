@@ -3,6 +3,7 @@ import math
 from pathlib import Path
 
 import numpy as np
+import pytest
 from rover_link_harness import metrics
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -10,6 +11,21 @@ CELL_KNOWN = FIXTURES / "cell_known"
 
 T_LO_NS = 1_000_000_000
 T_HI_NS = 2_000_000_000
+
+
+def test_read_jsonl_skips_a_truncated_final_line(tmp_path: Path) -> None:
+    path = tmp_path / "stream.jsonl"
+    path.write_text('{"a": 1}\n{"a": 2}\n{"a": 3, "tr')
+
+    assert metrics._read_jsonl(path) == [{"a": 1}, {"a": 2}]
+
+
+def test_read_jsonl_rejects_a_malformed_middle_line(tmp_path: Path) -> None:
+    path = tmp_path / "stream.jsonl"
+    path.write_text('{"a": 1}\nnot json\n{"a": 3}\n')
+
+    with pytest.raises(json.JSONDecodeError):
+        metrics._read_jsonl(path)
 
 
 def read_jsonl(path: Path) -> list[dict]:
