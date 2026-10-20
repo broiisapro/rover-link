@@ -27,6 +27,7 @@ from rclpy.node import Node
 from rclpy.time import Time
 from rover_link_common.classes import TopicClass
 from rover_link_common.events import EventWriter, now_ns, stream_path
+from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import ReceiverReport, VideoFrame, VideoStats
 from sensor_msgs.msg import Image
@@ -244,8 +245,7 @@ def main() -> None:
     finally:
         node.shutdown()
         node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        try_shutdown()
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rover_link_common.classes import TopicClass
 from rover_link_common.events import EventWriter, now_ns, stream_path
+from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import BitrateCommand, VideoFrame
 
@@ -194,8 +195,7 @@ def main() -> None:
     finally:
         node.shutdown()
         node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        try_shutdown()
 
 
 if __name__ == "__main__":

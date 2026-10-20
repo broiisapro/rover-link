@@ -13,6 +13,7 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rover_link_common import events
 from rover_link_common.classes import TopicClass
+from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import RoverState, ScienceSample
 from rover_sim.science import crc32
@@ -74,8 +75,4 @@ def main() -> None:
         for writer in writers:
             writer.close()
         node.destroy_node()
-        try:
-            rclpy.try_shutdown()
-        except RuntimeError:
-            if rclpy.ok():
-                raise
+        try_shutdown()

@@ -16,6 +16,7 @@ from rclpy.executors import ExternalShutdownException
 
 from rover_link_common import topics
 from rover_link_common.events import now_ns
+from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
 
 _MONITOR_PUB_NODE = "link_monitor/monitor_node"
@@ -91,8 +92,4 @@ def run_stub(package: str, executable: str) -> None:
         pass
     finally:
         node.destroy_node()
-        try:
-            rclpy.try_shutdown()
-        except RuntimeError:
-            if rclpy.ok():
-                raise
+        try_shutdown()
