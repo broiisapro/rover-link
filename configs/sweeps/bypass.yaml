@@ -1,0 +1,14 @@
+# Bypass and failsafe check (FR-1.22): one tuned cell that blacks out both
+# radio egress paths for 5 s. `rover-link bypass-check` reads the duration and
+# the first condition from this matrix, so the check and the sweep matrix stay
+# one source of truth.
+#
+# Schema matches the other matrices (see configs/sweeps/full.yaml).
+duration_s: 5
+warmup_s: 0
+conditions:
+  - id: blackout
+    loss_pct: 100
+    delay_ms: 0
+profiles:
+  - tuned
