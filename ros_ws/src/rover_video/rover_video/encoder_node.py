@@ -27,11 +27,17 @@ from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import BitrateCommand, KeyframeRequest, VideoFrame
 
 from rover_video.keyframe import ForceKeyframeLimiter
-from rover_video.pipeline import AccessUnit, EncoderPipeline
+from rover_video.pipeline import KEY_INT_MAX, AccessUnit, EncoderPipeline
 
 FRAMES_TOPIC = "/rl/video/frames"
 BITRATE_TOPIC = "/rl/video/bitrate_cmd"
 KEYFRAME_REQUEST_TOPIC = "/rl/video/keyframe_request"
+
+# Keyframe interval per profile. The baseline keeps the stock 15 frames (1 s
+# at 15 fps, every access unit in between needs the keyframe as reference);
+# the tuned profile shortens it so a lost frame is concealed for less time
+# even when a keyframe request is itself lost on the lossy link.
+PROFILE_KEY_INT_MAX = {"baseline": 15, "tuned": 10}
 
 # 60 Hz drain keeps publish latency low without busy-waiting; the encoder
 # produces at 15 fps, so each tick normally finds 0 or 1 access units.
@@ -40,6 +46,18 @@ DRAIN_PERIOD_S = 1.0 / 60.0
 # The SMPTE source at 16 px/frame fills every target in [150, 2500] kbit/s
 # within 3 % (measured), so a bitrate command is visible in the stack's byte
 # rate and the ABR has real range to work with.
+
+
+def key_int_max_for(profile: str, requested: int) -> int:
+    """The keyframe interval for a profile.
+
+    ``requested`` is the ``key_int_max`` parameter: a positive value wins, 0
+    (the default) means the profile's own interval, and an unknown profile
+    falls back to the stock interval.
+    """
+    if int(requested) > 0:
+        return int(requested)
+    return PROFILE_KEY_INT_MAX.get(profile, KEY_INT_MAX)
 
 
 def build_video_frame(
@@ -148,6 +166,7 @@ class EncoderNode(Node):
         self.declare_parameter("codec", "h264")
         self.declare_parameter("bitrate_kbps", 2000)
         self.declare_parameter("force_keyframes", True)
+        self.declare_parameter("key_int_max", 0)
         codec = str(self.get_parameter("codec").value)
         bitrate_kbps = int(self.get_parameter("bitrate_kbps").value)
 
@@ -181,14 +200,19 @@ class EncoderNode(Node):
 
         self._frame_seq = 0
         self._last_invalid_command: int | None = None
-        self._pipeline = EncoderPipeline(codec, bitrate_kbps, on_warning=self._on_pipeline_warning)
+        key_int_max = key_int_max_for(profile, int(self.get_parameter("key_int_max").value))
+        self._pipeline = EncoderPipeline(
+            codec, bitrate_kbps, key_int_max=key_int_max, on_warning=self._on_pipeline_warning
+        )
         self._pipeline.start()
         self._commands = BitrateCommandHandler(self._pipeline, self._bitrate_writer)
         self._keyframes = ForcedKeyframeHandler(self._pipeline, self._bitrate_writer)
         self._bitrate_writer.write(
             {"t_ns": now_ns(), "bitrate_kbps": bitrate_kbps, "reason": "startup"}
         )
-        self.get_logger().info(f"encoder started: codec={codec} bitrate_kbps={bitrate_kbps}")
+        self.get_logger().info(
+            f"encoder started: codec={codec} bitrate_kbps={bitrate_kbps} key_int_max={key_int_max}"
+        )
         self._timer = self.create_timer(DRAIN_PERIOD_S, self._drain)
 
     def _drain(self) -> None:
