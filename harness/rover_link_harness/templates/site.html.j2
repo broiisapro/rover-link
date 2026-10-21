@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${title}</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1b1f24; --muted: #57606a; --bg: #ffffff; --card: #f6f8fa; --line: #d0d7de; --accent: #0b5cad; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg: #e6edf3; --muted: #9da7b3; --bg: #0d1117; --card: #161b22; --line: #30363d; --accent: #58a6ff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  main { max-width: 1120px; margin: 0 auto; padding: 2.5rem 1.25rem 3rem; }
+  h1 { font-size: 2rem; margin: 0 0 0.25rem; letter-spacing: -0.02em; }
+  h2 { font-size: 1.2rem; margin: 2.5rem 0 0.75rem; }
+  p { margin: 0.6rem 0; }
+  .lede { font-size: 1.05rem; color: var(--muted); max-width: 60rem; }
+  .resume { border-left: 4px solid var(--accent); background: var(--card); padding: 0.9rem 1rem; margin: 1.5rem 0; font-size: 1.05rem; }
+  .note { color: var(--muted); font-size: 0.9rem; }
+  .viewer { position: relative; width: 100%; aspect-ratio: 16 / 10; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--card); }
+  .viewer iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  .plots { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1.25rem; }
+  figure { margin: 0; }
+  figure img { width: 100%; height: auto; border: 1px solid var(--line); border-radius: 8px; background: #ffffff; }
+  figcaption { color: var(--muted); font-size: 0.9rem; margin-top: 0.4rem; }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+  th, td { padding: 0.45rem 0.7rem; text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  thead th { background: var(--card); font-weight: 600; }
+  tbody tr + tr td { border-top: 1px solid var(--line); }
+  footer { margin-top: 3rem; padding-top: 1.25rem; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.9rem; }
+  a { color: var(--accent); }
+  code { font: 0.9em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--card); padding: 0.1em 0.35em; border-radius: 4px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Rover Link</h1>
+  <p class="lede">A ROS 2 Jazzy communications layer for an emulated planetary rover on a lossy radio link, and the fault-injection harness that measures it. The rover, the radio and the camera are all simulated: two Docker containers on one machine, with Linux <code>tc netem</code> shaping the link between them.</p>
+
+  <p class="resume">${resume_line}</p>
+
+  <h2>Dashboard recording</h2>
+  <p class="note">${viewer_note}</p>
+  <div class="viewer">
+    <iframe src="${viewer_src}" title="Rerun viewer playing the Rover Link demo recording" loading="lazy" allowfullscreen></iframe>
+  </div>
+
+  <h2>Results</h2>
+  <p class="note">${table_note}</p>
+  <div class="table-wrap">
+${table}
+  </div>
+
+  <h2>Plots</h2>
+  <div class="plots">
+${plots}
+  </div>
+
+  <footer>
+    <p>Every result on this page is emulated. There is no rover, radio or camera hardware, and nothing here is a field or on-vehicle test.</p>
+    <p>${footer_links}</p>
+  </footer>
+</main>
+</body>
+</html>
