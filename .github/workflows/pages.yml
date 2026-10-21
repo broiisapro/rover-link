@@ -1,0 +1,62 @@
+name: Pages
+
+# Manual deployment of the static demo page (ship plan item 3). The page is built
+# from the committed published results; enable GitHub Pages for the repository
+# before the first run. The tournament is not part of CI (decision K43): this
+# workflow never runs on push or pull request, and it is only usable once the
+# repository is public.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rrd_url:
+        description: "Optional URL of the demo recording, served next to the page as demo.rrd"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          version: "0.13.1"
+      - name: sync
+        run: uv sync --frozen
+      - name: build the page
+        run: |
+          uv run python -m rover_link_harness.site results/published --out _site \
+            --base-url "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/"
+      - name: add the demo recording
+        if: inputs.rrd_url != ''
+        run: |
+          curl -fsSL "${{ inputs.rrd_url }}" -o _site/demo.rrd
+          ls -l _site/demo.rrd
+      - name: note the missing recording
+        if: inputs.rrd_url == ''
+        run: |
+          echo "::warning::no rrd_url input: the page is deployed without demo.rrd and the viewer iframe will not load"
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
