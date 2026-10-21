@@ -152,10 +152,15 @@ def test_scaled_durations_keep_the_total_and_the_ratios(
 
 
 def test_scaled_durations_absorb_rounding_in_the_last_phase() -> None:
-    steps = scale_durations(scenario().phases, 61)
+    phases = [
+        DemoPhase.model_validate({"id": f"p{index}", "seconds": 1, "delay_ms": 0})
+        for index in range(3)
+    ]
 
-    assert sum(step.seconds for step in steps) == pytest.approx(61.0)
-    assert [step.phase.id for step in steps] == ["clean", "loss", "capped", "recovery"]
+    steps = scale_durations(phases, 10)
+
+    assert [step.seconds for step in steps] == [3.3, 3.3, 3.4]
+    assert sum(step.seconds for step in steps) == pytest.approx(10.0)
 
 
 def test_scaled_durations_reject_an_impossible_duration() -> None:
