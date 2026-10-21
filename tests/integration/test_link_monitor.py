@@ -480,19 +480,29 @@ def test_telemetry_tier_steps_down_and_recovers_under_low_cap(stack):
             f"{TIER_STEP_CAP_KBIT} kbit/s cap"
         )
 
-        reports = 0
-        # Reports share the UDP path with science retransmissions, which take
-        # a few seconds to drain after the governor cuts the science rate, and
-        # a fresh ros2 CLI subscription needs discovery time on a loaded host.
-        # Count over 12 s windows and retry instead of judging one short one.
-        for _ in range(3):
-            time.sleep(4.0)
-            reports = max(reports, _count_topic_messages(stack.env, REPORT_TOPIC, seconds=12))
-            if reports:
-                break
-        assert reports >= 1, (
-            f"no receiver report arrived in 12 s at the {TIER_STEP_CAP_KBIT} kbit/s cap, so "
-            "the tier step cannot be attributed to a live link"
+        # The tier step must come from a live, starved link, not from a
+        # blackout: while reports arrive the capacity estimate holds at the
+        # delivered floor (measured 46-53 kbit/s at this cap), and a link
+        # whose reports stopped decays to the 10 kbit/s minimum within
+        # seconds (K44). Wait out that decay, then read the estimate the
+        # governor is publishing. The report count is printed for the record;
+        # it is not asserted because a fresh ros2 CLI subscription needs
+        # discovery time a loaded host does not always grant.
+        time.sleep(10.0)
+        allocation = stack.exec(
+            "rover", "ros2", "topic", "echo", "--once", ALLOCATION_TOPIC, timeout=30.0
+        )
+        assert allocation.returncode == 0, allocation.stderr
+        capacity = re.search(r"capacity_kbps: ([0-9.]+)", allocation.stdout)
+        assert capacity, allocation.stdout
+        capacity_kbps = float(capacity.group(1))
+        assert capacity_kbps > 20.0, (
+            f"capacity estimate {capacity_kbps:.1f} kbit/s at the {TIER_STEP_CAP_KBIT} kbit/s "
+            "cap is at the blackout minimum, so the tier step cannot be attributed to a live link"
+        )
+        print(
+            f"capped link: capacity {capacity_kbps:.1f} kbit/s, "
+            f"{_count_topic_messages(stack.env, REPORT_TOPIC, seconds=8)} receiver reports in 8 s"
         )
     finally:
         for side, iface in ifaces.items():

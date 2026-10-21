@@ -157,7 +157,8 @@ def _wait_for_bitrate(
         time.sleep(0.5)
     assert latest is not None, "no bitrate.jsonl records"
     raise AssertionError(
-        f"{description} within {deadline_s:.0f} s; last target {latest[0]} kbit/s ({latest[1]})"
+        f"{description} within {deadline_s:.0f} s; last target {latest[0]} kbit/s "
+        f"({latest[1]}, run {run_dir})"
     )
 
 
@@ -202,8 +203,15 @@ def baseline_stack() -> BaselineStack:
 
 
 @pytest.mark.docker
-def test_abr_closed_loop_under_rate_cap(stack, baseline_stack):
-    """Tuned adapts to an 800 kbit/s cap and recovers; baseline does not."""
+def test_abr_closed_loop_under_rate_cap(stack, request):
+    """Tuned adapts to an 800 kbit/s cap and recovers; baseline does not.
+
+    The baseline stack is created only after the tuned recovery check has
+    passed. Two stacks each run a video encoder and decoder, and starting the
+    second one during the tuned measurement adds enough CPU contention to
+    stall the encoder, which the ABR correctly reads as loss and backs off;
+    the comparison does not need the two stacks to run concurrently.
+    """
     _wait_for_ready(stack.env)
 
     cap_backend = _apply_rate_cap(lambda side, argv: stack.exec(side, *argv))
@@ -239,6 +247,7 @@ def test_abr_closed_loop_under_rate_cap(stack, baseline_stack):
         f"{RECOVERY_TARGET_KBPS} kbit/s after the cap was removed",
     )
 
+    baseline_stack = request.getfixturevalue("baseline_stack")
     _wait_for_ready(baseline_stack.env)
     baseline_backend = _apply_rate_cap(lambda side, argv: _exec(baseline_stack.env, side, *argv))
     try:
