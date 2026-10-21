@@ -30,7 +30,6 @@ SUBCOMMANDS = [
 # that has been implemented since.
 STUBS = {
     "bypass-check": ("rover_link_harness.bypass", ["--out", "bypass.json"]),
-    "demo": ("rover_link_harness.demo", ["--rrd", "demo.rrd"]),
 }
 
 
