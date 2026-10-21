@@ -64,3 +64,21 @@ Verified with a gate file containing only G3 and G5: `FAIL G3 ... teleop_p95_ms 
 - The priority effect is loaded and configured but not separately measurable in end-to-end latency on this emulation; the finding and all run numbers are documented above rather than hidden in a flaky assertion.
 - The relay impairment backend remains unimplemented because netem is available on the development machine; every result here is `backend: netem` and emulated.
 - `results/wave03-b6/` is a working directory, not a published artifact; the Epic 07 full sweep produces `results/published/` with the same matrix contract.
+
+## Correction note (wave 04): tuned video re-measured after the source and keyframe work
+
+The gate-condition table above was measured on the `pattern=ball` source and is indicative. The wave-03 quiet-machine audit's authoritative result was tuned `video_stall_pct` 44.1 % at `c04_l5_d100_r800` (baseline 76.6 %) and 77 % at `c01_l5_d100`, with the tuned video target pinned to the 150 kbit/s floor because the ball content never reached 0.9 x target.
+
+Wave 04 replaced the source with scrolling SMPTE bars, added receiver-driven keyframe requests and gave the tuned profile a 10-frame keyframe interval. Re-measured tuned medians over three reps (`configs/sweeps/quick.yaml`, 5 s warm-up, 30 s window, host load average 6-17, every cell marked contended):
+
+| condition | stall % (median; per-rep) | displayable fps | mean bitrate kbit/s | teleop p95 ms |
+|---|---|---|---|---|
+| c04_l5_d100_r800 | 19.9 (21.0 / 19.9 / 11.7) | 3.6 | 542 | 127 |
+| c01_l5_d100 | 56.9 (75.5 / 42.0 / 56.9) | 3.1 | 438 | 105 |
+| c03_l20_d100_r2000 | 65.8 (65.8 / 1.6 / 66.8) | 1.8 | 438 | 126 |
+
+The same cells for the pre-#120 configuration measured 25.3 % at c04 and 76.2 % at c01, so the keyframe-interval change is directionally better in both conditions but the per-rep ranges overlap; a Zenoh `express` variant measured 24.1 % / 72.9 % and was reverted as inside the noise.
+
+Still above G5's 10 %: the ABR's 2000 kbit/s start and 3 s hold after each decrease mean the 30 s window is dominated by the transient (frames at 2000 kbit/s are 12-15 network packets, so 5 % packet loss becomes about 50 % frame loss until the target falls). At the settled 150-200 kbit/s floor, 5 % loss measured 9.4-16.3 % stall and 12.1-12.8 displayable fps. G5's absolute target remains red; per K47 it goes to Moksh as a scope decision (pull FEC forward from Phase 2, or change the target).
+
+The variants behind the final configuration and the per-rep numbers are in PR #138.

@@ -63,3 +63,13 @@ H.264 tracks every target within 3 % and uses 14-15 % of one core at 2500 kbit/s
 - **`decode_ok` attribution is approximate.** A decoder warning is attributed to the frame that follows it in the output stream, not by content hash.
 - **FEC and UDP transport for video are out of scope** for this epic (Phase 2 / Epic 06); packet loss currently amplifies to frame loss (10 % packet loss measured about 24 % frame loss at this frame size).
 - The 640x480 `videotestsrc` feed is synthetic; there is no camera, and nothing here is measured on hardware.
+
+## Correction note (wave 04): keyframe requests and the measured 5 % loss behaviour
+
+Decision K48 added a receiver-driven keyframe request: the base receiver sends `KeyframeRequest` on `/rl/video/keyframe_request` when the first frame arrives and whenever `frame_seq` skips, repeats every 150 ms until a keyframe arrives, and the rover forces a keyframe at most once per 200 ms (logged in `bitrate.jsonl` with reason `keyframe_request`). The rate limit exists because a forced keyframe is the largest frame in the stream and a request storm would make a lossy link worse.
+
+Measured recovery after a 300 ms 100 % blackout of the rover's radio egress (tuned, clean link otherwise, RTT p50 2.7 ms, three runs each): with requests 52-67 ms from the first detected gap to the next displayable frame (median 66 ms); with `force_keyframes: false` 198-736 ms (median 334 ms). In-process, against the real encoder, a forced keyframe lands on the next frame (66.7 ms) where the regular interval took 733.3 ms.
+
+The tuned profile now uses a 10-frame keyframe interval (the `key_int_max` parameter; 0 means the profile default), so a lost request costs at most 10 frames of suppression instead of 15; baseline keeps 15.
+
+Stack check (`tests/integration/test_video_resilience.py`): tuned, 5 % loss on both radio egress paths, 60 s to let the closed loop settle, then a 30 s window. Five runs measured 9.4-16.3 % stall and 12.1-12.8 displayable fps; the test asserts <= 20 % and >= 12 fps. The settle is deliberate: the ABR starts at 2000 kbit/s and needs about 45 s of loss to reach the 150 kbit/s floor, so the first 30 s after the loss step measures that transient (29.4 % stall and 9.8 fps measured), not steady-state resilience. The sweep's 5 s warm-up is the transient definition gate G5 uses.
