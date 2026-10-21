@@ -6,6 +6,14 @@ bitrate down on loss or a rising round-trip time and adds a fixed step per
 second when the receiver keeps up, emits at most one change per second, and
 holds for 3 s after a decrease.
 
+The additive step is 200 kbit/s per second. The receiver report averages over
+its own 2 s window, so after a step the next reports still describe the
+previous rate and the "receiver kept up" gate blocks ticks: on the real stack
+the realised climb is about 40-80 kbit/s per second, which is what brings the
+controller from the 150 kbit/s floor back above 1500 kbit/s inside the 40 s
+recovery the closed-loop test requires. The step is clamped by the video
+budget every tick, so it cannot overshoot a rate cap on its own.
+
 The 150 kbit/s floor always applies: when the video budget is below it, the
 controller holds the minimum instead of emitting a zero or sub-minimum
 bitrate that the encoder cannot represent as a stream.
@@ -24,7 +32,7 @@ DEFAULT_INITIAL_KBPS = 2000
 MIN_KBPS = 150.0
 MAX_KBPS = 2500.0
 DECREASE_FACTOR = 0.85
-INCREASE_STEP_KBPS = 50.0
+INCREASE_STEP_KBPS = 200.0
 LOSS_TRIGGER_PCT = 5.0
 RTT_TRIGGER_RATIO = 1.5
 RTT_MIN_WINDOW_S = 10.0

@@ -1,18 +1,17 @@
 """Closed-loop ABR behaviour against a simulated link (issue #99).
 
-The production video source on the current image is the cheap ``ball``
-pattern: it compresses to about 134 kbit/s at any target, so it cannot fill
-the bitrates the stack-level closed-loop test needs to observe. That source
-is replaced by a richer one in the platform workstream (issue #89); until it
-lands, this test exercises the same production pieces (capacity estimator,
+The stack-level closed-loop test needs a video source that can fill the
+bitrates it observes; the production moving SMPTE source (issue #89) does
+that, and the real-stack scenario lives in
+``tests/integration/test_abr_closed_loop.py``. This module keeps a
+deterministic version of the same production pieces (capacity estimator,
 budget allocator and ABR controller through ``GovernorCore``) against a small
-deterministic link and content model.
-
-The model gives the fixed-priority reserves their bandwidth first and the
-video stream the remainder, reports loss and RTT inflation once demand
-exceeds a cap, and lets uncapped content fill whatever bitrate the controller
-asks for up to ``CONTENT_MAX_KBPS``. The test names say "simulated" so they
-are never mistaken for the stack-level check.
+link and content model, so the controller's closed-loop behaviour is pinned
+without Docker: the model gives the fixed-priority reserves their bandwidth
+first and the video stream the remainder, reports loss and RTT inflation once
+demand exceeds a cap, and lets uncapped content fill whatever bitrate the
+controller asks for up to ``CONTENT_MAX_KBPS``. The test names say
+"simulated" so they are never mistaken for the stack-level check.
 """
 
 from __future__ import annotations

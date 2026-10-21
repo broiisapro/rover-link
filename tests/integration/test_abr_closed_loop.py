@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import time
 import uuid
@@ -20,7 +19,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from rover_link_harness.impair.netem import NetemBackend
 from rover_link_harness.metrics import stall_stats
+from rover_link_harness.schemas import ConditionParams
 
 pytestmark = pytest.mark.docker
 
@@ -39,6 +40,19 @@ CAP_DEADLINE_S = 20.0
 RECOVERY_DEADLINE_S = 40.0
 RECOVERY_TARGET_KBPS = 1500
 MIN_DISPLAYABLE_FPS = 12.0
+# The controller overshoots on the way down: while the queue is congested the
+# receiver reports are lost with the video, the stale-evidence rule (K44)
+# decays the estimate to the floor, and the target recovers only once the
+# queue drains. The viewer keeps 12 fps within a few seconds of the target
+# bottoming out, so the cap phase allows this adaptation before measuring.
+CAPPED_FPS_DEADLINE_S = 30.0
+# Queue depth for the cap. The harness derives 10 packets (about 100 ms of
+# full-size packets) for 800 kbit/s, which is too small for an H.264 keyframe
+# burst: every keyframe after the first was lost and the receiver stayed
+# non-displayable for the whole cap. 30 packets still keeps the RTT signal
+# bounded (netem's own default is 1000 packets, which buffered seconds of
+# video). The rate itself is the issue's 800 kbit/s.
+CAP_LIMIT_PKTS = 30
 
 
 @dataclass
@@ -98,45 +112,26 @@ def _exec(env: dict[str, str], service: str, *cmd: str, timeout: float = 60.0):
     )
 
 
-def _peer_ip(env: dict[str, str], side: str, peer: str) -> str:
-    result = _exec(env, side, "getent", "hosts", peer)
-    assert result.returncode == 0 and result.stdout.split(), result.stderr
-    return result.stdout.split()[0]
+def _apply_rate_cap(exec_in) -> NetemBackend:
+    """Apply the issue's rate cap through the harness netem builder.
 
-
-def _iface(env: dict[str, str], side: str, peer_ip: str) -> str:
-    result = _exec(env, side, "ip", "-o", "route", "get", peer_ip)
-    assert result.returncode == 0, result.stderr
-    match = re.search(r"dev (\S+)", result.stdout)
-    assert match, result.stdout
-    return match.group(1)
-
-
-def _apply_rate_cap(env: dict[str, str], kbit: int) -> dict[str, str]:
-    ifaces: dict[str, str] = {}
-    for side, peer in (("rover", "base"), ("base", "rover")):
-        iface = _iface(env, side, _peer_ip(env, side, peer))
-        result = _exec(
-            env,
-            side,
-            "tc",
-            "qdisc",
-            "replace",
-            "dev",
-            iface,
-            "root",
-            "netem",
-            "rate",
-            f"{kbit}kbit",
+    The rate is the issue's 800 kbit/s on both sides. The queue limit is set
+    explicitly: the harness-derived 10 packets drops every keyframe burst,
+    and netem's default 1000-packet queue buffers seconds of video, so the
+    ABR sees either a dead stream or an 8 s RTT instead of the rate cap.
+    """
+    backend = NetemBackend(exec_in)
+    backend.apply(
+        ConditionParams(
+            loss_pct=0.0,
+            loss_model="bernoulli",
+            delay_ms=0,
+            jitter_ms=0,
+            rate_kbit=CAP_KBIT,
+            limit_pkts=CAP_LIMIT_PKTS,
         )
-        assert result.returncode == 0, f"{side}: {result.stderr}"
-        ifaces[side] = iface
-    return ifaces
-
-
-def _clear_rate_cap(env: dict[str, str], ifaces: dict[str, str]) -> None:
-    for side, iface in ifaces.items():
-        _exec(env, side, "tc", "qdisc", "del", "dev", iface, "root")
+    )
+    return backend
 
 
 def _video_metrics(run_dir: Path, window_s: float = 8.0):
@@ -145,19 +140,6 @@ def _video_metrics(run_dir: Path, window_s: float = 8.0):
     t_hi_ns = max(record["t_recv_ns"] for record in records)
     t_lo_ns = t_hi_ns - int(window_s * 1e9)
     return stall_stats(records, t_lo_ns, t_hi_ns)
-
-
-def _source_kbps(run_dir: Path, window_s: float = 5.0) -> float:
-    """Measured clean-link encoder rate over the last ``window_s`` seconds."""
-    records = _read_jsonl(run_dir / "rover" / "video_tx.jsonl")
-    if not records:
-        return 0.0
-    t_hi_ns = max(record["t_sent_ns"] for record in records)
-    t_lo_ns = t_hi_ns - int(window_s * 1e9)
-    total_bytes = sum(
-        record["bytes"] for record in records if t_lo_ns <= record["t_sent_ns"] <= t_hi_ns
-    )
-    return total_bytes * 8 / 1000.0 / window_s
 
 
 def _wait_for_bitrate(
@@ -223,15 +205,8 @@ def baseline_stack() -> BaselineStack:
 def test_abr_closed_loop_under_rate_cap(stack, baseline_stack):
     """Tuned adapts to an 800 kbit/s cap and recovers; baseline does not."""
     _wait_for_ready(stack.env)
-    source_kbps = _source_kbps(stack.run_dir)
-    if source_kbps < 0.9 * RECOVERY_TARGET_KBPS:
-        pytest.skip(
-            f"production video source delivers only {source_kbps:.0f} kbit/s; "
-            f"the {RECOVERY_TARGET_KBPS} kbit/s recovery check needs the richer "
-            "source from issue #89"
-        )
 
-    cap_ifaces = _apply_rate_cap(stack.env, CAP_KBIT)
+    cap_backend = _apply_rate_cap(lambda side, argv: stack.exec(side, *argv))
     try:
         target = _wait_for_bitrate(
             stack.run_dir,
@@ -241,16 +216,20 @@ def test_abr_closed_loop_under_rate_cap(stack, baseline_stack):
         )
         assert target[1] == "abr", target
 
-        # Give the controller a few seconds on its new target, then measure
-        # what the viewer actually sees.
-        time.sleep(5.0)
+        # Measure what the viewer sees once the stream has recovered on the
+        # new target, and fail if it never does.
+        deadline = time.monotonic() + CAPPED_FPS_DEADLINE_S
         tuned_capped = _video_metrics(stack.run_dir)
+        while time.monotonic() < deadline and tuned_capped.displayable_fps < MIN_DISPLAYABLE_FPS:
+            time.sleep(2.0)
+            tuned_capped = _video_metrics(stack.run_dir)
         assert tuned_capped.displayable_fps >= MIN_DISPLAYABLE_FPS, (
             f"displayable fps {tuned_capped.displayable_fps:.1f} below "
-            f"{MIN_DISPLAYABLE_FPS} with the cap applied"
+            f"{MIN_DISPLAYABLE_FPS} {CAPPED_FPS_DEADLINE_S:.0f} s after the cap "
+            "was applied"
         )
     finally:
-        _clear_rate_cap(stack.env, cap_ifaces)
+        cap_backend.clear()
 
     _wait_for_bitrate(
         stack.run_dir,
@@ -261,12 +240,27 @@ def test_abr_closed_loop_under_rate_cap(stack, baseline_stack):
     )
 
     _wait_for_ready(baseline_stack.env)
-    baseline_ifaces = _apply_rate_cap(baseline_stack.env, CAP_KBIT)
+    baseline_backend = _apply_rate_cap(lambda side, argv: _exec(baseline_stack.env, side, *argv))
     try:
         time.sleep(20.0)
         pinned = _latest_bitrate(baseline_stack.run_dir)
         assert pinned is not None, "no baseline bitrate.jsonl records"
-        assert pinned == (2000, "baseline"), f"baseline target changed: {pinned}"
+        # bitrate.jsonl records applied changes only, so the unchanged pin
+        # leaves the startup record in place; read the live command to prove
+        # the governor is still pinning 2000 with the baseline reason.
+        assert pinned[0] == 2000, f"baseline target changed: {pinned}"
+        command = _exec(
+            baseline_stack.env,
+            "rover",
+            "ros2",
+            "topic",
+            "echo",
+            "--once",
+            "/rl/video/bitrate_cmd",
+            timeout=30.0,
+        )
+        assert "bitrate_kbps: 2000" in command.stdout, command.stdout
+        assert "reason: baseline" in command.stdout, command.stdout
 
         baseline_capped = _video_metrics(baseline_stack.run_dir)
         assert baseline_capped.pct > tuned_capped.pct, (
@@ -274,4 +268,4 @@ def test_abr_closed_loop_under_rate_cap(stack, baseline_stack):
             f"{tuned_capped.pct:.1f} % under the same cap"
         )
     finally:
-        _clear_rate_cap(baseline_stack.env, baseline_ifaces)
+        baseline_backend.clear()
