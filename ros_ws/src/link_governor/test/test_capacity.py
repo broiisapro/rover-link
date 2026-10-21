@@ -127,6 +127,72 @@ def test_reports_without_throughput_hold_the_estimate():
     assert estimator.update(_report(total_rx_kbps=0.0), _link(rx_kbps=1000.0), 1.0) == 1500.0
 
 
+def test_capacity_decays_when_reports_stale():
+    """A silent receiver is a congestion signal, not a reason to hold (K44)."""
+    estimator = CapacityEstimator(
+        initial_kbps=2000.0,
+        min_kbps=100.0,
+        max_kbps=2500.0,
+        increase_kbps_per_s=100.0,
+        decrease_factor=0.8,
+        staleness_s=2.0,
+    )
+    # Fresh reports: the estimate probes up and records a delivered floor of
+    # 800 kbit/s.
+    for second in range(5):
+        estimator.update(_report(total_rx_kbps=800.0), _link(), float(second))
+    assert estimator.capacity_kbps == pytest.approx(2400.0)
+
+    # The receiver goes silent and the governor keeps ticking the cached
+    # report, whose age grows past the staleness window.
+    values = [
+        estimator.update(
+            _report(total_rx_kbps=800.0), _link(), float(second), report_age_s=second - 4.0
+        )
+        for second in range(5, 13)
+    ]
+
+    # Ages of 1 s and 2 s are still fresh ("longer than staleness_s"), so the
+    # estimate keeps probing; decay starts on the first stale tick and applies
+    # once per tick.
+    assert values[0] == pytest.approx(2500.0)
+    assert values[1] == pytest.approx(2500.0)
+    decay = values[2:]
+    assert decay[0] == pytest.approx(2000.0)
+    for earlier, later in zip(decay, decay[1:], strict=False):
+        assert later == pytest.approx(earlier * 0.8)
+    # Delivered evidence from before the silence expires with the reports, so
+    # the old 800 kbit/s floor cannot pin the estimate.
+    assert decay[-1] < 800.0
+
+
+def test_capacity_recovers_after_reports_resume():
+    """Fresh reports end the stale backoff and probing resumes (K44)."""
+    estimator = CapacityEstimator(
+        initial_kbps=2000.0,
+        min_kbps=100.0,
+        max_kbps=2500.0,
+        increase_kbps_per_s=100.0,
+        decrease_factor=0.8,
+        staleness_s=2.0,
+    )
+    for second in range(4):
+        estimator.update(_report(total_rx_kbps=900.0), _link(), float(second))
+    for second in range(4, 10):
+        estimator.update(_report(total_rx_kbps=900.0), _link(), float(second), report_age_s=10.0)
+    decayed = estimator.capacity_kbps
+    assert decayed < 1000.0
+
+    recovered = [
+        estimator.update(_report(total_rx_kbps=300.0), _link(), float(second), report_age_s=0.05)
+        for second in range(10, 32)
+    ]
+
+    assert recovered[0] == pytest.approx(decayed + 100.0)
+    assert all(later >= earlier for earlier, later in zip(recovered, recovered[1:], strict=False))
+    assert recovered[-1] == pytest.approx(2500.0)
+
+
 def test_capacity_respects_delivered_floor_and_bounds():
     estimator = CapacityEstimator(initial_kbps=1200.0, min_kbps=100.0, max_kbps=2000.0)
     assert estimator.update(_report(total_rx_kbps=50.0), _link(), 0.0) == 1200.0
@@ -159,3 +225,4 @@ def test_tuned_capacity_config_is_bounded_by_the_video_ceiling():
     assert cfg.min_kbps < cfg.initial_kbps <= cfg.max_kbps
     assert cfg.max_kbps == pytest.approx(2500.0)
     assert cfg.decrease_factor == pytest.approx(0.8)
+    assert cfg.staleness_s == pytest.approx(2.0)

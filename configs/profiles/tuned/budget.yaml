@@ -49,6 +49,10 @@ telemetry_tiers:
 # the delivered throughput of the last delivered_window_s, and is clamped to
 # [min_kbps, max_kbps]. max_kbps matches the video ceiling: capacity above
 # that cannot buy a higher bitrate.
+#
+# Receiver reports that stop arriving are a congestion signal too (K44): once
+# the newest report is older than staleness_s, every governor tick applies the
+# same multiplicative decrease instead of holding the last estimate.
 capacity:
   initial_kbps: 2000.0
   min_kbps: 10.0
@@ -59,3 +63,4 @@ capacity:
   rtt_inflation_ratio: 1.5
   rtt_window_s: 10.0
   delivered_window_s: 5.0
+  staleness_s: 2.0

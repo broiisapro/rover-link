@@ -83,7 +83,13 @@ class GovernorCore:
             else CapacityEstimator(initial_kbps=initial_kbps)
         )
 
-    def update(self, report: ReceiverReport, link: LinkQuality, now_s: float) -> GovernorDecision:
+    def update(
+        self,
+        report: ReceiverReport,
+        link: LinkQuality,
+        now_s: float,
+        report_age_s: float = 0.0,
+    ) -> GovernorDecision:
         if not self.cfg.enabled:
             # Baseline: no measured budget and no ABR, but the frozen
             # readiness contract expects both governor topics, so a static
@@ -97,7 +103,7 @@ class GovernorCore:
                 science_rate_kbps=None,
             )
 
-        capacity_kbps = self.capacity.update(report, link, now_s)
+        capacity_kbps = self.capacity.update(report, link, now_s, report_age_s=report_age_s)
         allocation = allocate(capacity_kbps, self.cfg)
         self.abr.step(report, link, allocation[TopicClass.VIDEO], now_s)
         tier_hz = tier_hz_for(allocation[TopicClass.TELEMETRY], self.cfg.telemetry_tiers)
@@ -155,6 +161,7 @@ class GovernorRunner:
         link: LinkQuality,
         now_s: float,
         t_ns: int | None = None,
+        report_age_s: float = 0.0,
     ) -> GovernorDecision:
         """Run one governor cycle and apply its side effects.
 
@@ -163,7 +170,7 @@ class GovernorRunner:
         can be lost on a lossy link, and the frozen readiness contract waits
         for at least one message on each governor topic.
         """
-        decision = self.core.update(report, link, now_s)
+        decision = self.core.update(report, link, now_s, report_age_s=report_age_s)
         stamp = int(now_s * 1e9) if t_ns is None else int(t_ns)
         assert decision.allocation is not None
         assert decision.bitrate_kbps is not None
