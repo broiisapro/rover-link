@@ -14,6 +14,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/VideoStats.msg"
   "msg/ReceiverReport.msg"
   "msg/BitrateCommand.msg"
+  "msg/KeyframeRequest.msg"
   "msg/LinkProbe.msg"
   "msg/LinkQuality.msg"
   "msg/BudgetAllocation.msg"

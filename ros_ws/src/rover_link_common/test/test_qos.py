@@ -43,7 +43,7 @@ def _problems(pub: rclpy.qos.QoSProfile, sub: rclpy.qos.QoSProfile, where: str) 
 
 def test_qos_matrix_compatible():
     specs = topics.load()
-    assert len(specs) == 17
+    assert len(specs) == 18
 
     for profile in PROFILES:
         for spec in specs:

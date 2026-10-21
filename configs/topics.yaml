@@ -71,6 +71,13 @@ topics:
     pub_node: rover_video/video_receiver_node
     sub: [base]
 
+  - name: /rl/video/keyframe_request
+    type: rover_link_msgs/msg/KeyframeRequest
+    class: link
+    pub: base
+    pub_node: rover_video/video_receiver_node
+    sub: [rover]
+
   - name: /rl/link/probe/rover
     type: rover_link_msgs/msg/LinkProbe
     class: link
