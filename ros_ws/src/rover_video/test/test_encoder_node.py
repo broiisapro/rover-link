@@ -7,6 +7,7 @@ from rover_video.encoder_node import (
     BitrateCommandHandler,
     ForcedKeyframeHandler,
     build_video_frame,
+    key_int_max_for,
     video_tx_record,
 )
 from rover_video.pipeline import AccessUnit
@@ -164,3 +165,14 @@ def test_rejected_force_key_unit_event_is_not_logged() -> None:
     assert handler.handle(0) is None
     assert pipeline.forced == 1
     assert writer.records == []
+
+
+def test_keyframe_interval_defaults_per_profile() -> None:
+    assert key_int_max_for("baseline", 0) == 15
+    assert key_int_max_for("tuned", 0) == 10
+    assert key_int_max_for("unknown", 0) == 15
+
+
+def test_positive_keyframe_interval_overrides_the_profile() -> None:
+    assert key_int_max_for("tuned", 7) == 7
+    assert key_int_max_for("baseline", 30) == 30

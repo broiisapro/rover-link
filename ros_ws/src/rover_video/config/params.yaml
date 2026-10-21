@@ -1,2 +1,6 @@
 /**:
-  ros__parameters: {}
+  ros__parameters:
+    # Keyframe interval in frames. 0 means the profile default: 15 frames
+    # (1 s at 15 fps) on baseline and 10 frames (0.67 s) on tuned (issue #120).
+    # A positive value overrides both.
+    key_int_max: 0
