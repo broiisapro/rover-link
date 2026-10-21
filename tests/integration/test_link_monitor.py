@@ -32,9 +32,21 @@ COMPOSE_BASE = [
 
 QUALITY_TOPIC = "/rl/link/quality/{side}"
 ALLOCATION_TOPIC = "/rl/budget/allocation"
+REPORT_TOPIC = "/rl/video/receiver_report"
 PROBE_DELAY_MS = 50.0
 DELAY_TOLERANCE = 0.15
 EXPECTED_QUALITY_HZ = 2.0
+
+# The fixed-priority allocator leaves telemetry 15 kbit/s after 55 kbit/s of
+# higher reserves, so only a capacity below 70 kbit/s thins the tier (K45).
+# Measured on the tuned stack over three 15 s samples per cap: 70 kbit/s
+# settles the capacity at 46-53 kbit/s, steps the tier to 2 Hz and delivers
+# 22-23 receiver reports per 12 s; 60 kbit/s is at the edge and can carry no
+# reports at all for tens of seconds under host load; 40 kbit/s and below
+# black the reports out.
+TIER_STEP_CAP_KBIT = 70
+TIER_CAP_DEADLINE_S = 70.0
+TIER_RECOVERY_DEADLINE_S = 40.0
 
 
 def _read_quality(run_dir: Path, side: str) -> list[dict]:
@@ -295,3 +307,206 @@ def test_governor_passive_on_baseline_profile(baseline_stack):
     for block in commands:
         assert "bitrate_kbps: 2000" in block, block
         assert "reason: baseline" in block, block
+
+
+def _science_rate_kbps(stack) -> float:
+    result = stack.exec(
+        "rover", "ros2", "param", "get", "/science_node", "science_rate_kbps", timeout=60.0
+    )
+    assert result.returncode == 0, result.stderr
+    match = re.search(r"Double value is:\s*([0-9.]+)", result.stdout)
+    assert match, result.stdout
+    return float(match.group(1))
+
+
+def _science_sample_count(run_dir: Path) -> int:
+    path = run_dir / "rover" / "science_tx.jsonl"
+    if not path.is_file():
+        return 0
+    return len([line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()])
+
+
+@pytest.mark.docker
+def test_science_pacing_follows_allocation_on_clean_link(stack):
+    """Science paces its 32 KiB samples at the rate the governor negotiates.
+
+    The science limiter is a byte token bucket, so one sample needs
+    ``32768 * 8 / 1000`` kbit/s of allocation to run at 1 Hz. The governor
+    sets ``/science_node: science_rate_kbps`` from the science allocation; this
+    test reads that parameter and compares it with the observed sample rate,
+    which catches a limiter that ignores the parameter as well as one that
+    paces faster than its allocation allows.
+    """
+    _wait_for_ready(stack)
+    payload_kbps = 32768 * 8 / 1000.0
+
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline and _science_sample_count(stack.run_dir) < 5:
+        time.sleep(0.5)
+    assert _science_sample_count(stack.run_dir) >= 5, "science did not start publishing"
+
+    # The allocation is updated once per governor tick while the parameter
+    # write is asynchronous, so sample the negotiated rate across the window
+    # and accept any pacing the limiter could have used in it.
+    rates = [_science_rate_kbps(stack)]
+    before = _science_sample_count(stack.run_dir)
+    window_start_s = time.monotonic()
+    for _ in range(4):
+        time.sleep(3.0)
+        rates.append(_science_rate_kbps(stack))
+    after = _science_sample_count(stack.run_dir)
+    window_s = max(0.001, time.monotonic() - window_start_s)
+    measured = after - before
+    measured_hz = measured / window_s
+
+    expected_low = min(rates) / payload_kbps * window_s
+    expected_high = min(1.0, max(rates) / payload_kbps) * window_s
+    # The science node publishes from a timer and the token bucket holds only
+    # one sample, so a publish delayed by host load loses that slot instead of
+    # banking it. Use the same 20 % margin as the rate assertion below; a
+    # limiter that ignores the negotiated rate still misses by a wide margin.
+    tolerance = max(2.0, 0.2 * max(expected_high, 1.0))
+    assert max(0.0, expected_low - tolerance) <= measured <= expected_high + tolerance, (
+        f"science sent {measured} samples in {window_s:.0f} s while the negotiated rate was "
+        f"{min(rates):.1f}-{max(rates):.1f} kbit/s "
+        f"(expected {expected_low:.1f}-{expected_high:.1f})"
+    )
+    if min(rates) >= payload_kbps:
+        assert 0.8 <= measured_hz <= 1.2, (
+            f"science rate {measured_hz:.2f} Hz is not about 1 Hz on a clean link"
+        )
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    records: list[dict] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return records
+
+
+def _latest_telemetry_tier(run_dir: Path, not_before_ns: int = 0) -> float | None:
+    records = [
+        record
+        for record in _read_jsonl(run_dir / "rover" / "telemetry_tx.jsonl")
+        if record.get("t_sent_ns", 0) > not_before_ns
+    ]
+    if not records:
+        return None
+    return float(records[-1]["tier_hz"])
+
+
+def _count_topic_messages(env: dict, topic: str, seconds: int = 8) -> int:
+    result = subprocess.run(
+        COMPOSE_BASE
+        + [
+            "exec",
+            "-T",
+            "rover",
+            "env",
+            "PYTHONUNBUFFERED=1",
+            "timeout",
+            "-s",
+            "KILL",
+            str(seconds),
+            "ros2",
+            "topic",
+            "echo",
+            topic,
+            "--csv",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=seconds + 30.0,
+    )
+    return len([line for line in result.stdout.splitlines() if line[:1].isdigit()])
+
+
+@pytest.mark.docker
+def test_telemetry_tier_steps_down_and_recovers_under_low_cap(stack):
+    """A low cap starves telemetry, steps the tier down, and recovery restores it.
+
+    The cap is above the blackout point on purpose: the tier step has to come
+    from the governor starving the telemetry allocation while receiver reports
+    still arrive, not from a link where every report is lost, and the test
+    checks both halves. The applied qdisc is removed in ``finally`` so the
+    science-pacing test's clean-link assumption survives a failure here.
+    """
+    _wait_for_ready(stack)
+    peers = {"rover": "base", "base": "rover"}
+    ifaces = {
+        side: _iface(stack, side, _peer_ip(stack, side, peer)) for side, peer in peers.items()
+    }
+
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline and _latest_telemetry_tier(stack.run_dir) != 10.0:
+        time.sleep(1.0)
+    assert _latest_telemetry_tier(stack.run_dir) == 10.0, "telemetry did not start at 10 Hz"
+
+    try:
+        for side, iface in ifaces.items():
+            applied = stack.exec(
+                side,
+                "tc",
+                "qdisc",
+                "replace",
+                "dev",
+                iface,
+                "root",
+                "netem",
+                "rate",
+                f"{TIER_STEP_CAP_KBIT}kbit",
+                "limit",
+                "30",
+                timeout=30.0,
+            )
+            assert applied.returncode == 0, f"{side}: {applied.stderr}"
+        capped_ns = time.time_ns()
+
+        tier: float | None = None
+        deadline = time.monotonic() + TIER_CAP_DEADLINE_S
+        while time.monotonic() < deadline:
+            tier = _latest_telemetry_tier(stack.run_dir, capped_ns)
+            if tier is not None and tier < 10.0:
+                break
+            time.sleep(1.0)
+        assert tier is not None and tier < 10.0, (
+            f"telemetry tier stayed at {tier} Hz for {TIER_CAP_DEADLINE_S:.0f} s at a "
+            f"{TIER_STEP_CAP_KBIT} kbit/s cap"
+        )
+
+        reports = 0
+        # Reports share the UDP path with science retransmissions, which take
+        # a few seconds to drain after the governor cuts the science rate, and
+        # a fresh ros2 CLI subscription needs discovery time on a loaded host.
+        # Count over 12 s windows and retry instead of judging one short one.
+        for _ in range(3):
+            time.sleep(4.0)
+            reports = max(reports, _count_topic_messages(stack.env, REPORT_TOPIC, seconds=12))
+            if reports:
+                break
+        assert reports >= 1, (
+            f"no receiver report arrived in 12 s at the {TIER_STEP_CAP_KBIT} kbit/s cap, so "
+            "the tier step cannot be attributed to a live link"
+        )
+    finally:
+        for side, iface in ifaces.items():
+            stack.exec(side, "tc", "qdisc", "del", "dev", iface, "root", timeout=30.0)
+
+    cleared_ns = time.time_ns()
+    recovered: float | None = None
+    deadline = time.monotonic() + TIER_RECOVERY_DEADLINE_S
+    while time.monotonic() < deadline:
+        recovered = _latest_telemetry_tier(stack.run_dir, cleared_ns)
+        if recovered == 10.0:
+            break
+        time.sleep(1.0)
+    assert recovered == 10.0, (
+        f"telemetry tier stayed at {recovered} Hz for {TIER_RECOVERY_DEADLINE_S:.0f} s "
+        "after the cap was removed"
+    )
