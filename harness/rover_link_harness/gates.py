@@ -7,6 +7,13 @@ aggregate a column over reps (median) or apply the comparison to every selected
 row, and optionally compare against another profile. NaN anywhere in the data a
 check uses fails that check; gates print one line each and the run exits 0 only
 when every gate passes.
+
+One exception, for profile comparisons only (decision K46): when a gate asks
+whether a lower-is-better metric is smaller than another profile's, and that
+other profile's value is NaN because its delivery for the same rows is below
+the latency threshold, the other profile is reported as undeliverable and the
+check passes. A NaN on the gated profile still fails, and a metric with no
+explicit delivery mapping fails closed.
 """
 
 from __future__ import annotations
@@ -22,6 +29,18 @@ import yaml
 
 SUMMARY_FILE = "summary.csv"
 BYPASS_FILE = "bypass.json"
+
+# Below this delivery ratio a cell's latency is undefined and the analysis
+# writes NaN (rover_link_harness.metrics, PRD section 5).
+UNDELIVERABLE_DELIVERY = 0.05
+
+# Delivery column that decides whether a latency column can be compared at
+# all. Metrics without an entry fail closed when their comparator is NaN.
+DELIVERY_FOR_METRIC = {
+    "teleop_p50_ms": "teleop_delivery",
+    "teleop_p95_ms": "teleop_delivery",
+    "science_p95_ms": "science_delivery",
+}
 
 
 def _is_nan(value: Any) -> bool:
@@ -90,6 +109,32 @@ def _row_label(condition: str | None, profile: str | None) -> str:
     return f"condition={condition or '*'} profile={profile or '*'}"
 
 
+def _undeliverable_comparison(
+    check: dict, other_rows: list[dict], left: float, agg: str
+) -> tuple[bool, str] | None:
+    """Apply the undeliverable-comparator rule (K46).
+
+    Returns the result when the comparator's NaN is explained by a delivery
+    ratio below :data:`UNDELIVERABLE_DELIVERY` in a lower-is-better
+    comparison; returns ``None`` otherwise so the caller fails closed.
+    """
+    if check["op"] not in ("<", "<="):
+        return None
+    delivery_column = DELIVERY_FOR_METRIC.get(check["column"])
+    if delivery_column is None:
+        return None
+    delivery = _aggregate(other_rows, delivery_column, agg)
+    if _is_nan(delivery) or delivery >= UNDELIVERABLE_DELIVERY:
+        return None
+    other_profile = check["other_profile"]
+    label = _row_label(check.get("condition"), check.get("profile"))
+    detail = (
+        f"{label} {check['column']} {agg} {_describe(left)} "
+        f"{check['op']} {other_profile} (undeliverable: delivery {delivery:.3f})"
+    )
+    return True, detail
+
+
 def evaluate_check(check: dict, rows: list[dict], agg: str) -> tuple[bool, str]:
     column = check["column"]
     condition = check.get("condition")
@@ -109,8 +154,13 @@ def evaluate_check(check: dict, rows: list[dict], agg: str) -> tuple[bool, str]:
             return False, f"{_row_label(condition, other_profile)}: no rows in {SUMMARY_FILE}"
         left = _aggregate(subject, column, agg)
         right = _aggregate(other, column, agg)
-        if _is_nan(left) or _is_nan(right):
-            return False, f"{label} {column}: NaN"
+        if _is_nan(left):
+            return False, f"{label} {column}: NaN on the gated side"
+        if _is_nan(right):
+            undeliverable = _undeliverable_comparison(check, other, left, agg)
+            if undeliverable is not None:
+                return undeliverable
+            return False, f"{label} {column}: NaN on profile={other_profile}"
         ok = _compare(left, op, right)
         detail = (
             f"{label} {column} {agg} {_describe(left)} {op} "
