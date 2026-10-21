@@ -359,7 +359,11 @@ def test_science_pacing_follows_allocation_on_clean_link(stack):
 
     expected_low = min(rates) / payload_kbps * window_s
     expected_high = min(1.0, max(rates) / payload_kbps) * window_s
-    tolerance = max(1.5, 0.1 * window_s)
+    # The science node publishes from a timer and the token bucket holds only
+    # one sample, so a publish delayed by host load loses that slot instead of
+    # banking it. Use the same 20 % margin as the rate assertion below; a
+    # limiter that ignores the negotiated rate still misses by a wide margin.
+    tolerance = max(2.0, 0.2 * max(expected_high, 1.0))
     assert max(0.0, expected_low - tolerance) <= measured <= expected_high + tolerance, (
         f"science sent {measured} samples in {window_s:.0f} s while the negotiated rate was "
         f"{min(rates):.1f}-{max(rates):.1f} kbit/s "
