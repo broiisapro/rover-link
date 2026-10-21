@@ -51,7 +51,15 @@ VBV_BUF_CAPACITY_MS = 500
 # double the throughput. The bitrate property stays live-changeable with it.
 X265_OPTION_STRING = "frame-threads=4"
 
-DEFAULT_PATTERN = "ball"
+DEFAULT_PATTERN = "smpte"
+# Pixels per frame that the test pattern scrolls. The SMPTE bars carry enough
+# detail to fill every bitrate target, and the scroll adds real motion, so a
+# stall shows up as frozen movement as well as a frozen timestamp and the
+# demo recording is not a still image. 16 px/frame was chosen by measurement
+# (0-64 px/frame all fill 2500 kbit/s; 16 moves one frame width in 2.7 s and
+# tracks every target within 3 %). See the measured table in
+# docs/epic-02-video-pipeline.md.
+DEFAULT_HORIZONTAL_SPEED = 16
 CODECS = ("h264", "h265")
 
 
@@ -85,6 +93,8 @@ def build_pipeline_description(
     bitrate_kbps: int = 2000,
     *,
     pattern: str = DEFAULT_PATTERN,
+    horizontal_speed: int = DEFAULT_HORIZONTAL_SPEED,
+    key_int_max: int = KEY_INT_MAX,
     overlay: bool | None = None,
     encoder_name: str = "enc",
     appsink_name: str = "sink",
@@ -97,11 +107,14 @@ def build_pipeline_description(
         raise ValueError(f"unknown codec {codec!r} (expected one of {CODECS})")
     if bitrate_kbps < 1:
         raise ValueError("bitrate_kbps must be positive")
+    if key_int_max < 1:
+        raise ValueError("key_int_max must be positive")
     if overlay is None:
         overlay = timeoverlay_available()
 
     head = (
-        f"videotestsrc pattern={pattern} is-live=true ! "
+        f"videotestsrc pattern={pattern} is-live=true "
+        f"horizontal-speed={horizontal_speed} ! "
         f"video/x-raw,width={WIDTH},height={HEIGHT},framerate={FRAMERATE} ! "
     )
     if overlay:
@@ -111,14 +124,14 @@ def build_pipeline_description(
     if codec == "h264":
         encoder = (
             f"x264enc name={encoder_name} tune=zerolatency speed-preset=ultrafast "
-            f"key-int-max={KEY_INT_MAX} bitrate={bitrate_kbps} "
+            f"key-int-max={key_int_max} bitrate={bitrate_kbps} "
             f"vbv-buf-capacity={VBV_BUF_CAPACITY_MS} ! "
             f"video/x-h264,stream-format=byte-stream,alignment=au ! "
         )
     else:
         encoder = (
             f"x265enc name={encoder_name} tune=zerolatency speed-preset=ultrafast "
-            f"key-int-max={KEY_INT_MAX} bitrate={bitrate_kbps} "
+            f"key-int-max={key_int_max} bitrate={bitrate_kbps} "
             f'option-string="{X265_OPTION_STRING}" ! '
             f"h265parse ! video/x-h265,stream-format=byte-stream,alignment=au ! "
         )
@@ -145,6 +158,8 @@ class EncoderPipeline:
         bitrate_kbps: int = 2000,
         *,
         pattern: str = DEFAULT_PATTERN,
+        horizontal_speed: int = DEFAULT_HORIZONTAL_SPEED,
+        key_int_max: int = KEY_INT_MAX,
         overlay: bool | None = None,
         on_warning: Callable[[str], None] | None = None,
     ) -> None:
@@ -152,8 +167,12 @@ class EncoderPipeline:
             raise ValueError(f"unknown codec {codec!r} (expected one of {CODECS})")
         if bitrate_kbps < 1:
             raise ValueError("bitrate_kbps must be positive")
+        if key_int_max < 1:
+            raise ValueError("key_int_max must be positive")
         self.codec = codec
         self.pattern = pattern
+        self.horizontal_speed = int(horizontal_speed)
+        self.key_int_max = int(key_int_max)
         self.overlay = timeoverlay_available() if overlay is None else overlay
         self.bitrate_kbps = int(bitrate_kbps)
         self._on_warning = on_warning
@@ -186,6 +205,8 @@ class EncoderPipeline:
             self.codec,
             self.bitrate_kbps,
             pattern=self.pattern,
+            horizontal_speed=self.horizontal_speed,
+            key_int_max=self.key_int_max,
             overlay=self.overlay,
         )
         pipeline = Gst.parse_launch(description)

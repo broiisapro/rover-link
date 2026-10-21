@@ -6,7 +6,7 @@ Give the emulated rover a live camera path with honest accounting (FR-1.10, FR-1
 
 ## How it works
 
-- **Encoder pipeline** (`rover_video/pipeline.py`). `EncoderPipeline` builds `videotestsrc pattern=ball is-live=true ! video/x-raw,width=640,height=480,framerate=15/1 ! videoconvert ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15 bitrate=<kbps> vbv-buf-capacity=500 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink` (or the `x265enc option-string="frame-threads=4" ! h265parse` variant), runs a GLib main loop in its own daemon thread for bus messages, and hands `(data, keyframe, pts, capture time)` access units to a thread-safe queue. Keyframes come from the buffer's `DELTA_UNIT` flag. Capture time is the first AU's wall clock anchored to the encoder PTS, so frame spacing is exact and the absolute stamp is accurate to the first frame's encode latency. `set_bitrate()` writes the live property; `force_keyframe()` sends an upstream force-key-unit event.
+- **Encoder pipeline** (`rover_video/pipeline.py`). `EncoderPipeline` builds `videotestsrc pattern=smpte is-live=true horizontal-speed=16 ! video/x-raw,width=640,height=480,framerate=15/1 ! timeoverlay ! videoconvert ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15 bitrate=<kbps> vbv-buf-capacity=500 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink` (or the `x265enc option-string="frame-threads=4" ! h265parse` variant), runs a GLib main loop in its own daemon thread for bus messages, and hands `(data, keyframe, pts, capture time)` access units to a thread-safe queue. Keyframes come from the buffer's `DELTA_UNIT` flag. Capture time is the first AU's wall clock anchored to the encoder PTS, so frame spacing is exact and the absolute stamp is accurate to the first frame's encode latency. `set_bitrate()` writes the live property; `force_keyframe()` sends an upstream force-key-unit event. `key_int_max` is a parameter so a profile can shorten the keyframe interval.
 - **Encoder node** (`rover_video/encoder_node.py`). A 60 Hz timer drains the queue and publishes one `VideoFrame` per access unit on `/rl/video/frames` (class `video`), appends `video_tx.jsonl`, subscribes to `/rl/video/bitrate_cmd`, applies every command to the running encoder and logs `bitrate.jsonl` with the command's reason. Parameters `codec` (default `h264`) and `bitrate_kbps` (default 2000). Invalid commands (including a zero target) are ignored with one warning per distinct bad value.
 - **Displayability** (`rover_video/displayable.py`). A frame is displayable only if it decoded and no `frame_seq` gap has occurred since the last keyframe; after a gap, frames stay suppressed until the next keyframe. Nothing is displayable before the first keyframe; duplicates and out-of-order frames never clear suppression. This is the classic-bug guard against counting concealed output as delivered.
 - **Stall accounting** (`rover_video/stall.py`). With `T = 1/15 s`, a stall is a gap between displayable frames above `3T`; stall time is `gap - T` per stall; the 10 s percentage uses a sliding window clamped to the first frame and counts an ongoing gap to the report time. The harness `metrics.stall_stats` implements the same definitions over `video_rx.jsonl` for the sweep.
@@ -17,7 +17,7 @@ Give the emulated rover a live camera path with honest accounting (FR-1.10, FR-1
 ## Key decisions and reasoning
 
 - **Live bitrate, no rebuild path.** Both encoders honour the `bitrate` property in PLAYING, measured: switching 2000 -> 400 kbit/s moves the 3–6 s output window from 2049.8 to 408.9 kbit/s for H.264 and from 2204.3 to 430.3 kbit/s for H.265. The rebuild-at-keyframe path from the plan is therefore not implemented; `force_keyframe()` stays available.
-- **The bitrate tests use `pattern=smpte`.** The locked production pattern `ball` produces at most about 287 kbit/s even at constant quantizer 0 (measured), so a 400 kbit/s target cannot be exercised on it. The tests assert the encoder was above 900 kbit/s before the change, so a no-op `set_bitrate` fails them. Production keeps `pattern=ball`.
+- **The bitrate tests use the production source, not a test-only pattern.** The previous `ball` pattern produced at most about 287 kbit/s even at constant quantizer 0 (measured), so a 400 kbit/s target could not be exercised on it. The source is now scrolling SMPTE bars (decision K36, wave 04), which fill every target in [150, 2500] kbit/s, so `test_bitrate_change_applied_live` runs the pipeline the stack runs and the integration check changes the live target to 400 kbit/s.
 - **`vbv-buf-capacity=500`** on x264enc (default 600) so a live change shows up within about half a second, and **`frame-threads=4`** on x265enc because a single frame thread cannot sustain 640x480@15 in the Docker VM.
 - **`thread-type=slice` + `discard-corrupted-frames`** in the decoder, for live latency and honest `decode_ok`.
 - **Decode to the thumbnail size in the pipeline** (160x120 RGB): the dashboard only needs thumbnails, and the GStreamer scale keeps per-frame Python work small.
@@ -32,15 +32,33 @@ Give the emulated rover a live camera path with honest accounting (FR-1.10, FR-1
 
 ## Deviations from the plan
 
-- **`timeoverlay` is not in the image.** The element lives in the pango plugin (Ubuntu package `gstreamer1.0-x`), which the frozen apt list does not install. `build_pipeline_description` includes `timeoverlay` whenever the element exists and runs without it otherwise; the exact checkpoint command fails with `no element "timeoverlay"` on this image, and the same command without it passes for both codecs. One apt line closes the gap; the encoder needs no change.
+- **`timeoverlay` was missing from the image until wave 04.** The element lives in the pango plugin (Ubuntu package `gstreamer1.0-x`), which the frozen apt list did not install; the encoder included it whenever the element existed and ran without it otherwise. Wave 04 added the one apt line (issue #89), so the element is in the production pipeline and the checkpoint command `gst-inspect-1.0 timeoverlay` succeeds.
 - **H.265 live change verified instead of assumed**, so the rebuild path was dropped (see decisions).
 - **`frame_loss_pct` is gap-based**, not nominal-rate-based, so encoder slowness is not reported as loss; this is the definition the ABR consumes.
-- **The ball pattern caps the video class at about 134 kbit/s** at the default 2000 kbit/s target. The video bitrate narrative (2000 kbit baseline, 800 kbit caps) assumes content that can fill the target; with this pattern the rate caps cannot bite, and the integration test demonstrates the live command with a 50 kbit/s command instead (measured 134 -> 47 kbit/s). Flagged to the orchestrator; changing the pattern is an interface decision.
+- **The ball pattern capped the video class at about 134 kbit/s** at the default 2000 kbit/s target, so the rate caps could not bite and the ABR never climbed. Wave 04 replaced it with the scrolling SMPTE source (issue #89); the measured table is below.
+
+## Correction note (wave 04): richer moving test source
+
+Issue #89 replaced `videotestsrc pattern=ball` with `videotestsrc pattern=smpte is-live=true horizontal-speed=16`, and `docker/apt-packages.txt` gained `gstreamer1.0-x` so `timeoverlay` is really in the pipeline. Both are needed for gate G5 and the closed-loop ABR: the ball content never reached 0.9 x target, so the video target sat at the 150 kbit/s floor in every sweep cell.
+
+Steady-state encoder output, one `EncoderPipeline` per row, 6 s window after a 1 s warm-up, 640x480@15 with the production `timeoverlay` chain. Host load average 1.9-2.5 (quiet), image `rover-link:agent-a`, `x264enc` ultrafast/zerolatency, `vbv-buf-capacity=500`.
+
+| Target kbit/s | H.264 measured | ratio | H.265 measured | ratio | H.265 CPU |
+|---|---|---|---|---|---|
+| 150 | 153.2 | 1.02 | 155.7 | 1.04 | 70 % |
+| 400 | 390.5 | 0.98 | 407.0 | 1.02 | 71 % |
+| 800 | 790.5 | 0.99 | 912.6 | 1.14 | 75 % |
+| 1500 | 1465.6 | 0.98 | 1702.2 | 1.13 | 75 % |
+| 2000 | 1970.5 | 0.99 | 2169.1 | 1.09 | 75 % |
+| 2500 | 2497.1 | 1.00 | 2605.6 | 1.04 | 76 % |
+
+H.264 tracks every target within 3 % and uses 14-15 % of one core at 2500 kbit/s; H.265 tracks within 14 % at 70-76 % of a core, consistent with the existing H.265 throughput limitation. `horizontal-speed=16` was chosen by measurement: 0, 8, 16, 32 and 64 px/frame all fill 2500 kbit/s, and 16 gives visible motion without the CPU cost of 32 or 64. The scrolling content also makes a stall visible as frozen motion as well as a frozen timestamp.
 
 ## Known limitations and deferred items
 
 - **H.265 throughput.** With `frame-threads=4`, x265enc sustains about 8.5 fps on the high-entropy smpte pattern and about 15 fps on ball in this VM; a full 15 fps H.265 stream on rich content is not achievable here. H.264 is the default and the measured configuration.
-- **No burned-in timestamp** until `gstreamer1.0-x` is added (see deviations); stalls are still visible as frozen frames in a recording.
+- **Burned-in timestamp** is in the pipeline since wave 04 (`gstreamer1.0-x`); earlier recordings had none, so stalls were visible only as frozen frames.
+- **The SMPTE source is synthetic** and its rate tracks the encoder target by design; it is not evidence that real camera content would compress the same way.
 - **Decoded-tail handling.** The parser holds the last AU until another arrives; with a stream that stops, up to one received frame is reported failed after the 1 s pending timeout. It is suppressed from displayability anyway once a gap follows.
 - **`decode_ok` attribution is approximate.** A decoder warning is attributed to the frame that follows it in the output stream, not by content hash.
 - **FEC and UDP transport for video are out of scope** for this epic (Phase 2 / Epic 06); packet loss currently amplifies to frame loss (10 % packet loss measured about 24 % frame loss at this frame size).
