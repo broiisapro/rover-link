@@ -480,15 +480,16 @@ def test_telemetry_tier_steps_down_and_recovers_under_low_cap(stack):
 
         reports = 0
         # Reports share the UDP path with science retransmissions, which take
-        # a few seconds to drain after the governor cuts the science rate, so
-        # give the queue a moment and retry instead of judging one window.
+        # a few seconds to drain after the governor cuts the science rate, and
+        # a fresh ros2 CLI subscription needs discovery time on a loaded host.
+        # Count over 12 s windows and retry instead of judging one short one.
         for _ in range(3):
-            time.sleep(6.0)
-            reports = max(reports, _count_topic_messages(stack.env, REPORT_TOPIC, seconds=6))
+            time.sleep(4.0)
+            reports = max(reports, _count_topic_messages(stack.env, REPORT_TOPIC, seconds=12))
             if reports:
                 break
         assert reports >= 1, (
-            f"no receiver report arrived in 6 s at the {TIER_STEP_CAP_KBIT} kbit/s cap, so "
+            f"no receiver report arrived in 12 s at the {TIER_STEP_CAP_KBIT} kbit/s cap, so "
             "the tier step cannot be attributed to a live link"
         )
     finally:
