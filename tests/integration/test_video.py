@@ -19,10 +19,10 @@ FRAMES_TOPIC = "/rl/video/frames"
 BITRATE_TOPIC = "/rl/video/bitrate_cmd"
 REPORT_TOPIC = "/rl/video/receiver_report"
 
-# The production pattern (ball) is cheap content: its natural rate is about
-# 134 kbit/s at any target at or above ~150 kbit/s. A command far below that
-# is the only way to see the live change in the byte rate on this content.
-LOW_BITRATE_KBPS = 50
+# The production source is scrolling SMPTE bars at 16 px/frame; it fills any
+# target between 150 and 2500 kbit/s, so the live bitrate command is exercised
+# at 400 kbit/s and the encoded rate has to follow it.
+LOW_BITRATE_KBPS = 400
 HIGH_BITRATE_KBPS = 2000
 
 
@@ -113,7 +113,7 @@ def test_bitrate_command_changes_frame_bytes_rate(stack):
 
     now_ns = time.time_ns()
     before = _kbps(records, now_ns - 4_000_000_000, now_ns)
-    assert before > 90.0, f"baseline rate {before:.1f} kbit/s is not the expected ball rate"
+    assert before > 1200.0, f"baseline rate {before:.1f} kbit/s is not the encoded target"
 
     publish = stack.exec(
         "rover",
@@ -133,8 +133,8 @@ def test_bitrate_command_changes_frame_bytes_rate(stack):
     after_ns = time.time_ns()
     after = _kbps(records, after_ns - 4_000_000_000, after_ns)
     assert after < 0.8 * before, f"rate did not drop: {before:.1f} -> {after:.1f} kbit/s"
-    assert after < 80.0, (
-        f"rate after the command is {after:.1f} kbit/s, not near {LOW_BITRATE_KBPS}"
+    assert 300.0 <= after <= 500.0, (
+        f"rate after the command is {after:.1f} kbit/s, not near {LOW_BITRATE_KBPS} +/- 25%"
     )
 
     bitrate_records = _read_jsonl(stack.run_dir / "rover" / "bitrate.jsonl")

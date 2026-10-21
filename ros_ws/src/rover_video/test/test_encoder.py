@@ -1,11 +1,12 @@
 """Encoder pipeline tests.
 
-The bitrate tests use ``pattern=smpte`` instead of the production ``ball``
-pattern: the ball pattern is so cheap that even at constant quantizer 0 it
-produces ~287 kbit/s for H.264 and less for H.265 (measured), so a 400 kbit/s
-target can never be exercised on it. smpte (the fallback pattern named in the
-PRD) has enough detail that both encoders sit at the target rate. The
-production pipeline keeps ``pattern=ball``.
+The bitrate tests run on the production source: ``videotestsrc
+pattern=smpte`` scrolling 16 px per frame. The previous ``ball`` pattern was
+so cheap that even at constant quantizer 0 it produced ~287 kbit/s for H.264
+and less for H.265 (measured), so a 400 kbit/s target could never be
+exercised on it. The SMPTE bars with that scroll fill 150-2500 kbit/s within
+3 % for H.264 (measured, see docs/epic-02-video-pipeline.md), so the tests
+exercise the real pipeline instead of a test-only pattern.
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ import time
 
 import pytest
 from rover_video.pipeline import (
+    DEFAULT_HORIZONTAL_SPEED,
+    DEFAULT_PATTERN,
     KEY_INT_MAX,
     EncoderPipeline,
     build_pipeline_description,
@@ -54,7 +57,8 @@ def _collect_until(
 
 def test_pipeline_description_h264_matches_spec() -> None:
     description = build_pipeline_description("h264", 2000, overlay=None)
-    assert "videotestsrc pattern=ball is-live=true" in description
+    assert f"videotestsrc pattern={DEFAULT_PATTERN} is-live=true" in description
+    assert f"horizontal-speed={DEFAULT_HORIZONTAL_SPEED}" in description
     assert "video/x-raw,width=640,height=480,framerate=15/1" in description
     assert "videoconvert" in description
     assert (
@@ -65,6 +69,24 @@ def test_pipeline_description_h264_matches_spec() -> None:
     assert "appsink name=sink" in description
     assert "h265parse" not in description
     assert ("timeoverlay" in description) == timeoverlay_available()
+
+
+def test_production_source_is_moving_smpte() -> None:
+    """The locked source is the scrolling SMPTE pattern at 16 px per frame."""
+    assert DEFAULT_PATTERN == "smpte"
+    assert DEFAULT_HORIZONTAL_SPEED == 16
+    description = build_pipeline_description("h264", 2000)
+    assert "videotestsrc pattern=smpte is-live=true horizontal-speed=16" in description
+
+
+def test_keyframe_interval_and_scroll_are_parameters() -> None:
+    description = build_pipeline_description(
+        "h264", 800, horizontal_speed=32, key_int_max=7, overlay=False
+    )
+    assert "horizontal-speed=32" in description
+    assert "key-int-max=7 bitrate=800" in description
+    with pytest.raises(ValueError):
+        build_pipeline_description("h264", 800, key_int_max=0)
 
 
 def test_pipeline_description_h265_includes_h265parse() -> None:
@@ -94,7 +116,7 @@ def test_pipeline_description_omits_timeoverlay_when_unavailable() -> None:
 @pytest.mark.parametrize("codec", ["h264", "h265"])
 def test_bitrate_change_applied_live(codec: str) -> None:
     """Switching 2000 -> 400 kbit/s must show up in the following 3-6 s window."""
-    pipeline = EncoderPipeline(codec, 2000, pattern="smpte")
+    pipeline = EncoderPipeline(codec, 2000)
     pipeline.start()
     try:
         units = _collect_until(pipeline, 4.0)
