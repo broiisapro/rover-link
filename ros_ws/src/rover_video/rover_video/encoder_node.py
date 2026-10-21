@@ -5,6 +5,9 @@ drains the access-unit queue and publishes one ``VideoFrame`` per access unit
 on ``/rl/video/frames``, every access unit is appended to ``video_tx.jsonl``,
 and ``BitrateCommand`` messages on ``/rl/video/bitrate_cmd`` are applied to
 the live encoder and logged to ``bitrate.jsonl`` with the command's reason.
+``KeyframeRequest`` messages on ``/rl/video/keyframe_request`` force a
+keyframe (at most one per 200 ms) and are logged to the same stream with
+reason ``keyframe_request``.
 
 Message construction and command handling are plain functions/classes so they
 can be unit-tested without a ROS graph.
@@ -21,12 +24,14 @@ from rover_link_common.classes import TopicClass
 from rover_link_common.events import EventWriter, now_ns, stream_path
 from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
-from rover_link_msgs.msg import BitrateCommand, VideoFrame
+from rover_link_msgs.msg import BitrateCommand, KeyframeRequest, VideoFrame
 
+from rover_video.keyframe import ForceKeyframeLimiter
 from rover_video.pipeline import AccessUnit, EncoderPipeline
 
 FRAMES_TOPIC = "/rl/video/frames"
 BITRATE_TOPIC = "/rl/video/bitrate_cmd"
+KEYFRAME_REQUEST_TOPIC = "/rl/video/keyframe_request"
 
 # 60 Hz drain keeps publish latency low without busy-waiting; the encoder
 # produces at 15 fps, so each tick normally finds 0 or 1 access units.
@@ -105,11 +110,44 @@ class BitrateCommandHandler:
         return record
 
 
+class ForcedKeyframeHandler:
+    """Forces keyframes on receiver requests, at most one per 200 ms.
+
+    A forced keyframe is logged to ``bitrate.jsonl`` with reason
+    ``keyframe_request`` and the unchanged target bitrate, so the event is in
+    the same stream as the bitrate changes it is interleaved with (the K16
+    stream list does not grow). Rejected requests are only counted.
+    """
+
+    def __init__(
+        self,
+        pipeline: EncoderPipeline,
+        writer: EventWriter,
+    ) -> None:
+        self._pipeline = pipeline
+        self._writer = writer
+        self._limiter = ForceKeyframeLimiter()
+
+    def handle(self, t_ns: int) -> dict | None:
+        if not self._limiter.allow(t_ns):
+            return None
+        if not self._pipeline.force_keyframe():
+            return None
+        record = {
+            "t_ns": int(t_ns),
+            "bitrate_kbps": int(self._pipeline.bitrate_kbps),
+            "reason": "keyframe_request",
+        }
+        self._writer.write(record)
+        return record
+
+
 class EncoderNode(Node):
     def __init__(self) -> None:
         super().__init__("encoder_node")
         self.declare_parameter("codec", "h264")
         self.declare_parameter("bitrate_kbps", 2000)
+        self.declare_parameter("force_keyframes", True)
         codec = str(self.get_parameter("codec").value)
         bitrate_kbps = int(self.get_parameter("bitrate_kbps").value)
 
@@ -134,12 +172,19 @@ class EncoderNode(Node):
             self._on_bitrate_command,
             profile_for(TopicClass.LINK, profile, BITRATE_TOPIC),
         )
+        self._keyframe_subscription = self.create_subscription(
+            KeyframeRequest,
+            KEYFRAME_REQUEST_TOPIC,
+            self._on_keyframe_request,
+            profile_for(TopicClass.LINK, profile, KEYFRAME_REQUEST_TOPIC),
+        )
 
         self._frame_seq = 0
         self._last_invalid_command: int | None = None
         self._pipeline = EncoderPipeline(codec, bitrate_kbps, on_warning=self._on_pipeline_warning)
         self._pipeline.start()
         self._commands = BitrateCommandHandler(self._pipeline, self._bitrate_writer)
+        self._keyframes = ForcedKeyframeHandler(self._pipeline, self._bitrate_writer)
         self._bitrate_writer.write(
             {"t_ns": now_ns(), "bitrate_kbps": bitrate_kbps, "reason": "startup"}
         )
@@ -174,6 +219,17 @@ class EncoderNode(Node):
             self.get_logger().info(
                 f"bitrate changed to {record['bitrate_kbps']} kbit/s (reason: {record['reason']})"
             )
+
+    def _on_keyframe_request(self, msg: KeyframeRequest) -> None:
+        if not bool(self.get_parameter("force_keyframes").value):
+            return
+        record = self._keyframes.handle(now_ns())
+        if record is None:
+            return
+        self.get_logger().info(
+            f"forced keyframe on request (last_good_frame_seq={int(msg.last_good_frame_seq)}, "
+            f"reason: {msg.reason or 'unspecified'})"
+        )
 
     def _on_pipeline_warning(self, message: str) -> None:
         self.get_logger().warning(message)
