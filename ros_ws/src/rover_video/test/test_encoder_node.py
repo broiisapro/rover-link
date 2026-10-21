@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from rover_video.encoder_node import (
     BitrateCommandHandler,
+    ForcedKeyframeHandler,
     build_video_frame,
     video_tx_record,
 )
@@ -34,6 +35,17 @@ class FakeWriter:
 
     def write(self, record: dict) -> None:
         self.records.append(record)
+
+
+class FakeKeyframePipeline(FakePipeline):
+    def __init__(self, bitrate_kbps: int = 2000, accepted: bool = True) -> None:
+        super().__init__(bitrate_kbps)
+        self.accepted = accepted
+        self.forced = 0
+
+    def force_keyframe(self) -> bool:
+        self.forced += 1
+        return self.accepted
 
 
 def test_build_video_frame_fields() -> None:
@@ -113,4 +125,42 @@ def test_bitrate_command_rejects_invalid_value() -> None:
     with pytest.raises(ValueError):
         handler.handle(0, "manual")
     assert pipeline.calls == []
+    assert writer.records == []
+
+
+def test_forced_keyframe_logs_to_the_bitrate_stream() -> None:
+    pipeline = FakeKeyframePipeline(800)
+    writer = FakeWriter()
+    handler = ForcedKeyframeHandler(pipeline, writer)
+
+    record = handler.handle(1_000_000_000)
+
+    assert pipeline.forced == 1
+    assert record is not None
+    assert set(record) == {"t_ns", "bitrate_kbps", "reason"}
+    assert record["reason"] == "keyframe_request"
+    assert record["bitrate_kbps"] == 800
+    assert writer.records == [record]
+
+
+def test_forced_keyframe_is_rate_limited_to_one_per_200ms() -> None:
+    pipeline = FakeKeyframePipeline(800)
+    writer = FakeWriter()
+    handler = ForcedKeyframeHandler(pipeline, writer)
+
+    assert handler.handle(1_000_000_000) is not None
+    assert handler.handle(1_150_000_000) is None
+    assert handler.handle(1_199_000_000) is None
+    assert handler.handle(1_200_000_000) is not None
+    assert pipeline.forced == 2
+    assert len(writer.records) == 2
+
+
+def test_rejected_force_key_unit_event_is_not_logged() -> None:
+    pipeline = FakeKeyframePipeline(800, accepted=False)
+    writer = FakeWriter()
+    handler = ForcedKeyframeHandler(pipeline, writer)
+
+    assert handler.handle(0) is None
+    assert pipeline.forced == 1
     assert writer.records == []

@@ -852,7 +852,7 @@
         config: { congestion_control: "drop", priority: "data_low" },
       },
       {
-        key_exprs: ["*/rl/video/receiver_report/**", "*/rl/video/stats/**", "*/rl/video/bitrate_cmd/**", "*/rl/video/thumb/**", "*/rl/link/probe/rover/**", "*/rl/link/probe/base/**", "*/rl/link/echo/rover/**", "*/rl/link/echo/base/**", "*/rl/link/quality/rover/**", "*/rl/link/quality/base/**", "*/rl/budget/allocation/**"],
+        key_exprs: ["*/rl/video/receiver_report/**", "*/rl/video/stats/**", "*/rl/video/bitrate_cmd/**", "*/rl/video/thumb/**", "*/rl/video/keyframe_request/**", "*/rl/link/probe/rover/**", "*/rl/link/probe/base/**", "*/rl/link/echo/rover/**", "*/rl/link/echo/base/**", "*/rl/link/quality/rover/**", "*/rl/link/quality/base/**", "*/rl/budget/allocation/**"],
         config: { congestion_control: "drop", priority: "interactive_low" },
       },
       {

@@ -1,11 +1,20 @@
 """Base-side video receiver node.
 
 Subscribes to ``/rl/video/frames``, decodes each access unit with an
-in-process GStreamer pipeline (``appsrc ! h264parse|h265parse ! avdec_* !
+in-process GStreamer pipeline (``appsrc ! h264parser | h265parse ! avdec_* !
 videoconvert ! videoscale ! appsink``), appends one ``video_rx.jsonl`` record
 per received frame, publishes ``VideoStats`` on ``/rl/video/stats`` and
 ``ReceiverReport`` on ``/rl/video/receiver_report`` every 500 ms, and hands
 160x120 RGB thumbnails to the dashboard on ``/rl/video/thumb`` at up to 5 Hz.
+
+It also watches the frame sequence: on the first received frame and whenever
+the sequence skips it publishes ``KeyframeRequest`` on
+``/rl/video/keyframe_request`` and repeats every 150 ms until a keyframe
+arrives, so displayable frames resume without waiting for the encoder's
+regular keyframe interval (decision K48). Each request is also logged as
+``keyframe_request_sent reason=<reason> last_good_frame_seq=<n>``: the base
+side has no JSONL stream for it (the stream schemas are frozen), so the node
+log is where the base-side half of the exchange can be counted.
 
 Decoding and the displayability/stall logic live in :mod:`rover_video.decoder`
 and :mod:`rover_video.receiver`; this node wires them to ROS.
@@ -29,20 +38,25 @@ from rover_link_common.classes import TopicClass
 from rover_link_common.events import EventWriter, now_ns, stream_path
 from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
-from rover_link_msgs.msg import ReceiverReport, VideoFrame, VideoStats
+from rover_link_msgs.msg import KeyframeRequest, ReceiverReport, VideoFrame, VideoStats
 from sensor_msgs.msg import Image
 
 from rover_video.decoder import DecodedFrame, DecoderError, VideoDecoder
+from rover_video.keyframe import KeyframeRequester
 from rover_video.receiver import ReceiverCore, ReceiverStats
 
 FRAMES_TOPIC = "/rl/video/frames"
 STATS_TOPIC = "/rl/video/stats"
 REPORT_TOPIC = "/rl/video/receiver_report"
 THUMB_TOPIC = "/rl/video/thumb"
+KEYFRAME_REQUEST_TOPIC = "/rl/video/keyframe_request"
 
 DRAIN_PERIOD_S = 1.0 / 60.0
 STATS_PERIOD_S = 0.5
 THUMB_PERIOD_S = 0.2
+# The repeat cadence is 150 ms; polling at 50 ms keeps the retry request
+# close to that without a timer per pending request.
+KEYFRAME_POLL_PERIOD_S = 0.05
 PENDING_TIMEOUT_NS = 1_000_000_000
 
 
@@ -85,9 +99,15 @@ class VideoReceiverNode(Node):
         self._thumb_publisher = self.create_publisher(
             Image, THUMB_TOPIC, profile_for(TopicClass.LINK, profile, THUMB_TOPIC)
         )
+        self._keyframe_request_publisher = self.create_publisher(
+            KeyframeRequest,
+            KEYFRAME_REQUEST_TOPIC,
+            profile_for(TopicClass.LINK, profile, KEYFRAME_REQUEST_TOPIC),
+        )
 
         self._core = ReceiverCore()
         self._stats = ReceiverStats()
+        self._keyframe_requester = KeyframeRequester()
         self._decoder: VideoDecoder | None = None
         self._pending: dict[int, _Pending] = {}
         self._next_index = 0
@@ -98,6 +118,9 @@ class VideoReceiverNode(Node):
         self._drain_timer = self.create_timer(DRAIN_PERIOD_S, self._drain)
         self._stats_timer = self.create_timer(STATS_PERIOD_S, self._publish_stats)
         self._thumb_timer = self.create_timer(THUMB_PERIOD_S, self._publish_thumb)
+        self._keyframe_timer = self.create_timer(
+            KEYFRAME_POLL_PERIOD_S, self._poll_keyframe_request
+        )
         self.get_logger().info("video receiver started")
 
     # -- receive path -------------------------------------------------------
@@ -107,6 +130,11 @@ class VideoReceiverNode(Node):
         frame_seq = int(msg.frame_seq)
         keyframe = bool(msg.keyframe)
         self._stats.note_frame(frame_seq, t_recv_ns, len(msg.data))
+        request = self._keyframe_requester.on_frame(frame_seq, keyframe, t_recv_ns)
+        if request is not None:
+            self._publish_keyframe_request(
+                int(request.t_sent_ns), int(request.last_good_frame_seq), request.reason
+            )
 
         codec = str(msg.codec) or "h264"
         if not self._ensure_decoder(codec):
@@ -186,6 +214,28 @@ class VideoReceiverNode(Node):
             t_decoded_ns,
         )
         self._writer.write(record.to_json())
+
+    # -- keyframe requests --------------------------------------------------
+
+    def _poll_keyframe_request(self) -> None:
+        request = self._keyframe_requester.poll(now_ns())
+        if request is None:
+            return
+        self._publish_keyframe_request(
+            int(request.t_sent_ns), int(request.last_good_frame_seq), request.reason
+        )
+
+    def _publish_keyframe_request(
+        self, t_sent_ns: int, last_good_frame_seq: int, reason: str
+    ) -> None:
+        msg = KeyframeRequest()
+        msg.t_sent_ns = int(t_sent_ns)
+        msg.last_good_frame_seq = int(last_good_frame_seq)
+        msg.reason = str(reason)
+        self._keyframe_request_publisher.publish(msg)
+        self.get_logger().info(
+            f"keyframe_request_sent reason={reason} last_good_frame_seq={last_good_frame_seq}"
+        )
 
     # -- publishers ---------------------------------------------------------
 

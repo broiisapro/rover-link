@@ -28,6 +28,7 @@ EXPECTED_NAMES = {
     "/rl/video/stats",
     "/rl/video/bitrate_cmd",
     "/rl/video/thumb",
+    "/rl/video/keyframe_request",
     "/rl/link/probe/rover",
     "/rl/link/probe/base",
     "/rl/link/echo/rover",
@@ -40,7 +41,7 @@ EXPECTED_NAMES = {
 
 def test_topic_table_contract():
     specs = topics.load()
-    assert len(specs) == 17
+    assert len(specs) == 18
     assert {spec.name for spec in specs} == EXPECTED_NAMES
 
     for spec in specs:
