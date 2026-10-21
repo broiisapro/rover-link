@@ -127,6 +127,43 @@ def test_reports_without_throughput_hold_the_estimate():
     assert estimator.update(_report(total_rx_kbps=0.0), _link(rx_kbps=1000.0), 1.0) == 1500.0
 
 
+def test_empty_report_still_backs_off_on_congestion():
+    """Loss or RTT inflation is evidence even when nothing was delivered."""
+    estimator = CapacityEstimator(
+        initial_kbps=2000.0,
+        min_kbps=100.0,
+        max_kbps=2500.0,
+        decrease_factor=0.8,
+        staleness_s=2.0,
+    )
+    # A receiver that got nothing but reports loss is a full queue, not a
+    # quiet link: holding the estimate here keeps the budget above the cap.
+    values = [
+        estimator.update(_report(total_rx_kbps=0.0, frame_loss_pct=20.0), _link(), float(second))
+        for second in range(5)
+    ]
+    assert values[0] == pytest.approx(2000.0)
+    assert values[1] == pytest.approx(1600.0)
+    assert values[2] == pytest.approx(1280.0)
+    assert values[-1] == pytest.approx(819.2)
+
+    # RTT inflation alone does the same.
+    delayed = CapacityEstimator(initial_kbps=2000.0, decrease_factor=0.8, staleness_s=2.0)
+    delayed.update(_report(total_rx_kbps=0.0), _link(rtt_p50_ms=10.0), 0.0)
+    # The first signalled tick has no elapsed interval to scale by yet.
+    assert delayed.update(_report(total_rx_kbps=0.0), _link(rtt_p50_ms=50.0), 1.0) == pytest.approx(
+        2000.0
+    )
+    assert delayed.update(_report(total_rx_kbps=0.0), _link(rtt_p50_ms=50.0), 2.0) == pytest.approx(
+        1600.0
+    )
+
+    # With no congestion signal at all the estimate is still held.
+    quiet = CapacityEstimator(initial_kbps=1500.0)
+    quiet.update(_report(total_rx_kbps=0.0), _link(rtt_p50_ms=50.0), 0.0)
+    assert quiet.update(_report(total_rx_kbps=0.0), _link(rtt_p50_ms=50.0), 1.0) == 1500.0
+
+
 def test_capacity_decays_when_reports_stale():
     """A silent receiver is a congestion signal, not a reason to hold (K44)."""
     estimator = CapacityEstimator(

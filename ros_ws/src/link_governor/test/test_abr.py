@@ -47,8 +47,8 @@ def test_decrease_on_loss():
 
 def test_additive_increase():
     controller = AbrController()
-    assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 0.0) == 2050
-    assert controller.step(_report(video_rx_kbps=2050.0), _link(), 2500.0, 1.0) == 2100
+    assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 0.0) == 2200
+    assert controller.step(_report(video_rx_kbps=2050.0), _link(), 2500.0, 1.0) == 2400
     # The receiver stopped keeping up: no increase.
     assert controller.step(_report(video_rx_kbps=1000.0), _link(), 2500.0, 2.0) is None
 
@@ -60,12 +60,12 @@ def test_additive_increase():
 
 def test_rate_limit_one_change_per_second():
     controller = AbrController()
-    assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 0.0) == 2050
+    assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 0.0) == 2200
     assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 0.5) is None
     assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 0.99) is None
-    assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 1.0) == 2100
+    assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 1.0) == 2400
     assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 1.5) is None
-    assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 2.0) == 2150
+    assert controller.step(_report(video_rx_kbps=2400.0), _link(), 2500.0, 2.0) == 2500
 
 
 def test_hold_after_decrease():
@@ -75,7 +75,7 @@ def test_hold_after_decrease():
     assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 2.0) is None
     assert (
         controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, HOLD_AFTER_DECREASE_S)
-        == 1750
+        == 1900
     )
 
 

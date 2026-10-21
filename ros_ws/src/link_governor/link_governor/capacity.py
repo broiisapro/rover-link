@@ -27,7 +27,10 @@ The estimator is instead congestion-window shaped:
 A report with no received throughput carries no evidence at all (the video
 stream may simply not have started), so it is ignored and the previous
 estimate is held; the link monitor's ``rx_kbps`` can raise the delivered
-floor but cannot create an update on its own.
+floor but cannot create an update on its own. Loss or RTT inflation in such a
+report is a congestion signal on its own, though, and backs the estimate off:
+a receiver that is getting nothing while the link drops frames or queues is
+not evidence that the link is fine.
 
 Receiver reports that stop arriving are themselves a congestion signal
 (decision K44). Once the newest report is older than ``staleness_s``, every
@@ -263,12 +266,33 @@ class CapacityEstimator:
             self._last_update_s = now
             return self.capacity_kbps
 
+        rtt_ms = float(link.rtt_p50_ms)
+        rtt_min = self._record_rtt(rtt_ms, now)
+        loss_pct = float(report.frame_loss_pct)
+        loss_signal = not math.isnan(loss_pct) and loss_pct > self.loss_threshold_pct
+        rtt_signal = (
+            rtt_min is not None
+            and not math.isnan(rtt_ms)
+            and rtt_ms > self.rtt_inflation_ratio * rtt_min
+        )
+
         reported = [
             value
             for value in (float(report.video_rx_kbps), float(report.total_rx_kbps))
             if not math.isnan(value)
         ]
         if not reported or max(reported) <= 0.0:
+            # No throughput normally means no evidence and the estimate is
+            # held (the sender may simply have nothing to send). Loss or RTT
+            # inflation is evidence on its own, though: a report from a
+            # receiver that is receiving nothing but sees the link dropping
+            # frames or queueing is a congestion signal, and holding the
+            # estimate there keeps the budget at a rate the link cannot carry.
+            if loss_signal or rtt_signal:
+                self.capacity_kbps = self._clamp(
+                    self.capacity_kbps * (self.decrease_factor**elapsed)
+                )
+                self._last_update_s = now
             return self.capacity_kbps
 
         delivered_values = [max(reported)]
@@ -280,16 +304,6 @@ class CapacityEstimator:
         cutoff = now - self.window_s
         while self._delivered and self._delivered[0][0] < cutoff:
             self._delivered.popleft()
-
-        rtt_ms = float(link.rtt_p50_ms)
-        rtt_min = self._record_rtt(rtt_ms, now)
-        loss_pct = float(report.frame_loss_pct)
-        loss_signal = not math.isnan(loss_pct) and loss_pct > self.loss_threshold_pct
-        rtt_signal = (
-            rtt_min is not None
-            and not math.isnan(rtt_ms)
-            and rtt_ms > self.rtt_inflation_ratio * rtt_min
-        )
 
         if loss_signal or rtt_signal:
             estimate = self.capacity_kbps * (self.decrease_factor**elapsed)
