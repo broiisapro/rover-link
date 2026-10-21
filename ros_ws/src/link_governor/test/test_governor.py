@@ -1,6 +1,7 @@
 """Governor pipeline behaviour with fake publishers and parameter sinks."""
 
 import pytest
+from link_governor.capacity import load_capacity_config
 from link_governor.governor import (
     MIN_SCIENCE_KBPS,
     GovernorCore,
@@ -172,3 +173,38 @@ def test_tier_hz_mapping():
     assert tier_hz_for(10.0, tiers) == 5.0
     assert tier_hz_for(4.9, tiers) == 2.0
     assert tier_hz_for(0.0, tiers) == 2.0
+
+
+def test_telemetry_tier_steps_down_and_recovers_with_capacity():
+    """The governor writes the 5 and 2 Hz tiers, then returns to 10 (K45).
+
+    The fixed-priority allocator only thins telemetry once capacity falls
+    below the higher-priority reserves plus the telemetry reserve (55 + 15
+    kbit/s in the tuned profile), so this drives the real capacity estimator
+    to a delivered floor inside each tier band instead of setting the
+    allocation directly.
+    """
+    core = GovernorCore(load_budget("tuned"), capacity_cfg=load_capacity_config("tuned"))
+    link = _make_link(rx_kbps=0.0)
+
+    def tick(second: int, delivered_kbps: float, loss: float):
+        return core.update(_report(delivered_kbps, loss=loss), link, float(second))
+
+    # Sustained loss with 63 kbit/s delivered pins the estimate at the
+    # delivered floor: 8 kbit/s are left for telemetry, the 5 Hz tier.
+    decisions = [tick(second, 63.0, 50.0) for second in range(30)]
+    assert decisions[-1].capacity_kbps == pytest.approx(63.0)
+    assert decisions[-1].allocation is not None
+    assert decisions[-1].allocation[TopicClass.TELEMETRY] == pytest.approx(8.0)
+    assert decisions[-1].tier_hz == 5.0
+
+    # A 30 kbit/s delivered rate starves telemetry below 5 kbit/s: 2 Hz.
+    decisions = [tick(second, 30.0, 50.0) for second in range(30, 45)]
+    assert decisions[-1].capacity_kbps == pytest.approx(30.0)
+    assert decisions[-1].tier_hz == 2.0
+
+    # The clean link returns and the estimate probes back up; the tier does
+    # too, instead of staying at the lowest rate.
+    decisions = [tick(second, 30.0, 0.0) for second in range(45, 70)]
+    assert decisions[-1].tier_hz == 10.0
+    assert all(decision.tier_hz is not None for decision in decisions)

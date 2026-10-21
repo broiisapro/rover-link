@@ -32,9 +32,19 @@ COMPOSE_BASE = [
 
 QUALITY_TOPIC = "/rl/link/quality/{side}"
 ALLOCATION_TOPIC = "/rl/budget/allocation"
+REPORT_TOPIC = "/rl/video/receiver_report"
 PROBE_DELAY_MS = 50.0
 DELAY_TOLERANCE = 0.15
 EXPECTED_QUALITY_HZ = 2.0
+
+# The fixed-priority allocator leaves telemetry 15 kbit/s after 55 kbit/s of
+# higher reserves, so only a capacity below 70 kbit/s thins the tier (K45).
+# Measured on the tuned stack: a 60 kbit/s cap settles near 35 kbit/s, steps
+# the tier to 2 Hz and still delivers receiver reports at about 0.7 Hz;
+# 40 kbit/s and below also step the tier but black the reports out entirely.
+TIER_STEP_CAP_KBIT = 60
+TIER_CAP_DEADLINE_S = 70.0
+TIER_RECOVERY_DEADLINE_S = 40.0
 
 
 def _read_quality(run_dir: Path, side: str) -> list[dict]:
@@ -359,3 +369,137 @@ def test_science_pacing_follows_allocation_on_clean_link(stack):
         assert 0.8 <= measured_hz <= 1.2, (
             f"science rate {measured_hz:.2f} Hz is not about 1 Hz on a clean link"
         )
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    records: list[dict] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return records
+
+
+def _latest_telemetry_tier(run_dir: Path, not_before_ns: int = 0) -> float | None:
+    records = [
+        record
+        for record in _read_jsonl(run_dir / "rover" / "telemetry_tx.jsonl")
+        if record.get("t_sent_ns", 0) > not_before_ns
+    ]
+    if not records:
+        return None
+    return float(records[-1]["tier_hz"])
+
+
+def _count_topic_messages(env: dict, topic: str, seconds: int = 8) -> int:
+    result = subprocess.run(
+        COMPOSE_BASE
+        + [
+            "exec",
+            "-T",
+            "rover",
+            "env",
+            "PYTHONUNBUFFERED=1",
+            "timeout",
+            "-s",
+            "KILL",
+            str(seconds),
+            "ros2",
+            "topic",
+            "echo",
+            topic,
+            "--csv",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=seconds + 30.0,
+    )
+    return len([line for line in result.stdout.splitlines() if line[:1].isdigit()])
+
+
+@pytest.mark.docker
+def test_telemetry_tier_steps_down_and_recovers_under_low_cap(stack):
+    """A low cap starves telemetry, steps the tier down, and recovery restores it.
+
+    The cap is above the blackout point on purpose: the tier step has to come
+    from the governor starving the telemetry allocation while receiver reports
+    still arrive, not from a link where every report is lost, and the test
+    checks both halves. The applied qdisc is removed in ``finally`` so the
+    science-pacing test's clean-link assumption survives a failure here.
+    """
+    _wait_for_ready(stack)
+    peers = {"rover": "base", "base": "rover"}
+    ifaces = {
+        side: _iface(stack, side, _peer_ip(stack, side, peer)) for side, peer in peers.items()
+    }
+
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline and _latest_telemetry_tier(stack.run_dir) != 10.0:
+        time.sleep(1.0)
+    assert _latest_telemetry_tier(stack.run_dir) == 10.0, "telemetry did not start at 10 Hz"
+
+    try:
+        for side, iface in ifaces.items():
+            applied = stack.exec(
+                side,
+                "tc",
+                "qdisc",
+                "replace",
+                "dev",
+                iface,
+                "root",
+                "netem",
+                "rate",
+                f"{TIER_STEP_CAP_KBIT}kbit",
+                "limit",
+                "30",
+                timeout=30.0,
+            )
+            assert applied.returncode == 0, f"{side}: {applied.stderr}"
+        capped_ns = time.time_ns()
+
+        tier: float | None = None
+        deadline = time.monotonic() + TIER_CAP_DEADLINE_S
+        while time.monotonic() < deadline:
+            tier = _latest_telemetry_tier(stack.run_dir, capped_ns)
+            if tier is not None and tier < 10.0:
+                break
+            time.sleep(1.0)
+        assert tier is not None and tier < 10.0, (
+            f"telemetry tier stayed at {tier} Hz for {TIER_CAP_DEADLINE_S:.0f} s at a "
+            f"{TIER_STEP_CAP_KBIT} kbit/s cap"
+        )
+
+        reports = 0
+        # Reports share the UDP path with science retransmissions, which take
+        # a few seconds to drain after the governor cuts the science rate, so
+        # give the queue a moment and retry instead of judging one window.
+        for _ in range(3):
+            time.sleep(6.0)
+            reports = max(reports, _count_topic_messages(stack.env, REPORT_TOPIC, seconds=6))
+            if reports:
+                break
+        assert reports >= 1, (
+            f"no receiver report arrived in 6 s at the {TIER_STEP_CAP_KBIT} kbit/s cap, so "
+            "the tier step cannot be attributed to a live link"
+        )
+    finally:
+        for side, iface in ifaces.items():
+            stack.exec(side, "tc", "qdisc", "del", "dev", iface, "root", timeout=30.0)
+
+    cleared_ns = time.time_ns()
+    recovered: float | None = None
+    deadline = time.monotonic() + TIER_RECOVERY_DEADLINE_S
+    while time.monotonic() < deadline:
+        recovered = _latest_telemetry_tier(stack.run_dir, cleared_ns)
+        if recovered == 10.0:
+            break
+        time.sleep(1.0)
+    assert recovered == 10.0, (
+        f"telemetry tier stayed at {recovered} Hz for {TIER_RECOVERY_DEADLINE_S:.0f} s "
+        "after the cap was removed"
+    )
