@@ -1,0 +1,86 @@
+# Relaxed gates for the hosted-runner smoke path (PRD section 14, "CI at ship
+# time"). The hosted integration-smoke job runs three quick-sweep cells on the
+# tuned profile and the bypass check, then evaluates this file with
+#   uv run rover-link gate results/ci_smoke --gates configs/gates/ci_smoke.yaml
+#
+# These gates answer one question: is the measurement path alive? Shared GitHub
+# runners are noisy, throttled and sometimes have a kernel without `sch_netem`,
+# so every bound is much looser than `phase1.yaml`, and video/telemetry are
+# checked for liveness rather than for the published targets. A failure here
+# means the stack, the impairment or the metric pipeline is broken; a
+# performance regression is still caught by the published gates on the Mac.
+# The cells are c00_clean_d50, c03_l20_d100_r2000 and c04_l5_d100_r800 (all
+# tuned) from `configs/sweeps/quick.yaml`; the bypass check writes bypass.json
+# into the same directory. Gate semantics are documented in phase1.yaml.
+
+agg: median
+gates:
+  - id: S1
+    title: clean teleop latency is plausible (relaxed G1)
+    checks:
+      - condition: c00_clean_d50
+        profile: tuned
+        column: teleop_p50_ms
+        op: between
+        value: [30, 200]
+
+  - id: S2
+    title: RTT reflects the configured delay (relaxed G2)
+    checks:
+      - condition: c00_clean_d50
+        profile: tuned
+        column: rtt_p50_ms
+        op: between
+        value: [40, 180]
+
+  - id: S3
+    title: teleop and telemetry survive 20% loss (relaxed G3/G4)
+    checks:
+      - condition: c03_l20_d100_r2000
+        profile: tuned
+        column: teleop_p95_ms
+        op: "<="
+        value: 1200
+      - condition: c03_l20_d100_r2000
+        profile: tuned
+        column: telemetry_delivery
+        op: ">="
+        value: 0.5
+
+  - id: S4
+    title: video keeps producing displayable frames under the cap (relaxed G5)
+    checks:
+      - condition: c04_l5_d100_r800
+        profile: tuned
+        column: video_stall_pct
+        op: "<="
+        value: 50
+
+  - id: S5
+    title: every condition read back
+    checks:
+      - scope: every_row
+        column: readback_ok
+        op: "=="
+        value: true
+
+  - id: S6
+    title: every bag closed and populated
+    checks:
+      - scope: every_row
+        column: bag_ok
+        op: "=="
+        value: true
+
+  - id: S7
+    title: bypass and failsafe check (relaxed G9)
+    bypass:
+      blackout_delivered:
+        op: "=="
+        value: 0
+      failsafe_ms:
+        op: "<="
+        value: 800
+      rearm_ms:
+        op: "<="
+        value: 5000
