@@ -7,8 +7,11 @@
 # result with `op`/`value`. `scope: every_row` applies the comparison to every
 # selected row instead of the aggregate. `other_profile` compares the subject
 # aggregate against the same condition and column for another profile. A NaN
-# anywhere in the data a check uses fails that check. Gate G9 reads
-# bypass.json (decision K28); a missing file fails it.
+# anywhere in the data a check uses fails that check, except for a
+# lower-is-better comparison whose other profile is undeliverable (delivery
+# below 0.05 for the same rows): that profile counts as worse than any finite
+# value (decision K46) and the line says so. Gate G9 reads bypass.json
+# (decision K28); a missing file fails it.
 
 agg: median
 gates:

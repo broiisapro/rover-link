@@ -266,3 +266,126 @@ def test_main_returns_one_and_prints_fail(tmp_path: Path, capsys: pytest.Capture
     assert code == 1
     assert any(line.startswith("FAIL G5 ") for line in out)
     assert out[-1] == "GATES: 8/9 PASSED"
+
+
+def test_undeliverable_baseline_counts_as_worse(tmp_path: Path) -> None:
+    """A baseline too lossy to sample latency loses the comparison (K46)."""
+    rows = base_rows()
+    baseline = get_row(rows, "c03_l20_d100_r2000", "baseline")
+    baseline["teleop_p95_ms"] = float("nan")
+    baseline["teleop_delivery"] = 0.01
+    directory = write_tree(tmp_path, rows, bypass=DEFAULT_BYPASS)
+
+    code, lines = gates.evaluate(PHASE1, directory)
+
+    assert code == 0
+    assert lines[-1] == "GATES: 9/9 PASSED"
+    g3 = next(line for line in lines if line.startswith("PASS G3 "))
+    assert "undeliverable: delivery 0.010" in g3
+
+
+def test_nan_on_gated_side_still_fails(tmp_path: Path) -> None:
+    rows = base_rows()
+    tuned = get_row(rows, "c03_l20_d100_r2000", "tuned")
+    tuned["teleop_p95_ms"] = float("nan")
+    tuned["teleop_delivery"] = 0.9
+    baseline = get_row(rows, "c03_l20_d100_r2000", "baseline")
+    baseline["teleop_p95_ms"] = float("nan")
+    baseline["teleop_delivery"] = 0.01
+    directory = write_tree(tmp_path, rows, bypass=DEFAULT_BYPASS)
+
+    code, lines = gates.evaluate(PHASE1, directory)
+
+    assert code == 1
+    assert lines[-1] == "GATES: 8/9 PASSED"
+    assert any(line.startswith("FAIL G3 ") for line in lines)
+
+
+def test_nan_on_gated_side_reports_its_side() -> None:
+    rows = [
+        {
+            "condition_id": "c",
+            "profile": "tuned",
+            "rep": 1,
+            "teleop_p95_ms": float("nan"),
+            "teleop_delivery": 0.9,
+        },
+        {
+            "condition_id": "c",
+            "profile": "baseline",
+            "rep": 1,
+            "teleop_p95_ms": float("nan"),
+            "teleop_delivery": 0.01,
+        },
+    ]
+    check = {
+        "condition": "c",
+        "profile": "tuned",
+        "column": "teleop_p95_ms",
+        "op": "<",
+        "other_profile": "baseline",
+    }
+
+    ok, detail = gates.evaluate_check(check, rows, "median")
+
+    assert not ok
+    assert "NaN on the gated side" in detail
+
+
+def test_nan_comparator_with_delivery_above_threshold_fails(tmp_path: Path) -> None:
+    rows = base_rows()
+    baseline = get_row(rows, "c03_l20_d100_r2000", "baseline")
+    baseline["teleop_p95_ms"] = float("nan")
+    baseline["teleop_delivery"] = 0.9
+    directory = write_tree(tmp_path, rows, bypass=DEFAULT_BYPASS)
+
+    code, lines = gates.evaluate(PHASE1, directory)
+
+    assert code == 1
+    assert lines[-1] == "GATES: 8/9 PASSED"
+    g3 = next(line for line in lines if line.startswith("FAIL G3 "))
+    assert "NaN on profile=baseline" in g3
+
+
+def test_undeliverable_rule_fails_closed_without_a_delivery_mapping(tmp_path: Path) -> None:
+    rows = base_rows()
+    get_row(rows, "c04_l5_d100_r800", "baseline")["video_stall_pct"] = float("nan")
+    directory = write_tree(tmp_path, rows, bypass=DEFAULT_BYPASS)
+
+    code, lines = gates.evaluate(PHASE1, directory)
+
+    assert code == 1
+    assert lines[-1] == "GATES: 8/9 PASSED"
+    g5 = next(line for line in lines if line.startswith("FAIL G5 "))
+    assert "NaN on profile=baseline" in g5
+
+
+def test_undeliverable_rule_needs_a_lower_is_better_comparison() -> None:
+    rows = [
+        {
+            "condition_id": "c",
+            "profile": "tuned",
+            "rep": 1,
+            "teleop_p95_ms": 100.0,
+            "teleop_delivery": 1.0,
+        },
+        {
+            "condition_id": "c",
+            "profile": "baseline",
+            "rep": 1,
+            "teleop_p95_ms": float("nan"),
+            "teleop_delivery": 0.0,
+        },
+    ]
+    check = {
+        "condition": "c",
+        "profile": "tuned",
+        "column": "teleop_p95_ms",
+        "op": ">",
+        "other_profile": "baseline",
+    }
+
+    ok, detail = gates.evaluate_check(check, rows, "median")
+
+    assert not ok
+    assert "NaN on profile=baseline" in detail
