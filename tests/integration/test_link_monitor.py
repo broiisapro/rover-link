@@ -39,10 +39,12 @@ EXPECTED_QUALITY_HZ = 2.0
 
 # The fixed-priority allocator leaves telemetry 15 kbit/s after 55 kbit/s of
 # higher reserves, so only a capacity below 70 kbit/s thins the tier (K45).
-# Measured on the tuned stack: a 60 kbit/s cap settles near 35 kbit/s, steps
-# the tier to 2 Hz and still delivers receiver reports at about 0.7 Hz;
-# 40 kbit/s and below also step the tier but black the reports out entirely.
-TIER_STEP_CAP_KBIT = 60
+# Measured on the tuned stack over three 15 s samples per cap: 70 kbit/s
+# settles the capacity at 46-53 kbit/s, steps the tier to 2 Hz and delivers
+# 22-23 receiver reports per 12 s; 60 kbit/s is at the edge and can carry no
+# reports at all for tens of seconds under host load; 40 kbit/s and below
+# black the reports out.
+TIER_STEP_CAP_KBIT = 70
 TIER_CAP_DEADLINE_S = 70.0
 TIER_RECOVERY_DEADLINE_S = 40.0
 
