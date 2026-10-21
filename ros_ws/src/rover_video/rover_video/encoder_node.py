@@ -32,10 +32,9 @@ BITRATE_TOPIC = "/rl/video/bitrate_cmd"
 # produces at 15 fps, so each tick normally finds 0 or 1 access units.
 DRAIN_PERIOD_S = 1.0 / 60.0
 
-# The measured natural rate of the synthetic ball pattern stays below both
-# the 2000 and the 400 kbit/s targets, so a bitrate command cannot be seen in
-# the stack's byte rate. The encoder property change itself is verified by
-# test_encoder.py::test_bitrate_change_applied_live on a high-entropy pattern.
+# The SMPTE source at 16 px/frame fills every target in [150, 2500] kbit/s
+# within 3 % (measured), so a bitrate command is visible in the stack's byte
+# rate and the ABR has real range to work with.
 
 
 def build_video_frame(
