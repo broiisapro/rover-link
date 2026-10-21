@@ -1,0 +1,43 @@
+# Rover Link demo storyline (FR-1.21). One tuned stack, four scripted phases:
+# clean link -> 20% loss at 100 ms -> 500 kbit/s cap with 5% loss -> recovery.
+# `rover-link demo --duration 60 --rrd results/demo.rrd` plays it, saves the
+# dashboard recording and prints each phase as it starts.
+#
+# The phase durations are given for the default 60 s storyline and are scaled
+# proportionally when `--duration` asks for a different total, so the demo can
+# be shortened for a quick check without editing this file. There is no
+# warm-up window: the demo measures nothing, so every phase is in force for
+# its whole duration.
+#
+# Schema:
+#   duration_s:  total storyline length in seconds (the sum of the phases)
+#   rerun_mode:  save | both (a demo always records; `make demo-live` sets
+#                RL_RERUN_MODE=both in the environment to stream as well)
+#   profiles:    the demo always runs the tuned stack
+#   phases:      {id, seconds, loss_pct, delay_ms, jitter_ms, rate_kbit}
+#
+# The rate cap is 500 kbit/s, well below the 2000 kbit/s the baseline profile
+# pins; the congestion it creates is the pressure that makes the adaptive
+# bitrate controller step down.
+duration_s: 60
+rerun_mode: "save"
+profiles:
+  - tuned
+phases:
+  - id: clean
+    seconds: 10
+    loss_pct: 0
+    delay_ms: 50
+  - id: loss
+    seconds: 20
+    loss_pct: 20
+    delay_ms: 100
+  - id: capped
+    seconds: 20
+    loss_pct: 5
+    delay_ms: 100
+    rate_kbit: 500
+  - id: recovery
+    seconds: 10
+    loss_pct: 0
+    delay_ms: 50
