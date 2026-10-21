@@ -154,6 +154,7 @@ class GovernorNode(Node):
         )
         self._report: ReceiverReport | None = None
         self._link: LinkQuality | None = None
+        self._report_t_ns: int | None = None
 
         qos = profile_for(TopicClass.LINK, profile)
         self.create_subscription(ReceiverReport, REPORT_TOPIC, self._on_report, qos)
@@ -166,6 +167,7 @@ class GovernorNode(Node):
 
     def _on_report(self, msg: ReceiverReport) -> None:
         self._report = msg
+        self._report_t_ns = now_ns()
 
     def _on_link(self, msg: LinkQuality) -> None:
         self._link = msg
@@ -174,7 +176,11 @@ class GovernorNode(Node):
         if self._report is None or self._link is None:
             return
         stamp = now_ns()
-        self.runner.tick(self._report, self._link, stamp / 1e9, stamp)
+        # The governor ticks on a timer and reuses the last report, so it has
+        # to measure how old that report is: a silent receiver is a congestion
+        # signal (decision K44), not a reason to hold the last estimate.
+        age_s = 0.0 if self._report_t_ns is None else max(0.0, (stamp - self._report_t_ns) / 1e9)
+        self.runner.tick(self._report, self._link, stamp / 1e9, stamp, report_age_s=age_s)
 
 
 def main() -> None:

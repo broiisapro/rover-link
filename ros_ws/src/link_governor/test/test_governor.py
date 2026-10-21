@@ -156,6 +156,16 @@ def test_starved_link_pauses_science_and_drops_to_low_tier():
     assert science.calls[-1] == ("science_rate_kbps", MIN_SCIENCE_KBPS)
 
 
+def test_stale_report_tick_decays_capacity():
+    """The node's cached report expires and the tick backs off (K44)."""
+    runner, publisher, _, _, _ = _runner()
+    runner.tick(_report(2000.0), _make_link(rx_kbps=2000.0), 0.0)
+    decision = runner.tick(_report(2000.0), _make_link(rx_kbps=2000.0), 1.0, report_age_s=5.0)
+
+    assert decision.capacity_kbps == pytest.approx(1600.0)
+    assert publisher.allocations[-1][0] == pytest.approx(1600.0)
+
+
 def test_tier_hz_mapping():
     tiers = [(15.0, 10.0), (5.0, 5.0), (0.0, 2.0)]
     assert tier_hz_for(15.0, tiers) == 10.0

@@ -28,6 +28,14 @@ A report with no received throughput carries no evidence at all (the video
 stream may simply not have started), so it is ignored and the previous
 estimate is held; the link monitor's ``rx_kbps`` can raise the delivered
 floor but cannot create an update on its own.
+
+Receiver reports that stop arriving are themselves a congestion signal
+(decision K44). Once the newest report is older than ``staleness_s``, every
+update applies the multiplicative decrease for the elapsed interval instead
+of holding the last estimate or probing up. Delivered-throughput evidence
+expires with the reports that carried it, so a pre-blackout floor cannot pin
+the estimate while the link is silent; when fresh reports return they seed
+the delivered window again and normal probing resumes.
 """
 
 from __future__ import annotations
@@ -49,6 +57,7 @@ DEFAULT_DECREASE_FACTOR = 0.8
 DEFAULT_LOSS_THRESHOLD_PCT = 5.0
 DEFAULT_RTT_INFLATION_RATIO = 1.5
 DEFAULT_RTT_WINDOW_S = 10.0
+DEFAULT_STALENESS_S = 2.0
 
 
 def loss_corrected_kbps(
@@ -81,6 +90,7 @@ class CapacityConfig:
     rtt_inflation_ratio: float = DEFAULT_RTT_INFLATION_RATIO
     rtt_window_s: float = DEFAULT_RTT_WINDOW_S
     delivered_window_s: float = DEFAULT_WINDOW_S
+    staleness_s: float = DEFAULT_STALENESS_S
 
 
 def _number(section: dict, key: str, default: float) -> float:
@@ -115,6 +125,7 @@ def load_capacity_config(profile: str) -> CapacityConfig:
         "rtt_inflation_ratio",
         "rtt_window_s",
         "delivered_window_s",
+        "staleness_s",
     }
     unknown = set(raw) - known
     if unknown:
@@ -130,6 +141,7 @@ def load_capacity_config(profile: str) -> CapacityConfig:
         rtt_inflation_ratio=_number(raw, "rtt_inflation_ratio", DEFAULT_RTT_INFLATION_RATIO),
         rtt_window_s=_number(raw, "rtt_window_s", DEFAULT_RTT_WINDOW_S),
         delivered_window_s=_number(raw, "delivered_window_s", DEFAULT_WINDOW_S),
+        staleness_s=_number(raw, "staleness_s", DEFAULT_STALENESS_S),
     )
     if cfg.min_kbps <= 0 or cfg.max_kbps < cfg.min_kbps:
         raise ValueError(f"{path}: require 0 < capacity.min_kbps <= capacity.max_kbps")
@@ -141,6 +153,8 @@ def load_capacity_config(profile: str) -> CapacityConfig:
         raise ValueError(f"{path}: capacity.rtt_inflation_ratio must be above 1")
     if cfg.rtt_window_s <= 0 or cfg.delivered_window_s <= 0:
         raise ValueError(f"{path}: capacity windows must be positive")
+    if cfg.staleness_s <= 0:
+        raise ValueError(f"{path}: capacity.staleness_s must be positive")
     if not 0.0 <= cfg.loss_threshold_pct < 100.0:
         raise ValueError(f"{path}: capacity.loss_threshold_pct must be in [0, 100)")
     return cfg
@@ -161,6 +175,7 @@ class CapacityEstimator:
         loss_threshold_pct: float = DEFAULT_LOSS_THRESHOLD_PCT,
         rtt_inflation_ratio: float = DEFAULT_RTT_INFLATION_RATIO,
         rtt_window_s: float = DEFAULT_RTT_WINDOW_S,
+        staleness_s: float = DEFAULT_STALENESS_S,
     ) -> None:
         if window_s <= 0:
             raise ValueError("window_s must be positive")
@@ -168,6 +183,8 @@ class CapacityEstimator:
             raise ValueError("require 0 < min_kbps <= max_kbps")
         if rtt_window_s <= 0:
             raise ValueError("rtt_window_s must be positive")
+        if staleness_s <= 0:
+            raise ValueError("staleness_s must be positive")
         if not 0.0 < decrease_factor < 1.0:
             raise ValueError("decrease_factor must be in (0, 1)")
         if increase_kbps_per_s <= 0:
@@ -182,6 +199,7 @@ class CapacityEstimator:
         self.loss_threshold_pct = float(loss_threshold_pct)
         self.rtt_inflation_ratio = float(rtt_inflation_ratio)
         self.rtt_window_s = float(rtt_window_s)
+        self.staleness_s = float(staleness_s)
         self.capacity_kbps = self._clamp(self.initial_kbps)
         self._delivered: deque[tuple[float, float]] = deque()
         self._rtts: deque[tuple[float, float]] = deque()
@@ -200,6 +218,7 @@ class CapacityEstimator:
             loss_threshold_pct=cfg.loss_threshold_pct,
             rtt_inflation_ratio=cfg.rtt_inflation_ratio,
             rtt_window_s=cfg.rtt_window_s,
+            staleness_s=cfg.staleness_s,
         )
 
     def _clamp(self, value: float) -> float:
@@ -219,14 +238,31 @@ class CapacityEstimator:
             return 0.0
         return max(value for _, value in self._delivered)
 
-    def update(self, report, link, now_s: float) -> float:
+    def update(self, report, link, now_s: float, report_age_s: float = 0.0) -> float:
         """Fold one receiver report and link-quality sample into the estimate.
 
-        No throughput in the report means no evidence: the estimate is held.
-        Otherwise the estimate probes up, backs off on loss or RTT inflation,
-        is floored by recent delivered throughput and clamped to the profile
-        bounds. Returns the new capacity estimate.
+        ``report_age_s`` is how long ago the newest receiver report actually
+        arrived; the node passes the age of its cached report because it ticks
+        on a fixed timer regardless of arrivals. An age beyond
+        ``staleness_s`` (or a non-finite age, which is not trustworthy
+        freshness evidence) makes this a stale tick: the estimate is
+        multiplied down for the elapsed interval and the delivered evidence
+        is discarded.
+
+        A fresh report with no throughput carries no evidence: the estimate is
+        held. Otherwise the estimate probes up, backs off on loss or RTT
+        inflation, is floored by recent delivered throughput and clamped to the
+        profile bounds. Returns the new capacity estimate.
         """
+        now = float(now_s)
+        age = float(report_age_s)
+        elapsed = 0.0 if self._last_update_s is None else max(0.0, now - self._last_update_s)
+        if not math.isfinite(age) or age > self.staleness_s:
+            self._delivered.clear()
+            self.capacity_kbps = self._clamp(self.capacity_kbps * (self.decrease_factor**elapsed))
+            self._last_update_s = now
+            return self.capacity_kbps
+
         reported = [
             value
             for value in (float(report.video_rx_kbps), float(report.total_rx_kbps))
@@ -235,7 +271,6 @@ class CapacityEstimator:
         if not reported or max(reported) <= 0.0:
             return self.capacity_kbps
 
-        now = float(now_s)
         delivered_values = [max(reported)]
         link_rx = float(link.rx_kbps)
         if not math.isnan(link_rx) and link_rx > 0.0:
@@ -256,7 +291,6 @@ class CapacityEstimator:
             and rtt_ms > self.rtt_inflation_ratio * rtt_min
         )
 
-        elapsed = 0.0 if self._last_update_s is None else max(0.0, now - self._last_update_s)
         if loss_signal or rtt_signal:
             estimate = self.capacity_kbps * (self.decrease_factor**elapsed)
         else:
