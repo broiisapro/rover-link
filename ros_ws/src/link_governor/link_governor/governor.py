@@ -18,7 +18,7 @@ from rover_link_common.classes import TopicClass
 
 from link_governor.abr import DEFAULT_INITIAL_KBPS, MIN_KBPS, AbrController
 from link_governor.capacity import CapacityConfig, CapacityEstimator
-from link_governor.congestion import LossBaseline
+from link_governor.congestion import LossBaseline, RttStepDetector
 
 if TYPE_CHECKING:
     from rover_link_msgs.msg import LinkQuality, ReceiverReport
@@ -97,7 +97,15 @@ class GovernorCore:
             if capacity_cfg is not None
             else LossBaseline()
         )
-        self.abr = AbrController(start_kbps, loss_baseline=abr_baseline)
+        abr_step = (
+            RttStepDetector(
+                ratio=capacity_cfg.rtt_step_ratio,
+                hold_s=capacity_cfg.rtt_step_hold_s,
+            )
+            if capacity_cfg is not None
+            else RttStepDetector()
+        )
+        self.abr = AbrController(start_kbps, loss_baseline=abr_baseline, rtt_step=abr_step)
         self.capacity = (
             CapacityEstimator.from_config(capacity_cfg)
             if capacity_cfg is not None

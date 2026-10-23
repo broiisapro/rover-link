@@ -36,6 +36,7 @@ def test_capacity_probes_up_without_congestion():
         min_kbps=100.0,
         max_kbps=2500.0,
         increase_kbps_per_s=100.0,
+        slow_start=False,
     )
     values = [
         estimator.update(_report(total_rx_kbps=200.0), _link(), float(second))
@@ -292,6 +293,8 @@ def test_tuned_capacity_config_is_bounded_by_the_video_ceiling():
     assert cfg.loss_baseline_tau_s == pytest.approx(15.0)
     assert cfg.loss_margin_pct == pytest.approx(8.0)
     assert cfg.loss_relative_margin == pytest.approx(0.5)
+    assert cfg.rtt_step_ratio == pytest.approx(6.0)
+    assert cfg.rtt_step_hold_s == pytest.approx(2.0)
 
 
 def test_capacity_slow_start_reaches_the_ceiling_quickly():
@@ -307,3 +310,33 @@ def test_capacity_slow_start_reaches_the_ceiling_quickly():
         for second in range(4)
     ]
     assert values == [500.0, 1000.0, 2000.0, 2500.0]
+
+
+def test_delay_step_rebases_instead_of_backing_off():
+    """Applying netem raises the path delay; that is not a queue (K51)."""
+    estimator = CapacityEstimator(
+        initial_kbps=100.0,
+        min_kbps=10.0,
+        max_kbps=2500.0,
+        increase_kbps_per_s=100.0,
+        rtt_step_ratio=6.0,
+        rtt_step_hold_s=2.0,
+    )
+    for second in range(5):
+        estimator.update(
+            _report(total_rx_kbps=80.0, frame_loss_pct=10.0),
+            _link(rtt_p50_ms=1.0),
+            float(second),
+        )
+    before = estimator.capacity_kbps
+    values = [
+        estimator.update(
+            _report(total_rx_kbps=80.0, frame_loss_pct=10.0),
+            _link(rtt_p50_ms=200.0),
+            float(second),
+        )
+        for second in range(5, 15)
+    ]
+    # The delay step is re-based, so the estimate never treats it as a queue.
+    assert min(values) >= before
+    assert values[-1] > before

@@ -90,3 +90,11 @@ capacity:
   loss_baseline_tau_s: 15.0
   loss_margin_pct: 8.0
   loss_relative_margin: 0.5
+  # A netem condition is applied to a stack that was already running on a
+  # clean link, so the first post-apply RTT is a step in the path's own delay.
+  # When the RTT stays above rtt_step_ratio times its rolling minimum for
+  # rtt_step_hold_s, the governor re-bases the RTT window and the loss
+  # baseline instead of backing off as if a queue had built. A queue that
+  # builds gradually keeps the rolling minimum close and does not trip it.
+  rtt_step_ratio: 6.0
+  rtt_step_hold_s: 2.0

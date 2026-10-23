@@ -3,7 +3,7 @@
 import math
 
 import pytest
-from link_governor.congestion import LossBaseline, packet_loss_pct
+from link_governor.congestion import LossBaseline, RttStepDetector, packet_loss_pct
 
 
 def _frame_loss(packet_loss_pct: float, fragments: int) -> float:
@@ -68,3 +68,28 @@ def test_baseline_ignores_nan():
     baseline.observe(float("nan"), 0.0, congested=False)
     assert baseline.loss_pct is None
     assert not baseline.is_above(float("nan"))
+
+
+def test_rtt_step_detector_fires_once_after_the_hold():
+    detector = RttStepDetector(ratio=6.0, hold_s=2.0)
+    assert not detector.update(200.0, 1.0, 0.0)
+    assert not detector.update(200.0, 1.0, 1.0)
+    assert detector.update(200.0, 1.0, 2.0)
+    # Only the transition is reported; the new level is not a step again.
+    assert not detector.update(200.0, 1.0, 3.0)
+
+
+def test_rtt_step_detector_ignores_a_transient_and_a_gradual_rise():
+    detector = RttStepDetector(ratio=6.0, hold_s=2.0)
+    assert not detector.update(200.0, 1.0, 0.0)
+    assert not detector.update(1.5, 1.0, 1.0)  # back to normal before the hold
+    assert not detector.update(200.0, 1.0, 2.0)
+    assert not detector.update(200.0, 1.0, 3.0)
+    assert detector.update(200.0, 1.0, 4.0)
+
+    # A queue that grows 15 % per second reaches only 4.05x its 10 s minimum.
+    gradual = RttStepDetector(ratio=6.0, hold_s=2.0)
+    for second in range(60):
+        rtt = 50.0 * 1.15**second
+        rtt_min = 50.0 * 1.15 ** max(0, second - 10)
+        assert not gradual.update(rtt, rtt_min, float(second))

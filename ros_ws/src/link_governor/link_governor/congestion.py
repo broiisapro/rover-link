@@ -29,6 +29,9 @@ DEFAULT_TAU_S = 15.0
 DEFAULT_MARGIN_PCT = 8.0
 DEFAULT_RELATIVE_MARGIN = 0.5
 
+DEFAULT_RTT_STEP_RATIO = 6.0
+DEFAULT_RTT_STEP_HOLD_S = 2.0
+
 
 def packet_loss_pct(
     frame_loss_pct: float,
@@ -137,3 +140,53 @@ class LossBaseline:
         elapsed = max(0.0, min(now - last, 60.0))
         alpha = 1.0 - math.exp(-elapsed / self.tau_s)
         self.loss_pct += (value - self.loss_pct) * alpha
+
+    def reset(self) -> None:
+        """Forget the baseline so the next sample seeds it again."""
+        self.loss_pct = None
+        self._last_s = None
+
+
+class RttStepDetector:
+    """Detect that the path's own delay changed, rather than a queue.
+
+    ``tc netem`` conditions are applied to a stack that has already been
+    running on a clean link, so the first post-apply RTT sample is a step of
+    one or two orders of magnitude. A rolling minimum calls that "inflation"
+    for a full window even though the path itself changed and no queue was
+    built. This detector waits for the step to persist for ``hold_s`` and then
+    reports a link change, so the caller can re-base its RTT window and its
+    loss baseline. A queue that builds gradually keeps the rolling minimum
+    close to the current RTT and does not reach ``ratio`` times it.
+    """
+
+    def __init__(
+        self,
+        ratio: float = DEFAULT_RTT_STEP_RATIO,
+        hold_s: float = DEFAULT_RTT_STEP_HOLD_S,
+    ) -> None:
+        if ratio <= 1.0:
+            raise ValueError("ratio must be above 1")
+        if hold_s < 0:
+            raise ValueError("hold_s must not be negative")
+        self.ratio = float(ratio)
+        self.hold_s = float(hold_s)
+        self._since_s: float | None = None
+
+    def pending(self) -> bool:
+        """True while a possible delay step is being confirmed."""
+        return self._since_s is not None
+
+    def update(self, rtt_ms: float, rtt_min: float | None, now_s: float) -> bool:
+        """Return True once, when the step has persisted for ``hold_s``."""
+        if rtt_min is None or not math.isfinite(rtt_ms) or rtt_ms <= self.ratio * rtt_min:
+            self._since_s = None
+            return False
+        now = float(now_s)
+        if self._since_s is None:
+            self._since_s = now
+            return False
+        if now - self._since_s < self.hold_s:
+            return False
+        self._since_s = None
+        return True

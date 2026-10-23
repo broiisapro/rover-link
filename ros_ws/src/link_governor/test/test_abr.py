@@ -90,7 +90,7 @@ def test_rate_limit_one_change_per_second():
 
 
 def test_hold_after_decrease():
-    controller = AbrController()
+    controller = AbrController(slow_start=False)
     assert controller.step(_report(), _link(rtt_p50_ms=50.0), 2500.0, 0.0) is None
     assert controller.step(_report(), _link(rtt_p50_ms=100.0), 2500.0, 1.0) == 1700
     assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 2.0) is None
@@ -136,9 +136,9 @@ def test_slow_start_probes_without_receiver_evidence():
 
 def test_slow_start_ends_on_the_first_congestion_signal():
     controller = AbrController(initial_kbps=500)
-    assert controller.step(_report(), _link(), 2500.0, 0.0) == 900
-    # A loss rise above the (zero) baseline ends the slow start and cuts.
-    assert controller.step(_report(loss_pct=40.0), _link(), 2500.0, 1.0) == 765
+    assert controller.step(_report(video_rx_kbps=500.0), _link(), 2500.0, 0.0) == 900
+    # A loss rise above the seeded baseline ends the slow start and cuts.
+    assert controller.step(_report(loss_pct=40.0, video_rx_kbps=200.0), _link(), 2500.0, 1.0) == 765
     # After the cut the FR-1.12 gate applies: no evidence, no increase.
     assert controller.step(_report(), _link(), 2500.0, 5.0) is None
 
@@ -153,9 +153,10 @@ def test_loopback_jitter_is_not_congestion():
     assert (
         controller.step(_report(video_rx_kbps=2400.0), _link(rtt_p50_ms=11.8), 2500.0, 1.0) == 2500
     )
-    # A real queue on a 100 ms path still cuts.
-    assert controller.step(_report(), _link(rtt_p50_ms=100.0), 2500.0, 2.0) == 2125
-    assert controller.step(_report(), _link(rtt_p50_ms=200.0), 2500.0, 5.0) == 1806
+    # The queue case on a 50 ms path is covered by
+    # test_rtt_inflation_still_cuts; a 1 -> 100 ms jump here is a delay step
+    # and the detector waits for it to settle instead of cutting.
+    assert controller.step(_report(), _link(rtt_p50_ms=100.0), 2500.0, 2.0) is None
 
 
 def test_delay_step_does_not_cut():
@@ -163,12 +164,16 @@ def test_delay_step_does_not_cut():
     controller = AbrController(initial_kbps=2000)
     for second in range(5):
         assert (
-            controller.step(_report(video_rx_kbps=2000.0), _link(rtt_p50_ms=1.0), 2000.0, float(second))
+            controller.step(
+                _report(video_rx_kbps=2000.0), _link(rtt_p50_ms=1.0), 2000.0, float(second)
+            )
             is None
         )
     for second in range(5, 12):
         assert (
-            controller.step(_report(video_rx_kbps=2000.0), _link(rtt_p50_ms=200.0), 2000.0, float(second))
+            controller.step(
+                _report(video_rx_kbps=2000.0), _link(rtt_p50_ms=200.0), 2000.0, float(second)
+            )
             is None
         )
     assert controller.current_kbps == 2000

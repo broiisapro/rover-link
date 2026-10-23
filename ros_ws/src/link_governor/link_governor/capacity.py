@@ -54,7 +54,7 @@ from dataclasses import dataclass
 import yaml
 from rover_link_common.paths import config_dir
 
-from link_governor.congestion import LossBaseline, packet_loss_pct
+from link_governor.congestion import LossBaseline, RttStepDetector, packet_loss_pct
 
 DEFAULT_WINDOW_S = 5.0
 DEFAULT_INITIAL_KBPS = 2000.0
@@ -71,6 +71,8 @@ DEFAULT_STALENESS_S = 2.0
 DEFAULT_LOSS_BASELINE_TAU_S = 15.0
 DEFAULT_LOSS_MARGIN_PCT = 8.0
 DEFAULT_LOSS_RELATIVE_MARGIN = 0.5
+DEFAULT_RTT_STEP_RATIO = 6.0
+DEFAULT_RTT_STEP_HOLD_S = 2.0
 
 
 def loss_corrected_kbps(
@@ -108,6 +110,8 @@ class CapacityConfig:
     loss_baseline_tau_s: float = DEFAULT_LOSS_BASELINE_TAU_S
     loss_margin_pct: float = DEFAULT_LOSS_MARGIN_PCT
     loss_relative_margin: float = DEFAULT_LOSS_RELATIVE_MARGIN
+    rtt_step_ratio: float = DEFAULT_RTT_STEP_RATIO
+    rtt_step_hold_s: float = DEFAULT_RTT_STEP_HOLD_S
 
 
 def _number(section: dict, key: str, default: float) -> float:
@@ -147,6 +151,8 @@ def load_capacity_config(profile: str) -> CapacityConfig:
         "loss_baseline_tau_s",
         "loss_margin_pct",
         "loss_relative_margin",
+        "rtt_step_ratio",
+        "rtt_step_hold_s",
     }
     unknown = set(raw) - known
     if unknown:
@@ -167,6 +173,8 @@ def load_capacity_config(profile: str) -> CapacityConfig:
         loss_baseline_tau_s=_number(raw, "loss_baseline_tau_s", DEFAULT_LOSS_BASELINE_TAU_S),
         loss_margin_pct=_number(raw, "loss_margin_pct", DEFAULT_LOSS_MARGIN_PCT),
         loss_relative_margin=_number(raw, "loss_relative_margin", DEFAULT_LOSS_RELATIVE_MARGIN),
+        rtt_step_ratio=_number(raw, "rtt_step_ratio", DEFAULT_RTT_STEP_RATIO),
+        rtt_step_hold_s=_number(raw, "rtt_step_hold_s", DEFAULT_RTT_STEP_HOLD_S),
     )
     if cfg.min_kbps <= 0 or cfg.max_kbps < cfg.min_kbps:
         raise ValueError(f"{path}: require 0 < capacity.min_kbps <= capacity.max_kbps")
@@ -188,6 +196,10 @@ def load_capacity_config(profile: str) -> CapacityConfig:
         raise ValueError(f"{path}: capacity.loss_baseline_tau_s must be positive")
     if cfg.loss_margin_pct < 0 or cfg.loss_relative_margin < 0:
         raise ValueError(f"{path}: capacity.loss margins must not be negative")
+    if cfg.rtt_step_ratio <= 1.0:
+        raise ValueError(f"{path}: capacity.rtt_step_ratio must be above 1")
+    if cfg.rtt_step_hold_s < 0:
+        raise ValueError(f"{path}: capacity.rtt_step_hold_s must not be negative")
     return cfg
 
 
@@ -212,6 +224,8 @@ class CapacityEstimator:
         loss_baseline_tau_s: float = DEFAULT_LOSS_BASELINE_TAU_S,
         loss_margin_pct: float = DEFAULT_LOSS_MARGIN_PCT,
         loss_relative_margin: float = DEFAULT_LOSS_RELATIVE_MARGIN,
+        rtt_step_ratio: float = DEFAULT_RTT_STEP_RATIO,
+        rtt_step_hold_s: float = DEFAULT_RTT_STEP_HOLD_S,
     ) -> None:
         if window_s <= 0:
             raise ValueError("window_s must be positive")
@@ -246,6 +260,7 @@ class CapacityEstimator:
             relative_margin=loss_relative_margin,
             minimum_pct=loss_threshold_pct,
         )
+        self.rtt_step = RttStepDetector(ratio=rtt_step_ratio, hold_s=rtt_step_hold_s)
         self.capacity_kbps = self._clamp(self.initial_kbps)
         self._delivered: deque[tuple[float, float]] = deque()
         self._rtts: deque[tuple[float, float]] = deque()
@@ -269,6 +284,8 @@ class CapacityEstimator:
             loss_baseline_tau_s=cfg.loss_baseline_tau_s,
             loss_margin_pct=cfg.loss_margin_pct,
             loss_relative_margin=cfg.loss_relative_margin,
+            rtt_step_ratio=cfg.rtt_step_ratio,
+            rtt_step_hold_s=cfg.rtt_step_hold_s,
         )
 
     def _clamp(self, value: float) -> float:
@@ -317,12 +334,6 @@ class CapacityEstimator:
 
         rtt_ms = float(link.rtt_p50_ms)
         rtt_min = self._record_rtt(rtt_ms, now)
-        rtt_signal = (
-            rtt_min is not None
-            and not math.isnan(rtt_ms)
-            and rtt_ms > self.rtt_inflation_ratio * rtt_min
-        )
-
         reported = [
             value
             for value in (float(report.video_rx_kbps), float(report.total_rx_kbps))
@@ -332,10 +343,33 @@ class CapacityEstimator:
         has_throughput = throughput > 0.0
         # Frame loss is converted to its packet-loss equivalent first, so the
         # signal does not move when the encoder's frame size changes (K51).
+        packet_loss = packet_loss_pct(float(report.frame_loss_pct), throughput)
+
+        # A netem condition is applied to a stack that was already running on
+        # a clean link, so the first post-apply RTT is a step in the path's
+        # own delay, not a queue. Re-base the window and the loss baseline
+        # instead of backing off for a full rolling-minimum window.
+        if self.rtt_step.update(rtt_ms, rtt_min, now):
+            self._rtts.clear()
+            if math.isfinite(rtt_ms) and rtt_ms > 0.0:
+                self._rtts.append((now, rtt_ms))
+                rtt_min = rtt_ms
+            else:
+                rtt_min = None
+            self.loss_baseline.reset()
+
         # The baseline is judged before this sample is folded in, and it is
         # frozen while the RTT is inflated: that loss came from our own queue.
-        packet_loss = packet_loss_pct(float(report.frame_loss_pct), throughput)
-        loss_signal = self.loss_baseline.is_above(packet_loss)
+        # A possible delay step suppresses both signals until it is confirmed,
+        # so the first post-apply tick cannot cut before the re-base.
+        step_pending = self.rtt_step.pending()
+        loss_signal = not step_pending and self.loss_baseline.is_above(packet_loss)
+        rtt_signal = (
+            not step_pending
+            and rtt_min is not None
+            and not math.isnan(rtt_ms)
+            and rtt_ms > self.rtt_inflation_ratio * rtt_min
+        )
         if has_throughput:
             self.loss_baseline.observe(packet_loss, now, congested=rtt_signal)
 
