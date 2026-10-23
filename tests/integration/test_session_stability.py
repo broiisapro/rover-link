@@ -1,0 +1,193 @@
+"""Router session stability on a loaded lossy link (Epic 06, issue #141).
+
+The tuned profile splits the radio link into a reliable TCP link and a
+best-effort UDP link. Both share the netem queue, so a saturating video flow
+can hold a reliable science sample in the Zenoh link queue for longer than
+the transport's ``wait_before_close`` budget. The stock router value of 5 s
+then closed the transport, and every class lost data until the reconnect
+finished. That is the wave-04 regression this test guards: with the real
+video source, 20 % loss and a 2000 kbit/s cap for 60 s, neither router may
+report ``session_lost``, telemetry has to keep at least 75 % of its samples,
+and the 500 ms heartbeat watchdog must not trip.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+from rover_link_harness import conditions, metrics
+
+pytestmark = pytest.mark.docker
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+COMPOSE_BASE = [
+    "docker",
+    "compose",
+    "--project-directory",
+    str(REPO_ROOT),
+    "-f",
+    str(REPO_ROOT / "docker" / "compose.yaml"),
+]
+
+LOSS_PCT = 20.0
+DELAY_MS = 100
+RATE_KBIT = 2000
+WARMUP_S = 5.0
+WINDOW_S = 60.0
+GRACE_S = 2.0 + 2.0 * DELAY_MS / 1000.0
+TELEMETRY_MIN = 0.75
+MIN_VIDEO_FRAMES = 30
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    records: list[dict] = []
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return records
+
+
+def _compose(env: dict[str, str], *args: str, timeout: float = 300.0):
+    return subprocess.run(
+        COMPOSE_BASE + list(args),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _exec(env: dict[str, str], side: str, *argv: str, timeout: float = 120.0):
+    return _compose(env, "exec", "-T", side, *argv, timeout=timeout)
+
+
+def _make_env() -> tuple[dict[str, str], Path]:
+    run_name = f"it-session-{uuid.uuid4().hex[:8]}"
+    run_dir = REPO_ROOT / "runs" / run_name
+    run_dir.mkdir(parents=True)
+    (run_dir / "rover").mkdir()
+    (run_dir / "base").mkdir()
+    env = dict(os.environ)
+    env.update(
+        COMPOSE_PROJECT_NAME=f"rl-it-session-{random.randrange(0, 1 << 32):08x}",
+        RL_IMAGE=env.get("RL_IMAGE", "rover-link:dev"),
+        RL_PROFILE="tuned",
+        RL_RUN_DIR=f"/runs/{run_name}",
+        RL_RERUN_MODE="off",
+    )
+    return env, run_dir
+
+
+def _wait_for_ready(env: dict[str, str], timeout_s: float = 120.0) -> None:
+    for side in ("rover", "base"):
+        deadline = time.monotonic() + timeout_s
+        result = None
+        while time.monotonic() < deadline:
+            result = _exec(env, side, "/opt/rl/ready.sh", timeout=60.0)
+            # Zenoh 1.8 occasionally raises while closing the probe session
+            # after printing READY; the topics are ready, so accept that race.
+            if result.returncode == 0 or result.stdout.startswith("READY:"):
+                break
+            time.sleep(1.0)
+        else:
+            detail = "" if result is None else f"\n{result.stdout}\n{result.stderr}"
+            raise AssertionError(f"{side} not ready after {timeout_s:.0f} s{detail}")
+
+
+def _window(records: list[dict], t_lo_ns: int, t_hi_ns: int, key: str = "t_sent_ns") -> list[dict]:
+    return [record for record in records if t_lo_ns <= int(record[key]) <= t_hi_ns]
+
+
+def _session_losses(run_dir: Path) -> list[dict]:
+    losses: list[dict] = []
+    for side in ("rover", "base"):
+        for record in _read_jsonl(run_dir / side / "zenoh_events.jsonl"):
+            if record.get("event") == "session_lost":
+                losses.append({"side": side, **record})
+    return losses
+
+
+@pytest.mark.docker
+def test_tuned_session_survives_loaded_lossy_link():
+    env, host_run_dir = _make_env()
+    losses: list[dict] = []
+    t_apply_ns = t_lo_ns = t_hi_ns = 0
+    try:
+        up = _compose(env, "up", "-d", timeout=600.0)
+        assert up.returncode == 0, f"compose up failed:\n{up.stdout}\n{up.stderr}"
+        _wait_for_ready(env)
+
+        t_apply_ns = time.time_ns()
+        code = conditions.main(
+            action="apply",
+            repo_root=REPO_ROOT,
+            env=env,
+            loss=LOSS_PCT,
+            delay=DELAY_MS,
+            jitter=0,
+            rate=RATE_KBIT,
+        )
+        assert code == 0, "could not apply the lossy capped condition"
+
+        time.sleep(WARMUP_S)
+        t_lo_ns = time.time_ns()
+        time.sleep(WINDOW_S)
+        t_hi_ns = time.time_ns()
+        time.sleep(GRACE_S)
+        losses = _session_losses(host_run_dir)
+    finally:
+        try:
+            conditions.main(action="clear", repo_root=REPO_ROOT, env=env)
+        except Exception:
+            pass
+        _compose(env, "down", "-v", "--remove-orphans", timeout=300.0)
+
+    telemetry_tx = _read_jsonl(host_run_dir / "rover" / "telemetry_tx.jsonl")
+    telemetry_rx = _read_jsonl(host_run_dir / "base" / "telemetry_rx.jsonl")
+    video_rx = _window(
+        _read_jsonl(host_run_dir / "base" / "video_rx.jsonl"), t_lo_ns, t_hi_ns, "t_recv_ns"
+    )
+    estop = _read_jsonl(host_run_dir / "rover" / "estop_events.jsonl")
+
+    sent = _window(telemetry_tx, t_lo_ns, t_hi_ns)
+    delivered = metrics.delivery_ratio(telemetry_tx, telemetry_rx, t_lo_ns, t_hi_ns)
+    failsafes = [
+        record
+        for record in estop
+        if record.get("event") == "failsafe_engaged" and record["t_ns"] >= t_apply_ns
+    ]
+    in_window_losses = [record for record in losses if record["t_ns"] >= t_apply_ns]
+
+    print(
+        f"session stability: telemetry {len(sent)} sent, delivery {delivered:.3f}, "
+        f"video frames {len(video_rx)}, session_lost {len(losses)}, failsafe {len(failsafes)}"
+    )
+
+    assert not in_window_losses, (
+        "the tuned router dropped its session under "
+        f"{LOSS_PCT:.0f} % loss and {RATE_KBIT} kbit/s: {in_window_losses}"
+    )
+    assert len(video_rx) >= MIN_VIDEO_FRAMES, (
+        f"only {len(video_rx)} video frames crossed the radio in {WINDOW_S:.0f} s; "
+        "the session was not under the intended video load"
+    )
+    assert len(sent) > 0, "the rover published no telemetry during the window"
+    assert delivered >= TELEMETRY_MIN, (
+        f"telemetry delivery {delivered:.3f} is below {TELEMETRY_MIN} over {WINDOW_S:.0f} s"
+    )
+    assert not failsafes, f"the heartbeat watchdog tripped: {failsafes}"
