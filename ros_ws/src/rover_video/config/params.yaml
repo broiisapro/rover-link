@@ -1,5 +1,12 @@
 /**:
   ros__parameters:
+    # Pre-command startup bitrate. The governor publishes the authoritative
+    # target within its first tick (2000 kbit/s on baseline, the conservative
+    # 500 kbit/s start on tuned, then its measured budget), so this value only
+    # covers the few hundred milliseconds before that command arrives. 500
+    # keeps the tuned stream from opening at the old 2000 kbit/s default and
+    # filling the netem queue before the first receiver report exists (K51).
+    bitrate_kbps: 500
     # Keyframe interval in frames. 0 means the profile default: 15 frames
     # (1 s at 15 fps) on baseline and 10 frames (0.67 s) on tuned (issue #120).
     # A positive value overrides both.

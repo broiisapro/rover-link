@@ -6,6 +6,15 @@ bitrate down on loss or a rising round-trip time and adds a fixed step per
 second when the receiver keeps up, emits at most one change per second, and
 holds for 3 s after a decrease.
 
+The conservative start (issue #142) opens below every plausible capacity, so
+the first probe runs as a slow start: it increases by the step each second
+without waiting for receiver evidence and ends on the first congestion
+signal. From then on the "receiver kept up" gate applies; without the slow
+start a source that undershoots its target by more than 10 % could never pass
+that gate from the floor. The RTT trigger also needs an absolute rise of at
+least 20 ms, so scheduler jitter on the 1-2 ms loopback is not read as a
+queue while the 100-600 ms gate conditions keep the 50 % rule.
+
 The additive step is 200 kbit/s per second. The receiver report averages over
 its own 2 s window, so after a step the next reports still describe the
 previous rate and the "receiver kept up" gate blocks ticks: on the real stack
@@ -33,8 +42,16 @@ MIN_KBPS = 150.0
 MAX_KBPS = 2500.0
 DECREASE_FACTOR = 0.85
 INCREASE_STEP_KBPS = 200.0
+# The conservative start is far below any plausible capacity, so the first
+# probe climbs faster than the steady AIMD step (issue #142). The budget still
+# clamps every tick, so this cannot overshoot the video allocation.
+SLOW_START_STEP_KBPS = 400.0
 LOSS_TRIGGER_PCT = 5.0
 RTT_TRIGGER_RATIO = 1.5
+# The 50 % rule alone treats scheduler jitter on a 1-2 ms loopback as a queue.
+# An absolute floor keeps micro-jitter from cutting while remaining negligible
+# against the 100-600 ms gate conditions, where the ratio dominates.
+RTT_TRIGGER_MIN_MS = 50.0
 RTT_MIN_WINDOW_S = 10.0
 CHANGE_INTERVAL_S = 1.0
 HOLD_AFTER_DECREASE_S = 3.0
@@ -43,11 +60,23 @@ HOLD_AFTER_DECREASE_S = 3.0
 class AbrController:
     """AIMD bitrate controller with a 10 s RTT minimum and a post-cut hold."""
 
-    def __init__(self, initial_kbps: int = DEFAULT_INITIAL_KBPS) -> None:
+    def __init__(self, initial_kbps: int = DEFAULT_INITIAL_KBPS, slow_start: bool = True) -> None:
         self.current_kbps = int(initial_kbps)
         self._rtt_samples: deque[tuple[float, float]] = deque()
         self._last_change_s = float("-inf")
         self._hold_until_s = float("-inf")
+        # Slow start (issue #142): the conservative start is below every
+        # plausible capacity, so the first probe does not need receiver
+        # evidence. It ends on the first congestion signal, after which the
+        # FR-1.12 AIMD rules take over. Without it a source that legitimately
+        # undershoots its target by more than 10 % can never pass the
+        # "receiver kept up" gate and the target sits at the floor forever.
+        self._slow_start = slow_start
+
+    def _rtt_inflated(self, rtt_ms: float, rtt_min: float | None) -> bool:
+        if rtt_min is None or math.isnan(rtt_ms):
+            return False
+        return rtt_ms - rtt_min >= max((RTT_TRIGGER_RATIO - 1.0) * rtt_min, RTT_TRIGGER_MIN_MS)
 
     def _record_rtt(self, rtt_ms: float, now_s: float) -> None:
         if math.isnan(rtt_ms) or rtt_ms <= 0:
@@ -84,11 +113,14 @@ class AbrController:
         loss_pct = float(report.frame_loss_pct)
         rtt_min = self._rtt_min()
 
-        decrease = (not math.isnan(loss_pct) and loss_pct > LOSS_TRIGGER_PCT) or (
-            rtt_min is not None and not math.isnan(rtt_ms) and rtt_ms > RTT_TRIGGER_RATIO * rtt_min
+        decrease = (not math.isnan(loss_pct) and loss_pct > LOSS_TRIGGER_PCT) or self._rtt_inflated(
+            rtt_ms, rtt_min
         )
         if decrease:
             target = self.current_kbps * DECREASE_FACTOR
+            self._slow_start = False
+        elif self._slow_start:
+            target = self.current_kbps + SLOW_START_STEP_KBPS
         elif float(report.video_rx_kbps) >= 0.9 * self.current_kbps:
             target = self.current_kbps + INCREASE_STEP_KBPS
         else:

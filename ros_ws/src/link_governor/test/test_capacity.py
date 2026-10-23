@@ -36,6 +36,7 @@ def test_capacity_probes_up_without_congestion():
         min_kbps=100.0,
         max_kbps=2500.0,
         increase_kbps_per_s=100.0,
+        slow_start=False,
     )
     values = [
         estimator.update(_report(total_rx_kbps=200.0), _link(), float(second))
@@ -76,6 +77,7 @@ def test_capacity_backs_off_on_loss_or_rtt():
         min_kbps=100.0,
         max_kbps=2500.0,
         increase_kbps_per_s=100.0,
+        slow_start=False,
         rtt_inflation_ratio=1.5,
         rtt_window_s=10.0,
     )
@@ -88,7 +90,7 @@ def test_capacity_backs_off_on_loss_or_rtt():
     assert backed_off < before
 
     # Loss and RTT at or below the thresholds keep the estimate probing up.
-    clean = CapacityEstimator(initial_kbps=1000.0, max_kbps=2500.0)
+    clean = CapacityEstimator(initial_kbps=1000.0, max_kbps=2500.0, slow_start=False)
     clean.update(_report(total_rx_kbps=500.0), _link(rtt_p50_ms=50.0), 0.0)
     clean.update(_report(total_rx_kbps=500.0, frame_loss_pct=5.0), _link(rtt_p50_ms=50.0), 1.0)
     assert clean.capacity_kbps == pytest.approx(1100.0)
@@ -173,6 +175,7 @@ def test_capacity_decays_when_reports_stale():
         increase_kbps_per_s=100.0,
         decrease_factor=0.8,
         staleness_s=2.0,
+        slow_start=False,
     )
     # Fresh reports: the estimate probes up and records a delivered floor of
     # 800 kbit/s.
@@ -212,6 +215,7 @@ def test_capacity_recovers_after_reports_resume():
         increase_kbps_per_s=100.0,
         decrease_factor=0.8,
         staleness_s=2.0,
+        slow_start=False,
     )
     for second in range(4):
         estimator.update(_report(total_rx_kbps=900.0), _link(), float(second))
@@ -231,7 +235,9 @@ def test_capacity_recovers_after_reports_resume():
 
 
 def test_capacity_respects_delivered_floor_and_bounds():
-    estimator = CapacityEstimator(initial_kbps=1200.0, min_kbps=100.0, max_kbps=2000.0)
+    estimator = CapacityEstimator(
+        initial_kbps=1200.0, min_kbps=100.0, max_kbps=2000.0, slow_start=False
+    )
     assert estimator.update(_report(total_rx_kbps=50.0), _link(), 0.0) == 1200.0
     # Delivered throughput is a demonstrated lower bound even when demand
     # exceeds what the estimate currently allows.
@@ -246,7 +252,7 @@ def test_capacity_respects_delivered_floor_and_bounds():
 
 
 def test_capacity_survives_nan():
-    estimator = CapacityEstimator(initial_kbps=2000.0)
+    estimator = CapacityEstimator(initial_kbps=2000.0, slow_start=False)
     nan = float("nan")
     assert estimator.update(_report(total_rx_kbps=nan), _link(rx_kbps=nan), 0.0) == 2000.0
     assert estimator.update(
@@ -260,6 +266,24 @@ def test_capacity_survives_nan():
 def test_tuned_capacity_config_is_bounded_by_the_video_ceiling():
     cfg = load_capacity_config("tuned")
     assert cfg.min_kbps < cfg.initial_kbps <= cfg.max_kbps
+    # The start is conservative (K51), not the old 2000 kbit/s default.
+    assert cfg.initial_kbps == pytest.approx(500.0)
     assert cfg.max_kbps == pytest.approx(2500.0)
+    assert cfg.slow_start_factor == pytest.approx(2.0)
     assert cfg.decrease_factor == pytest.approx(0.8)
     assert cfg.staleness_s == pytest.approx(2.0)
+
+
+def test_capacity_slow_start_reaches_the_ceiling_quickly():
+    """#142: from the conservative start a clean link is at the ceiling in ~3 s."""
+    estimator = CapacityEstimator(
+        initial_kbps=500.0,
+        min_kbps=100.0,
+        max_kbps=2500.0,
+        slow_start_factor=2.0,
+    )
+    values = [
+        estimator.update(_report(total_rx_kbps=400.0), _link(), float(second))
+        for second in range(4)
+    ]
+    assert values == [500.0, 1000.0, 2000.0, 2500.0]

@@ -2,11 +2,14 @@
 
 Every second the governor folds the latest receiver report and link-quality
 sample into a capacity estimate, allocates the budget, drives the ABR and
-publishes ``BudgetAllocation`` / ``BitrateCommand``. It also pushes the
-telemetry tier to ``/sim_node`` and the science rate to ``/science_node``
-through an rclpy parameter client; absent nodes are logged once and retried
-on later ticks. On the baseline profile the governor stays passive: no
-allocation, no bitrate commands, no parameter writes.
+publishes ``BudgetAllocation`` / ``BitrateCommand``. Until the first report
+and link sample arrive it republishes the conservative startup decision at a
+fast rate, so the encoder never sits at its own 2000 kbit/s default on the
+tuned profile. It also pushes the telemetry tier to ``/sim_node`` and the
+science rate to ``/science_node`` through an rclpy parameter client; absent
+nodes are logged once and retried on later ticks. On the baseline profile the
+governor stays passive: no allocation, no bitrate commands, no parameter
+writes.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ BITRATE_TOPIC = "/rl/video/bitrate_cmd"
 QUALITY_TOPIC = "/rl/link/quality/rover"
 REPORT_TOPIC = "/rl/video/receiver_report"
 TICK_PERIOD_S = 1.0
+STARTUP_PERIOD_S = 0.2
 SIM_NODE = "sim_node"
 SCIENCE_NODE = "science_node"
 
@@ -160,10 +164,27 @@ class GovernorNode(Node):
         self.create_subscription(ReceiverReport, REPORT_TOPIC, self._on_report, qos)
         self.create_subscription(LinkQuality, QUALITY_TOPIC, self._on_link, qos)
         self.create_timer(TICK_PERIOD_S, self._tick)
+
+        # The encoder starts from its own parameter default, and the first
+        # regular tick cannot run until a receiver report and a link sample
+        # exist. Publish the conservative start now and keep republishing it
+        # at a fast rate until that tick, so the stream never runs at the old
+        # 2000 kbit/s default on the tuned profile (K51).
+        self._started = False
+        stamp = now_ns()
+        self.runner.publish_startup(now_s=stamp / 1e9, t_ns=stamp)
+        self._startup_timer = self.create_timer(STARTUP_PERIOD_S, self._startup_tick)
+
         if cfg.enabled:
             logger.info("governor active with the tuned budget")
         else:
             logger.info("budget disabled (baseline): governor stays passive")
+
+    def _startup_tick(self) -> None:
+        if self._started:
+            return
+        stamp = now_ns()
+        self.runner.publish_startup(now_s=stamp / 1e9, t_ns=stamp)
 
     def _on_report(self, msg: ReceiverReport) -> None:
         self._report = msg
@@ -175,6 +196,10 @@ class GovernorNode(Node):
     def _tick(self) -> None:
         if self._report is None or self._link is None:
             return
+        self._started = True
+        if self._startup_timer is not None:
+            self._startup_timer.cancel()
+            self._startup_timer = None
         stamp = now_ns()
         # The governor ticks on a timer and reuses the last report, so it has
         # to measure how old that report is: a silent receiver is a congestion
