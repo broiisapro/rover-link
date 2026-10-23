@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Protocol
 from rover_link_common.budget import BudgetConfig, allocate
 from rover_link_common.classes import TopicClass
 
-from link_governor.abr import DEFAULT_INITIAL_KBPS, AbrController
+from link_governor.abr import DEFAULT_INITIAL_KBPS, MIN_KBPS, AbrController
 from link_governor.capacity import CapacityConfig, CapacityEstimator
 
 if TYPE_CHECKING:
@@ -76,11 +76,58 @@ class GovernorCore:
         capacity_cfg: CapacityConfig | None = None,
     ) -> None:
         self.cfg = cfg
-        self.abr = AbrController(initial_kbps)
+        # The bitrate starts from the same conservative value as the capacity
+        # estimate (K51). When a profile ships a capacity section, its
+        # ``initial_kbps`` is the single configured start for both: a bitrate
+        # that opened above the estimate would fill the queue before the
+        # first receiver report arrives, which is the burst the decision
+        # removes. Without a capacity section the historical 2000 default is
+        # kept, so baseline and the pure unit tests are unchanged.
+        start_kbps = (
+            int(round(capacity_cfg.initial_kbps)) if capacity_cfg is not None else int(initial_kbps)
+        )
+        self.abr = AbrController(start_kbps)
         self.capacity = (
             CapacityEstimator.from_config(capacity_cfg)
             if capacity_cfg is not None
-            else CapacityEstimator(initial_kbps=initial_kbps)
+            else CapacityEstimator(initial_kbps=start_kbps)
+        )
+
+    def _baseline_decision(self) -> GovernorDecision:
+        return GovernorDecision(
+            enabled=False,
+            capacity_kbps=0.0,
+            allocation={cls: 0.0 for cls in TopicClass},
+            bitrate_kbps=BASELINE_BITRATE_KBPS,
+            tier_hz=None,
+            science_rate_kbps=None,
+        )
+
+    def bootstrap(self) -> GovernorDecision:
+        """The decision to publish before the first receiver report exists.
+
+        The encoder starts on its own parameter default and the governor's
+        first regular tick needs a receiver report and a link sample, so
+        without this the stream would run at the encoder default until both
+        topics arrive. The startup decision applies the conservative
+        capacity and the budget to it immediately, and is republished by the
+        node until the first real tick.
+        """
+        if not self.cfg.enabled:
+            return self._baseline_decision()
+        capacity_kbps = self.capacity.capacity_kbps
+        allocation = allocate(capacity_kbps, self.cfg)
+        # The bitrate may not exceed the video share of this conservative
+        # capacity, so the first command is the allocation at the start
+        # estimate (the 150 kbit/s floor when the share is below it).
+        bitrate_kbps = int(round(min(float(self.abr.current_kbps), allocation[TopicClass.VIDEO])))
+        return GovernorDecision(
+            enabled=True,
+            capacity_kbps=capacity_kbps,
+            allocation=allocation,
+            bitrate_kbps=max(int(MIN_KBPS), bitrate_kbps),
+            tier_hz=tier_hz_for(allocation[TopicClass.TELEMETRY], self.cfg.telemetry_tiers),
+            science_rate_kbps=max(allocation[TopicClass.SCIENCE], MIN_SCIENCE_KBPS),
         )
 
     def update(
@@ -94,14 +141,7 @@ class GovernorCore:
             # Baseline: no measured budget and no ABR, but the frozen
             # readiness contract expects both governor topics, so a static
             # zero allocation and the fixed pin are returned every tick.
-            return GovernorDecision(
-                enabled=False,
-                capacity_kbps=0.0,
-                allocation={cls: 0.0 for cls in TopicClass},
-                bitrate_kbps=BASELINE_BITRATE_KBPS,
-                tier_hz=None,
-                science_rate_kbps=None,
-            )
+            return self._baseline_decision()
 
         capacity_kbps = self.capacity.update(report, link, now_s, report_age_s=report_age_s)
         allocation = allocate(capacity_kbps, self.cfg)
@@ -154,6 +194,23 @@ class GovernorRunner:
         sink.set(name, value)
         self._warned[name] = False
         self._last[name] = value
+
+    def publish_startup(self, now_s: float = 0.0, t_ns: int | None = None) -> GovernorDecision:
+        """Publish the conservative start until the first real tick.
+
+        Called from the node's constructor and by a short-lived fast timer.
+        Republishing is harmless: the encoder ignores a command equal to its
+        current bitrate, and the startup decision carries the same allocation
+        the first regular tick will publish.
+        """
+        decision = self.core.bootstrap()
+        stamp = int(now_s * 1e9) if t_ns is None else int(t_ns)
+        assert decision.allocation is not None
+        assert decision.bitrate_kbps is not None
+        self.publisher.publish_allocation(decision.capacity_kbps, decision.allocation, stamp)
+        reason = "startup" if decision.enabled else "baseline"
+        self.publisher.publish_bitrate(decision.bitrate_kbps, reason)
+        return decision
 
     def tick(
         self,

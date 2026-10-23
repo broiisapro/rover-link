@@ -10,10 +10,13 @@ profile collapsed to the 150 kbit/s video floor on a clean link).
 
 The estimator is instead congestion-window shaped:
 
-* It starts at ``initial_kbps`` (the encoder's nominal rate).
-* While there is no congestion signal it probes **upward** by
-  ``increase_kbps_per_s`` per second. Congestion means either the report's
-  frame loss is above ``loss_threshold_pct`` or the link monitor's RTT p50 is
+* It starts at ``initial_kbps`` (a conservative value, K51) and runs a
+  TCP-style slow start: while no congestion signal has been seen it
+  multiplies the estimate by ``slow_start_factor`` per second. The first
+  signal ends the slow start for good.
+* After that it probes **upward** by ``increase_kbps_per_s`` per second.
+  Congestion means either the report's frame loss is above
+  ``loss_threshold_pct`` or the link monitor's RTT p50 is
   above ``rtt_inflation_ratio`` times its minimum over the last
   ``rtt_window_s`` seconds (a queue building on the path).
 * On a congestion signal it backs off multiplicatively by
@@ -56,6 +59,7 @@ DEFAULT_MIN_KBPS = 10.0
 DEFAULT_MAX_KBPS = 20000.0
 DEFAULT_MAX_LOSS_PCT = 25.0
 DEFAULT_INCREASE_KBPS_PER_S = 100.0
+DEFAULT_SLOW_START_FACTOR = 2.0
 DEFAULT_DECREASE_FACTOR = 0.8
 DEFAULT_LOSS_THRESHOLD_PCT = 5.0
 DEFAULT_RTT_INFLATION_RATIO = 1.5
@@ -88,6 +92,7 @@ class CapacityConfig:
     min_kbps: float = DEFAULT_MIN_KBPS
     max_kbps: float = DEFAULT_MAX_KBPS
     increase_kbps_per_s: float = DEFAULT_INCREASE_KBPS_PER_S
+    slow_start_factor: float = DEFAULT_SLOW_START_FACTOR
     decrease_factor: float = DEFAULT_DECREASE_FACTOR
     loss_threshold_pct: float = DEFAULT_LOSS_THRESHOLD_PCT
     rtt_inflation_ratio: float = DEFAULT_RTT_INFLATION_RATIO
@@ -123,6 +128,7 @@ def load_capacity_config(profile: str) -> CapacityConfig:
         "min_kbps",
         "max_kbps",
         "increase_kbps_per_s",
+        "slow_start_factor",
         "decrease_factor",
         "loss_threshold_pct",
         "rtt_inflation_ratio",
@@ -139,6 +145,7 @@ def load_capacity_config(profile: str) -> CapacityConfig:
         min_kbps=_number(raw, "min_kbps", DEFAULT_MIN_KBPS),
         max_kbps=_number(raw, "max_kbps", DEFAULT_MAX_KBPS),
         increase_kbps_per_s=_number(raw, "increase_kbps_per_s", DEFAULT_INCREASE_KBPS_PER_S),
+        slow_start_factor=_number(raw, "slow_start_factor", DEFAULT_SLOW_START_FACTOR),
         decrease_factor=_number(raw, "decrease_factor", DEFAULT_DECREASE_FACTOR),
         loss_threshold_pct=_number(raw, "loss_threshold_pct", DEFAULT_LOSS_THRESHOLD_PCT),
         rtt_inflation_ratio=_number(raw, "rtt_inflation_ratio", DEFAULT_RTT_INFLATION_RATIO),
@@ -152,6 +159,8 @@ def load_capacity_config(profile: str) -> CapacityConfig:
         raise ValueError(f"{path}: capacity.decrease_factor must be in (0, 1)")
     if cfg.increase_kbps_per_s <= 0:
         raise ValueError(f"{path}: capacity.increase_kbps_per_s must be positive")
+    if cfg.slow_start_factor <= 1.0:
+        raise ValueError(f"{path}: capacity.slow_start_factor must be above 1")
     if cfg.rtt_inflation_ratio <= 1.0:
         raise ValueError(f"{path}: capacity.rtt_inflation_ratio must be above 1")
     if cfg.rtt_window_s <= 0 or cfg.delivered_window_s <= 0:
@@ -174,7 +183,9 @@ class CapacityEstimator:
         max_loss_pct: float = DEFAULT_MAX_LOSS_PCT,
         initial_kbps: float = DEFAULT_INITIAL_KBPS,
         increase_kbps_per_s: float = DEFAULT_INCREASE_KBPS_PER_S,
+        slow_start_factor: float = DEFAULT_SLOW_START_FACTOR,
         decrease_factor: float = DEFAULT_DECREASE_FACTOR,
+        slow_start: bool = True,
         loss_threshold_pct: float = DEFAULT_LOSS_THRESHOLD_PCT,
         rtt_inflation_ratio: float = DEFAULT_RTT_INFLATION_RATIO,
         rtt_window_s: float = DEFAULT_RTT_WINDOW_S,
@@ -192,12 +203,16 @@ class CapacityEstimator:
             raise ValueError("decrease_factor must be in (0, 1)")
         if increase_kbps_per_s <= 0:
             raise ValueError("increase_kbps_per_s must be positive")
+        if slow_start_factor <= 1.0:
+            raise ValueError("slow_start_factor must be above 1")
         self.window_s = float(window_s)
         self.min_kbps = float(min_kbps)
         self.max_kbps = float(max_kbps)
         self.max_loss_pct = float(max_loss_pct)
         self.initial_kbps = float(initial_kbps)
         self.increase_kbps_per_s = float(increase_kbps_per_s)
+        self.slow_start_factor = float(slow_start_factor)
+        self.slow_start = bool(slow_start)
         self.decrease_factor = float(decrease_factor)
         self.loss_threshold_pct = float(loss_threshold_pct)
         self.rtt_inflation_ratio = float(rtt_inflation_ratio)
@@ -217,6 +232,7 @@ class CapacityEstimator:
             max_kbps=cfg.max_kbps,
             initial_kbps=cfg.initial_kbps,
             increase_kbps_per_s=cfg.increase_kbps_per_s,
+            slow_start_factor=cfg.slow_start_factor,
             decrease_factor=cfg.decrease_factor,
             loss_threshold_pct=cfg.loss_threshold_pct,
             rtt_inflation_ratio=cfg.rtt_inflation_ratio,
@@ -261,6 +277,7 @@ class CapacityEstimator:
         age = float(report_age_s)
         elapsed = 0.0 if self._last_update_s is None else max(0.0, now - self._last_update_s)
         if not math.isfinite(age) or age > self.staleness_s:
+            self.slow_start = False
             self._delivered.clear()
             self.capacity_kbps = self._clamp(self.capacity_kbps * (self.decrease_factor**elapsed))
             self._last_update_s = now
@@ -306,7 +323,10 @@ class CapacityEstimator:
             self._delivered.popleft()
 
         if loss_signal or rtt_signal:
+            self.slow_start = False
             estimate = self.capacity_kbps * (self.decrease_factor**elapsed)
+        elif self.slow_start:
+            estimate = self.capacity_kbps * (self.slow_start_factor**elapsed)
         else:
             estimate = self.capacity_kbps + self.increase_kbps_per_s * elapsed
 

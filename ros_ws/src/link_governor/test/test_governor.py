@@ -167,6 +167,77 @@ def test_stale_report_tick_decays_capacity():
     assert publisher.allocations[-1][0] == pytest.approx(1600.0)
 
 
+def _runner_with_capacity(profile: str = "tuned"):
+    cfg = load_budget(profile)
+    publisher = FakePublisher()
+    tier = FakeSink("sim_node")
+    science = FakeSink("science_node")
+    runner = GovernorRunner(
+        GovernorCore(cfg, capacity_cfg=load_capacity_config(profile)), publisher, tier, science
+    )
+    return runner, publisher, tier, science
+
+
+def test_tuned_start_is_conservative():
+    """K51: both the capacity and the bitrate start at the tuned 500 kbit/s."""
+    core = GovernorCore(load_budget("tuned"), capacity_cfg=load_capacity_config("tuned"))
+    assert core.capacity.capacity_kbps == pytest.approx(500.0)
+    assert core.abr.current_kbps == 500
+
+    decision = core.bootstrap()
+    assert decision.enabled is True
+    assert decision.capacity_kbps == pytest.approx(500.0)
+    assert decision.allocation is not None
+    # The conservative capacity leaves 155 kbit/s for video after the fixed
+    # reserves, so the first command is that share, not the raw 500.
+    assert decision.allocation[TopicClass.VIDEO] == pytest.approx(155.0)
+    assert decision.bitrate_kbps == 155
+    assert decision.tier_hz == 10.0
+    assert decision.science_rate_kbps == pytest.approx(275.0)
+
+
+def test_baseline_start_still_pins_2000():
+    core = GovernorCore(load_budget("baseline"))
+    decision = core.bootstrap()
+    assert decision.enabled is False
+    assert decision.bitrate_kbps == 2000
+    assert decision.capacity_kbps == 0.0
+    assert decision.allocation is not None
+    assert all(value == 0.0 for value in decision.allocation.values())
+
+
+def test_runner_publishes_the_startup_decision():
+    runner, publisher, tier, science = _runner_with_capacity()
+    decision = runner.publish_startup(now_s=0.0, t_ns=0)
+
+    assert decision.bitrate_kbps == 155
+    assert publisher.bitrates == [(155, "startup")]
+    assert publisher.allocations[0][0] == pytest.approx(500.0)
+    assert publisher.allocations[0][2] == 0
+    # The parameter sinks are left to the first regular tick, when the
+    # remote nodes have had time to declare their services.
+    assert tier.calls == []
+    assert science.calls == []
+
+
+def test_conservative_start_reaches_the_maxima_within_60_s():
+    """Checkpoint for #142: a clean link still gets to capacity/bitrate max."""
+    core = GovernorCore(load_budget("tuned"), capacity_cfg=load_capacity_config("tuned"))
+    link = _make_link(rtt_p50_ms=50.0)
+    capacities: list[float] = []
+    bitrates: list[int] = []
+    for second in range(60):
+        # A clean link delivers what the encoder sends, so the ABR's
+        # "receiver kept up" gate stays open as the target climbs.
+        decision = core.update(_report(float(core.abr.current_kbps)), link, float(second))
+        capacities.append(decision.capacity_kbps)
+        assert decision.bitrate_kbps is not None
+        bitrates.append(decision.bitrate_kbps)
+
+    assert capacities[-1] == pytest.approx(2500.0)
+    assert bitrates[-1] == 2155
+
+
 def test_tier_hz_mapping():
     tiers = [(15.0, 10.0), (5.0, 5.0), (0.0, 2.0)]
     assert tier_hz_for(15.0, tiers) == 10.0

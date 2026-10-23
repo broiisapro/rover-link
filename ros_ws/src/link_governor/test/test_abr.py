@@ -40,26 +40,26 @@ def test_decrease_on_loss():
     assert controller.current_kbps == 150
 
     # An RTT p50 more than 50 % above its 10 s minimum also cuts.
-    controller = AbrController()
+    controller = AbrController(slow_start=False)
     assert controller.step(_report(), _link(rtt_p50_ms=50.0), 2500.0, 0.0) is None
     assert controller.step(_report(), _link(rtt_p50_ms=100.0), 2500.0, 1.0) == 1700
 
 
 def test_additive_increase():
-    controller = AbrController()
+    controller = AbrController(slow_start=False)
     assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 0.0) == 2200
     assert controller.step(_report(video_rx_kbps=2050.0), _link(), 2500.0, 1.0) == 2400
     # The receiver stopped keeping up: no increase.
     assert controller.step(_report(video_rx_kbps=1000.0), _link(), 2500.0, 2.0) is None
 
-    controller = AbrController()
+    controller = AbrController(slow_start=False)
     for second in range(40):
         controller.step(_report(video_rx_kbps=3000.0), _link(), 400.0, float(second))
     assert controller.current_kbps == 400
 
 
 def test_rate_limit_one_change_per_second():
-    controller = AbrController()
+    controller = AbrController(slow_start=False)
     assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 0.0) == 2200
     assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 0.5) is None
     assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 0.99) is None
@@ -99,3 +99,37 @@ def test_governor_has_no_ground_truth():
         text = path.read_text(encoding="utf-8")
         for token in forbidden:
             assert token not in text, f"{path} mentions {token}"
+
+
+def test_slow_start_probes_without_receiver_evidence():
+    """#142: a conservative start must not need delivery evidence to climb."""
+    controller = AbrController(initial_kbps=500)
+    values = []
+    for second in range(6):
+        values.append(controller.step(_report(video_rx_kbps=0.0), _link(), 2500.0, float(second)))
+    assert values == [900, 1300, 1700, 2100, 2500, None]
+    assert controller.current_kbps == 2500
+
+
+def test_slow_start_ends_on_the_first_congestion_signal():
+    controller = AbrController(initial_kbps=500)
+    assert controller.step(_report(), _link(), 2500.0, 0.0) == 900
+    # A frame-loss step ends the slow start and cuts.
+    assert controller.step(_report(loss_pct=40.0), _link(), 2500.0, 1.0) == 765
+    # After the cut the FR-1.12 gate applies: no evidence, no increase.
+    assert controller.step(_report(), _link(), 2500.0, 5.0) is None
+
+
+def test_loopback_jitter_is_not_congestion():
+    """A 1-2 ms loopback with scheduler jitter must not look like a queue."""
+    controller = AbrController(initial_kbps=2000)
+    assert (
+        controller.step(_report(video_rx_kbps=2000.0), _link(rtt_p50_ms=1.4), 2500.0, 0.0) == 2400
+    )
+    # 1.4 -> 11.8 ms is 8x, but only 10 ms in absolute terms: not a queue.
+    assert (
+        controller.step(_report(video_rx_kbps=2400.0), _link(rtt_p50_ms=11.8), 2500.0, 1.0) == 2500
+    )
+    # A real queue on a 100 ms path still cuts.
+    assert controller.step(_report(), _link(rtt_p50_ms=100.0), 2500.0, 2.0) == 2125
+    assert controller.step(_report(), _link(rtt_p50_ms=200.0), 2500.0, 5.0) == 1806

@@ -53,10 +53,24 @@ telemetry_tiers:
 # Receiver reports that stop arriving are a congestion signal too (K44): once
 # the newest report is older than staleness_s, every governor tick applies the
 # same multiplicative decrease instead of holding the last estimate.
+#
+# The initial value is deliberately conservative (K51): starting at the old
+# 2000 kbit/s target made the encoder open at full rate on a link whose
+# capacity was still unknown, so every capped cell began with a burst that
+# filled the netem queue and cost frame loss before the controller reacted.
+# 500 kbit/s is below every gate condition's cap, so the first seconds are
+# safe on all of them, and the +100 kbit/s/s probe still reaches the 2500
+# ceiling in 20 s on a clean link.
 capacity:
-  initial_kbps: 2000.0
+  initial_kbps: 500.0
   min_kbps: 10.0
   max_kbps: 2500.0
+  # TCP-style slow start: while no congestion signal has been seen the
+  # estimate doubles each second (500 -> 1000 -> 2000 -> 2500), then the
+  # steady +increase_kbps_per_s probe takes over. The first netem condition
+  # applied to an already-running stack re-bases the window, so the slow start
+  # survives the delay step and settles around the real capacity.
+  slow_start_factor: 2.0
   increase_kbps_per_s: 100.0
   decrease_factor: 0.8
   loss_threshold_pct: 5.0
