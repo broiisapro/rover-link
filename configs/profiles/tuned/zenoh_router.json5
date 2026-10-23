@@ -676,10 +676,14 @@
             block: {
               /// The maximum time in microseconds to wait for an available batch before closing the transport session when sending a blocking message
               /// if still no batch is available.
-              /// ROS setting: unlike DEFAULT_RMW_ZENOH_SESSION_CONFIG.json5, no change here:
-              ///              as the router is routing messages to outside the robot, possibly over WiFi,
-              ///              keeping a lower value ensure the router is not blocked for too long in case of congestioned WiFi.
-              wait_before_close: 5000000,
+              /// Tuned (K50): 60 s, the same value the stock peer/session config
+              /// uses. The stock router value of 5 s tears the transport down
+              /// whenever a reliable science sample waits longer than 5 s for a
+              /// batch while the radio link is saturated; the reconnect then
+              /// costs every class several seconds of delivery. Under a real
+              /// outage the rover watchdog engages the failsafe after 500 ms,
+              /// so a slow reliable push must not be mistaken for a dead link.
+              wait_before_close: 60000000,
             },
           },
           /// Perform batching of messages if they are smaller of the batch_size
