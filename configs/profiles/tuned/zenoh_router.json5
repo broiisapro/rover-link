@@ -623,12 +623,14 @@
         /// Accepted values: 8bit, 16bit, 32bit, 64bit.
         sequence_number_resolution: "32bit",
         /// Link lease duration in milliseconds to announce to other zenoh nodes
-        /// Tuned: 10 s with four keep-alives per lease (one every 2.5 s) keeps
-        /// the detection window short while needing all four probes to be lost
-        /// before a false expiry, which is 2.6 % per window at 40 % loss. The
-        /// stock 60 s lease with two keep-alives takes a minute to notice a
-        /// dead radio link and drops more often at 30-40 % loss (PRD §17 risk 4).
-        lease: 10000,
+        /// Tuned (K50): 60 s with four keep-alives per lease (one every 15 s).
+        /// A lossy reliable stream can make no progress for longer than 10 s
+        /// while TCP backs off and a 32 KiB science sample waits behind video
+        /// traffic; with the wave-03 10 s lease the peer declared that link
+        /// dead and reconnected, which cost every class delivery. A real link
+        /// outage is detected by the 500 ms heartbeat watchdog, not by this
+        /// lease, so the transport may wait for the stream to recover.
+        lease: 60000,
         /// Number of keep-alive messages in a link lease duration. If no data is sent, keep alive
         /// messages will be sent at the configured time interval.
         /// NOTE: In order to consider eventual packet loss and transmission latency and jitter,
