@@ -36,7 +36,6 @@ def test_capacity_probes_up_without_congestion():
         min_kbps=100.0,
         max_kbps=2500.0,
         increase_kbps_per_s=100.0,
-        slow_start=False,
     )
     values = [
         estimator.update(_report(total_rx_kbps=200.0), _link(), float(second))
@@ -53,25 +52,45 @@ def test_capacity_probes_up_without_congestion():
     assert all(later >= earlier for earlier, later in zip(values, values[1:], strict=False))
 
 
-def test_capacity_backs_off_on_loss_or_rtt():
-    lossy = CapacityEstimator(
-        initial_kbps=2000.0,
+def test_capacity_probes_through_steady_loss():
+    """K51: constant random loss is the link's baseline, not congestion."""
+    estimator = CapacityEstimator(
+        initial_kbps=500.0,
+        min_kbps=100.0,
+        max_kbps=2500.0,
+        increase_kbps_per_s=100.0,
+    )
+    # About 20 % packet loss carried by 10-fragment frames: ~90 % frame loss
+    # at 160 kbit/s delivered, the same at every tick for the whole run.
+    values = [
+        estimator.update(_report(total_rx_kbps=160.0, frame_loss_pct=90.0), _link(), float(second))
+        for second in range(30)
+    ]
+    # The delivered floor (160) raises the first estimate, then it probes up.
+    assert values[0] == pytest.approx(500.0)
+    assert values[-1] == pytest.approx(2500.0)
+    assert all(later >= earlier for earlier, later in zip(values, values[1:], strict=False))
+
+
+def test_capacity_backs_off_when_loss_rises_above_the_baseline():
+    estimator = CapacityEstimator(
+        initial_kbps=1000.0,
         min_kbps=100.0,
         max_kbps=2500.0,
         decrease_factor=0.8,
-        loss_threshold_pct=5.0,
     )
-    lossy.update(_report(total_rx_kbps=800.0), _link(), 0.0)
-    values = [
-        lossy.update(_report(total_rx_kbps=800.0, frame_loss_pct=20.0), _link(), float(second))
-        for second in range(1, 8)
-    ]
-    assert values[0] == pytest.approx(1600.0)
-    assert values[1] == pytest.approx(1280.0)
-    assert values[2] == pytest.approx(1024.0)
-    # Backoff stops at the recent delivered floor (800 kbit/s), not at zero.
-    assert values[-1] == pytest.approx(800.0)
+    for second in range(6):
+        estimator.update(_report(total_rx_kbps=800.0, frame_loss_pct=10.0), _link(), float(second))
+    before = estimator.capacity_kbps
 
+    # Near-total frame loss with almost no throughput is far above the
+    # baseline and backs off even though the RTT never moved.
+    after = estimator.update(_report(total_rx_kbps=100.0, frame_loss_pct=95.0), _link(), 6.0)
+    assert after == pytest.approx(before * 0.8)
+    assert after < before
+
+
+def test_capacity_backs_off_on_rtt_inflation():
     delayed = CapacityEstimator(
         initial_kbps=1000.0,
         min_kbps=100.0,
@@ -88,12 +107,6 @@ def test_capacity_backs_off_on_loss_or_rtt():
     assert before == pytest.approx(2100.0)
     assert backed_off == pytest.approx(1680.0)
     assert backed_off < before
-
-    # Loss and RTT at or below the thresholds keep the estimate probing up.
-    clean = CapacityEstimator(initial_kbps=1000.0, max_kbps=2500.0, slow_start=False)
-    clean.update(_report(total_rx_kbps=500.0), _link(rtt_p50_ms=50.0), 0.0)
-    clean.update(_report(total_rx_kbps=500.0, frame_loss_pct=5.0), _link(rtt_p50_ms=50.0), 1.0)
-    assert clean.capacity_kbps == pytest.approx(1100.0)
 
 
 def test_no_death_spiral_when_demand_limited():
@@ -138,16 +151,20 @@ def test_empty_report_still_backs_off_on_congestion():
         decrease_factor=0.8,
         staleness_s=2.0,
     )
-    # A receiver that got nothing but reports loss is a full queue, not a
-    # quiet link: holding the estimate here keeps the budget above the cap.
+    # A few reports with video establish the link's own loss baseline.
+    for second in range(3):
+        estimator.update(_report(total_rx_kbps=800.0, frame_loss_pct=5.0), _link(), float(second))
+    before = estimator.capacity_kbps
+
+    # The receiver then gets nothing: full frame loss is far above that
+    # baseline, so the estimate backs off instead of holding above the cap.
     values = [
-        estimator.update(_report(total_rx_kbps=0.0, frame_loss_pct=20.0), _link(), float(second))
-        for second in range(5)
+        estimator.update(_report(total_rx_kbps=0.0, frame_loss_pct=100.0), _link(), float(second))
+        for second in range(3, 6)
     ]
-    assert values[0] == pytest.approx(2000.0)
-    assert values[1] == pytest.approx(1600.0)
-    assert values[2] == pytest.approx(1280.0)
-    assert values[-1] == pytest.approx(819.2)
+    assert values[0] == pytest.approx(before * 0.8)
+    assert values[1] == pytest.approx(values[0] * 0.8)
+    assert values[2] == pytest.approx(values[1] * 0.8)
 
     # RTT inflation alone does the same.
     delayed = CapacityEstimator(initial_kbps=2000.0, decrease_factor=0.8, staleness_s=2.0)
@@ -272,6 +289,9 @@ def test_tuned_capacity_config_is_bounded_by_the_video_ceiling():
     assert cfg.slow_start_factor == pytest.approx(2.0)
     assert cfg.decrease_factor == pytest.approx(0.8)
     assert cfg.staleness_s == pytest.approx(2.0)
+    assert cfg.loss_baseline_tau_s == pytest.approx(15.0)
+    assert cfg.loss_margin_pct == pytest.approx(8.0)
+    assert cfg.loss_relative_margin == pytest.approx(0.5)
 
 
 def test_capacity_slow_start_reaches_the_ceiling_quickly():

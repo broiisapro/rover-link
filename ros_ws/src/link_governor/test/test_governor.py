@@ -138,12 +138,20 @@ def test_absent_parameter_node_is_retried():
 
 def test_starved_link_pauses_science_and_drops_to_low_tier():
     runner, _, tier, science, _ = _runner()
-    # A tiny link reveals itself through sustained loss, not through low
-    # demand (K41): the estimator backs off until it reaches the delivered
-    # floor, which is where every reserve is starved.
+    # A tiny link reveals itself through a queue (RTT inflation), not through
+    # steady random loss (K51): 50 kbit/s delivered with the RTT climbing from
+    # an idle 5 ms to 250 ms backs the estimate down to the delivered floor,
+    # which is where every reserve is starved.
     decision = None
     for second in range(25):
-        decision = runner.tick(_report(50.0, loss=50.0), _make_link(rx_kbps=50.0), float(second))
+        # A queue that keeps growing: the RTT is always well above its value
+        # ten seconds ago, so the inflation signal persists.
+        rtt_ms = 5.0 * 1.2**second
+        decision = runner.tick(
+            _report(50.0, loss=0.0),
+            _make_link(rtt_p50_ms=rtt_ms, rx_kbps=50.0),
+            float(second),
+        )
 
     assert decision is not None
     assert decision.capacity_kbps == pytest.approx(50.0)
@@ -256,26 +264,30 @@ def test_telemetry_tier_steps_down_and_recovers_with_capacity():
     allocation directly.
     """
     core = GovernorCore(load_budget("tuned"), capacity_cfg=load_capacity_config("tuned"))
-    link = _make_link(rx_kbps=0.0)
 
-    def tick(second: int, delivered_kbps: float, loss: float):
-        return core.update(_report(delivered_kbps, loss=loss), link, float(second))
+    def tick(second: int, delivered_kbps: float, rtt_ms: float):
+        return core.update(
+            _report(delivered_kbps, loss=0.0),
+            _make_link(rtt_p50_ms=rtt_ms, rx_kbps=delivered_kbps),
+            float(second),
+        )
 
-    # Sustained loss with 63 kbit/s delivered pins the estimate at the
-    # delivered floor: 8 kbit/s are left for telemetry, the 5 Hz tier.
-    decisions = [tick(second, 63.0, 50.0) for second in range(30)]
+    # A 63 kbit/s link with a growing queue: the RTT keeps rising, so the
+    # estimate backs down to the delivered floor. 8 kbit/s are left for
+    # telemetry, the 5 Hz tier.
+    decisions = [tick(second, 63.0, 5.0 * 1.2**second) for second in range(30)]
     assert decisions[-1].capacity_kbps == pytest.approx(63.0)
     assert decisions[-1].allocation is not None
     assert decisions[-1].allocation[TopicClass.TELEMETRY] == pytest.approx(8.0)
     assert decisions[-1].tier_hz == 5.0
 
     # A 30 kbit/s delivered rate starves telemetry below 5 kbit/s: 2 Hz.
-    decisions = [tick(second, 30.0, 50.0) for second in range(30, 45)]
+    decisions = [tick(second, 30.0, 5.0 * 1.2**second) for second in range(30, 45)]
     assert decisions[-1].capacity_kbps == pytest.approx(30.0)
     assert decisions[-1].tier_hz == 2.0
 
     # The clean link returns and the estimate probes back up; the tier does
     # too, instead of staying at the lowest rate.
-    decisions = [tick(second, 30.0, 0.0) for second in range(45, 70)]
+    decisions = [tick(second, 30.0, 5.0) for second in range(45, 70)]
     assert decisions[-1].tier_hz == 10.0
     assert all(decision.tier_hz is not None for decision in decisions)

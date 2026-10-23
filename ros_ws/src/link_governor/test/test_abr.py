@@ -27,19 +27,40 @@ def _link(rtt_p50_ms: float = 5.0, rx_kbps: float = 0.0) -> LinkQuality:
     return msg
 
 
-def test_decrease_on_loss():
-    controller = AbrController()
-    assert controller.step(_report(loss_pct=10.0), _link(), 2500.0, 0.0) == 1700
-    assert controller.step(_report(loss_pct=10.0), _link(), 2500.0, 10.0) == 1445
+def test_steady_loss_does_not_cut_the_target():
+    """K51: a constant random loss is the link's baseline, not congestion."""
+    controller = AbrController(initial_kbps=2000)
+    # 50 % frame loss at ~1000 kbit/s delivered: about 16 KiB frames, so the
+    # sample is roughly 5.6 % packet loss on every tick, all run long.
+    for second in range(30):
+        changed = controller.step(
+            _report(loss_pct=50.0, video_rx_kbps=1000.0), _link(), 2000.0, float(second)
+        )
+        assert changed is None
+    assert controller.current_kbps == 2000
 
-    # Sustained loss walks the bitrate down to the floor and stops there.
-    now = 10.0
-    for _ in range(40):
-        now += HOLD_AFTER_DECREASE_S
-        controller.step(_report(loss_pct=20.0), _link(), 2500.0, now)
-    assert controller.current_kbps == 150
 
-    # An RTT p50 more than 50 % above its 10 s minimum also cuts.
+def test_loss_rising_above_the_baseline_cuts():
+    controller = AbrController(initial_kbps=2000)
+    for second in range(20):
+        # A low steady loss keeps the target pinned only because the budget
+        # already caps it at 2000; the baseline settles around 0.3 %.
+        assert (
+            controller.step(
+                _report(loss_pct=5.0, video_rx_kbps=1900.0), _link(), 2000.0, float(second)
+            )
+            is None
+        )
+    assert controller.current_kbps == 2000
+
+    # Near-total frame loss with almost no throughput is far above that
+    # baseline and cuts even though the RTT never moved.
+    assert (
+        controller.step(_report(loss_pct=95.0, video_rx_kbps=50.0), _link(), 2500.0, 20.0) == 1700
+    )
+
+
+def test_rtt_inflation_still_cuts():
     controller = AbrController(slow_start=False)
     assert controller.step(_report(), _link(rtt_p50_ms=50.0), 2500.0, 0.0) is None
     assert controller.step(_report(), _link(rtt_p50_ms=100.0), 2500.0, 1.0) == 1700
@@ -52,7 +73,7 @@ def test_additive_increase():
     # The receiver stopped keeping up: no increase.
     assert controller.step(_report(video_rx_kbps=1000.0), _link(), 2500.0, 2.0) is None
 
-    controller = AbrController(slow_start=False)
+    controller = AbrController()
     for second in range(40):
         controller.step(_report(video_rx_kbps=3000.0), _link(), 400.0, float(second))
     assert controller.current_kbps == 400
@@ -70,21 +91,22 @@ def test_rate_limit_one_change_per_second():
 
 def test_hold_after_decrease():
     controller = AbrController()
-    assert controller.step(_report(loss_pct=10.0), _link(), 2500.0, 0.0) == 1700
-    assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 1.0) is None
+    assert controller.step(_report(), _link(rtt_p50_ms=50.0), 2500.0, 0.0) is None
+    assert controller.step(_report(), _link(rtt_p50_ms=100.0), 2500.0, 1.0) == 1700
     assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 2.0) is None
+    assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 3.0) is None
     assert (
-        controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, HOLD_AFTER_DECREASE_S)
+        controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 1.0 + HOLD_AFTER_DECREASE_S)
         == 1900
     )
 
 
 def test_floor_holds_when_the_budget_is_below_it():
     controller = AbrController()
-    assert controller.step(_report(loss_pct=10.0), _link(), 0.0, 0.0) == 150
+    assert controller.step(_report(), _link(), 0.0, 0.0) == 150
     assert controller.current_kbps == 150
     # Already at the floor: no further change is emitted.
-    assert controller.step(_report(loss_pct=10.0), _link(), 100.0, 10.0) is None
+    assert controller.step(_report(), _link(), 100.0, 10.0) is None
 
 
 def test_governor_has_no_ground_truth():
@@ -104,9 +126,10 @@ def test_governor_has_no_ground_truth():
 def test_slow_start_probes_without_receiver_evidence():
     """#142: a conservative start must not need delivery evidence to climb."""
     controller = AbrController(initial_kbps=500)
-    values = []
-    for second in range(6):
-        values.append(controller.step(_report(video_rx_kbps=0.0), _link(), 2500.0, float(second)))
+    values = [
+        controller.step(_report(video_rx_kbps=0.0), _link(), 2500.0, float(second))
+        for second in range(6)
+    ]
     assert values == [900, 1300, 1700, 2100, 2500, None]
     assert controller.current_kbps == 2500
 
@@ -114,7 +137,7 @@ def test_slow_start_probes_without_receiver_evidence():
 def test_slow_start_ends_on_the_first_congestion_signal():
     controller = AbrController(initial_kbps=500)
     assert controller.step(_report(), _link(), 2500.0, 0.0) == 900
-    # A frame-loss step ends the slow start and cuts.
+    # A loss rise above the (zero) baseline ends the slow start and cuts.
     assert controller.step(_report(loss_pct=40.0), _link(), 2500.0, 1.0) == 765
     # After the cut the FR-1.12 gate applies: no evidence, no increase.
     assert controller.step(_report(), _link(), 2500.0, 5.0) is None
@@ -133,3 +156,19 @@ def test_loopback_jitter_is_not_congestion():
     # A real queue on a 100 ms path still cuts.
     assert controller.step(_report(), _link(rtt_p50_ms=100.0), 2500.0, 2.0) == 2125
     assert controller.step(_report(), _link(rtt_p50_ms=200.0), 2500.0, 5.0) == 1806
+
+
+def test_delay_step_does_not_cut():
+    """The post-apply delay step is a new path, not congestion (K51)."""
+    controller = AbrController(initial_kbps=2000)
+    for second in range(5):
+        assert (
+            controller.step(_report(video_rx_kbps=2000.0), _link(rtt_p50_ms=1.0), 2000.0, float(second))
+            is None
+        )
+    for second in range(5, 12):
+        assert (
+            controller.step(_report(video_rx_kbps=2000.0), _link(rtt_p50_ms=200.0), 2000.0, float(second))
+            is None
+        )
+    assert controller.current_kbps == 2000

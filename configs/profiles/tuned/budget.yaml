@@ -43,12 +43,21 @@ telemetry_tiers:
   - [0.0, 2.0]
 
 # Capacity estimate (K41). The estimate probes upward while the link shows no
-# congestion signal (frame loss at or below loss_threshold_pct, and RTT p50
-# within rtt_inflation_ratio of its rtt_window_s minimum), backs off by
-# decrease_factor per second when either signal appears, never drops below
-# the delivered throughput of the last delivered_window_s, and is clamped to
-# [min_kbps, max_kbps]. max_kbps matches the video ceiling: capacity above
-# that cannot buy a higher bitrate.
+# congestion signal, backs off by decrease_factor per second when one appears,
+# never drops below the delivered throughput of the last delivered_window_s,
+# and is clamped to [min_kbps, max_kbps]. max_kbps matches the video ceiling:
+# capacity above that cannot buy a higher bitrate.
+#
+# Congestion signals (K51): RTT p50 above rtt_inflation_ratio times its
+# rtt_window_s minimum (a queue building on the path), or the
+# packet-equivalent frame loss rising clearly above a slow baseline of the
+# link's own loss. The baseline is a first-order filter with
+# loss_baseline_tau_s; it freezes while the RTT is inflated (that loss came
+# from our own queue) and a sample counts only above
+# max(loss_threshold_pct, baseline + loss_margin_pct,
+# baseline x (1 + loss_relative_margin)). A constant 5-20 % random loss
+# therefore converges into the baseline instead of driving the target to the
+# floor, which is what the old "frame loss above 5 %" rule did.
 #
 # Receiver reports that stop arriving are a congestion signal too (K44): once
 # the newest report is older than staleness_s, every governor tick applies the
@@ -78,3 +87,6 @@ capacity:
   rtt_window_s: 10.0
   delivered_window_s: 5.0
   staleness_s: 2.0
+  loss_baseline_tau_s: 15.0
+  loss_margin_pct: 8.0
+  loss_relative_margin: 0.5

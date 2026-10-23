@@ -18,6 +18,7 @@ from rover_link_common.classes import TopicClass
 
 from link_governor.abr import DEFAULT_INITIAL_KBPS, MIN_KBPS, AbrController
 from link_governor.capacity import CapacityConfig, CapacityEstimator
+from link_governor.congestion import LossBaseline
 
 if TYPE_CHECKING:
     from rover_link_msgs.msg import LinkQuality, ReceiverReport
@@ -86,7 +87,17 @@ class GovernorCore:
         start_kbps = (
             int(round(capacity_cfg.initial_kbps)) if capacity_cfg is not None else int(initial_kbps)
         )
-        self.abr = AbrController(start_kbps)
+        abr_baseline = (
+            LossBaseline(
+                tau_s=capacity_cfg.loss_baseline_tau_s,
+                margin_pct=capacity_cfg.loss_margin_pct,
+                relative_margin=capacity_cfg.loss_relative_margin,
+                minimum_pct=capacity_cfg.loss_threshold_pct,
+            )
+            if capacity_cfg is not None
+            else LossBaseline()
+        )
+        self.abr = AbrController(start_kbps, loss_baseline=abr_baseline)
         self.capacity = (
             CapacityEstimator.from_config(capacity_cfg)
             if capacity_cfg is not None

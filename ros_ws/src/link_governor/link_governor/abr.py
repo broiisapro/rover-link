@@ -2,17 +2,24 @@
 
 The controller is pure and AIMD-shaped: it sees only receiver reports and
 link-quality samples, never the impairment settings. It multiplies the
-bitrate down on loss or a rising round-trip time and adds a fixed step per
-second when the receiver keeps up, emits at most one change per second, and
-holds for 3 s after a decrease.
+bitrate down on congestion and adds a fixed step per second when the receiver
+keeps up, emits at most one change per second, and holds for 3 s after a
+decrease.
+
+Congestion is a rise in packet-equivalent frame loss above the link's slow
+baseline, or RTT inflation (K51). Steady random loss - 5 % to 20 % for the
+whole run - folds into the baseline and never cuts on its own; the old
+"frame loss above 5 %" rule drove the target to the floor on every lossy
+cell, and because frame loss grows with frame size it fired hardest exactly
+when the target was highest.
 
 The conservative start (issue #142) opens below every plausible capacity, so
-the first probe runs as a slow start: it increases by the step each second
+the first probe runs as a slow start: it increases by 400 kbit/s per second
 without waiting for receiver evidence and ends on the first congestion
-signal. From then on the "receiver kept up" gate applies; without the slow
-start a source that undershoots its target by more than 10 % could never pass
-that gate from the floor. The RTT trigger also needs an absolute rise of at
-least 20 ms, so scheduler jitter on the 1-2 ms loopback is not read as a
+signal. From then on the FR-1.12 rules apply; without the slow start a source
+that undershoots its target by more than 10 % could never pass the "receiver
+kept up" gate from the floor. The RTT trigger also needs an absolute rise of
+at least 50 ms, so scheduler jitter on the 1-2 ms loopback is not read as a
 queue while the 100-600 ms gate conditions keep the 50 % rule.
 
 The additive step is 200 kbit/s per second. The receiver report averages over
@@ -34,6 +41,8 @@ import math
 from collections import deque
 from typing import TYPE_CHECKING
 
+from link_governor.congestion import LossBaseline, RttStepDetector, packet_loss_pct
+
 if TYPE_CHECKING:
     from rover_link_msgs.msg import LinkQuality, ReceiverReport
 
@@ -46,7 +55,6 @@ INCREASE_STEP_KBPS = 200.0
 # probe climbs faster than the steady AIMD step (issue #142). The budget still
 # clamps every tick, so this cannot overshoot the video allocation.
 SLOW_START_STEP_KBPS = 400.0
-LOSS_TRIGGER_PCT = 5.0
 RTT_TRIGGER_RATIO = 1.5
 # The 50 % rule alone treats scheduler jitter on a 1-2 ms loopback as a queue.
 # An absolute floor keeps micro-jitter from cutting while remaining negligible
@@ -60,8 +68,16 @@ HOLD_AFTER_DECREASE_S = 3.0
 class AbrController:
     """AIMD bitrate controller with a 10 s RTT minimum and a post-cut hold."""
 
-    def __init__(self, initial_kbps: int = DEFAULT_INITIAL_KBPS, slow_start: bool = True) -> None:
+    def __init__(
+        self,
+        initial_kbps: int = DEFAULT_INITIAL_KBPS,
+        slow_start: bool = True,
+        loss_baseline: LossBaseline | None = None,
+        rtt_step: RttStepDetector | None = None,
+    ) -> None:
         self.current_kbps = int(initial_kbps)
+        self.loss_baseline = loss_baseline if loss_baseline is not None else LossBaseline()
+        self.rtt_step = rtt_step if rtt_step is not None else RttStepDetector()
         self._rtt_samples: deque[tuple[float, float]] = deque()
         self._last_change_s = float("-inf")
         self._hold_until_s = float("-inf")
@@ -102,6 +118,34 @@ class AbrController:
         now = float(now_s)
         rtt_ms = float(link.rtt_p50_ms)
         self._record_rtt(rtt_ms, now)
+        rtt_min = self._rtt_min()
+
+        loss_pct = float(report.frame_loss_pct)
+        rx_kbps = float(report.video_rx_kbps)
+
+        # The first post-apply sample is a step in the path delay, not a
+        # queue: re-base the RTT minimum and the loss baseline (K51).
+        if self.rtt_step.update(rtt_ms, rtt_min, now):
+            self._rtt_samples.clear()
+            if math.isfinite(rtt_ms) and rtt_ms > 0.0:
+                self._rtt_samples.append((now, rtt_ms))
+                rtt_min = rtt_ms
+            else:
+                rtt_min = None
+            self.loss_baseline.reset()
+
+        # Judge this sample against the pre-tick baseline; steady random loss
+        # converges into that baseline and stops signalling (K51). Samples
+        # taken while the RTT is inflated are not folded in: they are queue
+        # loss the controller itself caused. A possible delay step suppresses
+        # both signals until it is confirmed, so the first post-apply tick
+        # cannot cut before the re-base.
+        packet_loss = packet_loss_pct(loss_pct, rx_kbps)
+        step_pending = self.rtt_step.pending()
+        loss_signal = not step_pending and self.loss_baseline.is_above(packet_loss)
+        rtt_signal = not step_pending and self._rtt_inflated(rtt_ms, rtt_min)
+        if math.isfinite(rx_kbps) and rx_kbps > 0.0:
+            self.loss_baseline.observe(packet_loss, now, congested=rtt_signal)
 
         if now - self._last_change_s < CHANGE_INTERVAL_S:
             return None
@@ -110,21 +154,26 @@ class AbrController:
 
         high = min(MAX_KBPS, float(budget_video_kbps))
         low = MIN_KBPS
-        loss_pct = float(report.frame_loss_pct)
-        rtt_min = self._rtt_min()
 
-        decrease = (not math.isnan(loss_pct) and loss_pct > LOSS_TRIGGER_PCT) or self._rtt_inflated(
-            rtt_ms, rtt_min
-        )
-        if decrease:
+        if loss_signal or rtt_signal:
             target = self.current_kbps * DECREASE_FACTOR
             self._slow_start = False
         elif self._slow_start:
             target = self.current_kbps + SLOW_START_STEP_KBPS
-        elif float(report.video_rx_kbps) >= 0.9 * self.current_kbps:
-            target = self.current_kbps + INCREASE_STEP_KBPS
         else:
-            target = float(self.current_kbps)
+            # The receiver is keeping up with the target once the frames lost
+            # on the link are accounted for. Without that correction a steady
+            # lossy link could never climb off the floor even though nothing
+            # is congested.
+            expected_kbps = (
+                self.current_kbps * max(0.0, 1.0 - loss_pct / 100.0)
+                if math.isfinite(loss_pct)
+                else float("inf")
+            )
+            if math.isfinite(rx_kbps) and rx_kbps > 0.0 and rx_kbps >= 0.9 * expected_kbps:
+                target = self.current_kbps + INCREASE_STEP_KBPS
+            else:
+                target = float(self.current_kbps)
 
         new_kbps = int(round(max(low, min(target, high))))
         if new_kbps == self.current_kbps:
