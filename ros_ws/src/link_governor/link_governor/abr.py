@@ -60,13 +60,16 @@ RTT_TRIGGER_RATIO = 1.5
 # An absolute floor keeps micro-jitter from cutting while remaining negligible
 # against the 100-600 ms gate conditions, where the ratio dominates.
 RTT_TRIGGER_MIN_MS = 50.0
-RTT_MIN_WINDOW_S = 10.0
+# The baseline must outlive a persistent queue: with a 10 s window a full
+# netem queue becomes the new minimum and its own inflation disappears. A
+# sweep cell is 30 s, so 60 s keeps the path delay as the reference (K51).
+RTT_MIN_WINDOW_S = 60.0
 CHANGE_INTERVAL_S = 1.0
 HOLD_AFTER_DECREASE_S = 3.0
 
 
 class AbrController:
-    """AIMD bitrate controller with a 10 s RTT minimum and a post-cut hold."""
+    """AIMD bitrate controller with a 60 s path-RTT minimum and a post-cut hold."""
 
     def __init__(
         self,
@@ -76,6 +79,7 @@ class AbrController:
         rtt_step: RttStepDetector | None = None,
     ) -> None:
         self.current_kbps = int(initial_kbps)
+        self._initial_kbps = int(initial_kbps)
         self.loss_baseline = loss_baseline if loss_baseline is not None else LossBaseline()
         self.rtt_step = rtt_step if rtt_step is not None else RttStepDetector()
         self._rtt_samples: deque[tuple[float, float]] = deque()
@@ -133,6 +137,13 @@ class AbrController:
             else:
                 rtt_min = None
             self.loss_baseline.reset()
+            # A new link starts from the conservative start again (K51): the
+            # pre-impairment target was learned on a different path.
+            self.current_kbps = self._initial_kbps
+            self._slow_start = True
+            self._last_change_s = float("-inf")
+            self._hold_until_s = float("-inf")
+            return self.current_kbps
 
         # Judge this sample against the pre-tick baseline; steady random loss
         # converges into that baseline and stops signalling (K51). Samples

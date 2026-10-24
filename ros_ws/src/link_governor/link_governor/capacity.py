@@ -66,7 +66,7 @@ DEFAULT_SLOW_START_FACTOR = 2.0
 DEFAULT_DECREASE_FACTOR = 0.8
 DEFAULT_LOSS_THRESHOLD_PCT = 5.0
 DEFAULT_RTT_INFLATION_RATIO = 1.5
-DEFAULT_RTT_WINDOW_S = 10.0
+DEFAULT_RTT_WINDOW_S = 60.0
 DEFAULT_STALENESS_S = 2.0
 DEFAULT_LOSS_BASELINE_TAU_S = 15.0
 DEFAULT_LOSS_MARGIN_PCT = 8.0
@@ -357,6 +357,12 @@ class CapacityEstimator:
             else:
                 rtt_min = None
             self.loss_baseline.reset()
+            # A new link starts from the conservative start again (K51): the
+            # delivered floor and the probe learned on the old path do not
+            # describe this one.
+            self._delivered.clear()
+            self.capacity_kbps = self._clamp(self.initial_kbps)
+            self.slow_start = True
 
         # The baseline is judged before this sample is folded in, and it is
         # frozen while the RTT is inflated: that loss came from our own queue.

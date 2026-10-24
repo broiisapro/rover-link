@@ -170,10 +170,9 @@ def test_delay_step_does_not_cut():
             is None
         )
     for second in range(5, 12):
-        assert (
-            controller.step(
-                _report(video_rx_kbps=2000.0), _link(rtt_p50_ms=200.0), 2000.0, float(second)
-            )
-            is None
+        controller.step(
+            _report(video_rx_kbps=2000.0), _link(rtt_p50_ms=200.0), 2000.0, float(second)
         )
+    # The delay step re-bases the controller to the conservative start; it
+    # never cuts below that on the step itself.
     assert controller.current_kbps == 2000

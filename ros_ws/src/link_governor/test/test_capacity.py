@@ -337,6 +337,7 @@ def test_delay_step_rebases_instead_of_backing_off():
         )
         for second in range(5, 15)
     ]
-    # The delay step is re-based, so the estimate never treats it as a queue.
-    assert min(values) >= before
+    # The delay step re-bases the estimate to the conservative start and the
+    # slow start probes up again; it never cuts below the initial value.
+    assert min(values) == pytest.approx(200.0)
     assert values[-1] > before
