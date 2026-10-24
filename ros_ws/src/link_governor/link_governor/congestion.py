@@ -86,6 +86,7 @@ class LossBaseline:
         margin_pct: float = DEFAULT_MARGIN_PCT,
         relative_margin: float = DEFAULT_RELATIVE_MARGIN,
         minimum_pct: float = 0.0,
+        confirmations: int = 2,
     ) -> None:
         if tau_s <= 0:
             raise ValueError("tau_s must be positive")
@@ -95,12 +96,16 @@ class LossBaseline:
             raise ValueError("relative_margin must not be negative")
         if minimum_pct < 0:
             raise ValueError("minimum_pct must not be negative")
+        if confirmations < 1:
+            raise ValueError("confirmations must be at least 1")
         self.tau_s = float(tau_s)
         self.margin_pct = float(margin_pct)
         self.relative_margin = float(relative_margin)
         self.minimum_pct = float(minimum_pct)
+        self.confirmations = int(confirmations)
         self.loss_pct: float | None = None
         self._last_s: float | None = None
+        self._streak = 0
 
     def threshold_pct(self) -> float:
         """The loss above which a sample is 'clearly above' the baseline."""
@@ -117,6 +122,20 @@ class LossBaseline:
         if self.loss_pct is None or not math.isfinite(loss_pct):
             return False
         return loss_pct > self.threshold_pct()
+
+    def confirmed(self, loss_pct: float) -> bool:
+        """Whether the rise is sustained enough to act on.
+
+        One above-threshold sample is not enough: a receiver report whose
+        window happened to contain no frame (a stall, a keyframe gap) reads
+        100 % loss and would otherwise end the slow start and cut on a clean
+        link. Two consecutive ticks are required.
+        """
+        if self.is_above(loss_pct):
+            self._streak += 1
+        else:
+            self._streak = 0
+        return self._streak >= self.confirmations
 
     def observe(self, loss_pct: float, now_s: float, *, congested: bool) -> None:
         """Fold one sample into the baseline.
@@ -145,6 +164,7 @@ class LossBaseline:
         """Forget the baseline so the next sample seeds it again."""
         self.loss_pct = None
         self._last_s = None
+        self._streak = 0
 
 
 class RttStepDetector:

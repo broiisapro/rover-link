@@ -55,11 +55,18 @@ INCREASE_STEP_KBPS = 200.0
 # probe climbs faster than the steady AIMD step (issue #142). The budget still
 # clamps every tick, so this cannot overshoot the video allocation.
 SLOW_START_STEP_KBPS = 400.0
+# A frame that spans many packets almost never survives a lossy link. Once
+# most frames are lost the stream is unusable whatever the target, so the
+# controller backs off even when the loss itself is steady and expected
+# (K51): the point is to keep frames small enough to be delivered, not to
+# chase the ceiling. This is a quality guard, not the old "any loss cuts".
+FRAME_LOSS_CEILING_PCT = 50.0
 RTT_TRIGGER_RATIO = 1.5
 # The 50 % rule alone treats scheduler jitter on a 1-2 ms loopback as a queue.
 # An absolute floor keeps micro-jitter from cutting while remaining negligible
-# against the 100-600 ms gate conditions, where the ratio dominates.
-RTT_TRIGGER_MIN_MS = 50.0
+# against the 100-600 ms gate conditions, where a full netem queue still
+# adds about 100-150 ms.
+RTT_TRIGGER_MIN_MS = 100.0
 # The baseline must outlive a persistent queue: with a 10 s window a full
 # netem queue becomes the new minimum and its own inflation disappears. A
 # sweep cell is 30 s, so 60 s keeps the path delay as the reference (K51).
@@ -153,7 +160,10 @@ class AbrController:
         # cannot cut before the re-base.
         packet_loss = packet_loss_pct(loss_pct, rx_kbps)
         step_pending = self.rtt_step.pending()
-        loss_signal = not step_pending and self.loss_baseline.is_above(packet_loss)
+        loss_signal = not step_pending and self.loss_baseline.confirmed(packet_loss)
+        frame_loss_high = (
+            not step_pending and math.isfinite(loss_pct) and loss_pct > FRAME_LOSS_CEILING_PCT
+        )
         rtt_signal = not step_pending and self._rtt_inflated(rtt_ms, rtt_min)
         if math.isfinite(rx_kbps) and rx_kbps > 0.0:
             self.loss_baseline.observe(packet_loss, now, congested=rtt_signal)
@@ -166,25 +176,19 @@ class AbrController:
         high = min(MAX_KBPS, float(budget_video_kbps))
         low = MIN_KBPS
 
-        if loss_signal or rtt_signal:
+        if loss_signal or rtt_signal or frame_loss_high:
             target = self.current_kbps * DECREASE_FACTOR
             self._slow_start = False
         elif self._slow_start:
             target = self.current_kbps + SLOW_START_STEP_KBPS
+        elif math.isfinite(rx_kbps) and rx_kbps > 0.0 and rx_kbps >= 0.9 * self.current_kbps:
+            # The FR-1.12 gate. On a lossy link the delivered rate stays below
+            # 90 % of the target once frames are large, so the target settles
+            # at a moderate rate instead of consuming the whole budget; the
+            # slow start above is what guarantees it is not at the floor.
+            target = self.current_kbps + INCREASE_STEP_KBPS
         else:
-            # The receiver is keeping up with the target once the frames lost
-            # on the link are accounted for. Without that correction a steady
-            # lossy link could never climb off the floor even though nothing
-            # is congested.
-            expected_kbps = (
-                self.current_kbps * max(0.0, 1.0 - loss_pct / 100.0)
-                if math.isfinite(loss_pct)
-                else float("inf")
-            )
-            if math.isfinite(rx_kbps) and rx_kbps > 0.0 and rx_kbps >= 0.9 * expected_kbps:
-                target = self.current_kbps + INCREASE_STEP_KBPS
-            else:
-                target = float(self.current_kbps)
+            target = float(self.current_kbps)
 
         new_kbps = int(round(max(low, min(target, high))))
         if new_kbps == self.current_kbps:

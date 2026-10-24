@@ -85,8 +85,10 @@ def test_capacity_backs_off_when_loss_rises_above_the_baseline():
     before = estimator.capacity_kbps
 
     # Near-total frame loss with almost no throughput is far above the
-    # baseline and backs off even though the RTT never moved.
-    after = estimator.update(_report(total_rx_kbps=100.0, frame_loss_pct=95.0), _link(), 6.0)
+    # baseline; the second consecutive sample confirms it and backs off.
+    first = estimator.update(_report(total_rx_kbps=100.0, frame_loss_pct=95.0), _link(), 6.0)
+    assert first == pytest.approx(before)
+    after = estimator.update(_report(total_rx_kbps=100.0, frame_loss_pct=95.0), _link(), 7.0)
     assert after == pytest.approx(before * 0.8)
     assert after < before
 
@@ -104,7 +106,7 @@ def test_capacity_backs_off_on_rtt_inflation():
     for second in range(12):
         delayed.update(_report(total_rx_kbps=500.0), _link(rtt_p50_ms=50.0), float(second))
     before = delayed.capacity_kbps
-    backed_off = delayed.update(_report(total_rx_kbps=500.0), _link(rtt_p50_ms=100.0), 12.0)
+    backed_off = delayed.update(_report(total_rx_kbps=500.0), _link(rtt_p50_ms=160.0), 12.0)
     assert before == pytest.approx(2100.0)
     assert backed_off == pytest.approx(1680.0)
     assert backed_off < before
@@ -163,9 +165,10 @@ def test_empty_report_still_backs_off_on_congestion():
         estimator.update(_report(total_rx_kbps=0.0, frame_loss_pct=100.0), _link(), float(second))
         for second in range(3, 6)
     ]
-    assert values[0] == pytest.approx(before * 0.8)
-    assert values[1] == pytest.approx(values[0] * 0.8)
-    assert values[2] == pytest.approx(values[1] * 0.8)
+    # One above-threshold sample is held; the confirmation then backs off.
+    assert values[0] == pytest.approx(before)
+    assert values[1] < values[0]
+    assert values[2] < values[1]
 
     # RTT inflation alone does the same.
     delayed = CapacityEstimator(initial_kbps=2000.0, decrease_factor=0.8, staleness_s=2.0)

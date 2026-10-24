@@ -369,7 +369,7 @@ class CapacityEstimator:
         # A possible delay step suppresses both signals until it is confirmed,
         # so the first post-apply tick cannot cut before the re-base.
         step_pending = self.rtt_step.pending()
-        loss_signal = not step_pending and self.loss_baseline.is_above(packet_loss)
+        loss_signal = not step_pending and self.loss_baseline.confirmed(packet_loss)
         rtt_signal = (
             not step_pending
             and rtt_min is not None

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from link_governor.abr import HOLD_AFTER_DECREASE_S, AbrController
+from link_governor.congestion import LossBaseline
 from rover_link_msgs.msg import LinkQuality, ReceiverReport
 
 
@@ -30,18 +31,20 @@ def _link(rtt_p50_ms: float = 5.0, rx_kbps: float = 0.0) -> LinkQuality:
 def test_steady_loss_does_not_cut_the_target():
     """K51: a constant random loss is the link's baseline, not congestion."""
     controller = AbrController(initial_kbps=2000)
-    # 50 % frame loss at ~1000 kbit/s delivered: about 16 KiB frames, so the
-    # sample is roughly 5.6 % packet loss on every tick, all run long.
+    # 40 % frame loss at ~1000 kbit/s delivered: about 16 KiB frames, so the
+    # sample is roughly 4 % packet loss on every tick, all run long.
     for second in range(30):
         changed = controller.step(
-            _report(loss_pct=50.0, video_rx_kbps=1000.0), _link(), 2000.0, float(second)
+            _report(loss_pct=40.0, video_rx_kbps=1000.0), _link(), 2000.0, float(second)
         )
         assert changed is None
     assert controller.current_kbps == 2000
 
 
 def test_loss_rising_above_the_baseline_cuts():
-    controller = AbrController(initial_kbps=2000)
+    controller = AbrController(
+        initial_kbps=2000, slow_start=False, loss_baseline=LossBaseline(confirmations=1)
+    )
     for second in range(20):
         # A low steady loss keeps the target pinned only because the budget
         # already caps it at 2000; the baseline settles around 0.3 %.
@@ -54,7 +57,7 @@ def test_loss_rising_above_the_baseline_cuts():
     assert controller.current_kbps == 2000
 
     # Near-total frame loss with almost no throughput is far above that
-    # baseline and cuts even though the RTT never moved.
+    # baseline and cuts (confirmation is tested in test_congestion.py).
     assert (
         controller.step(_report(loss_pct=95.0, video_rx_kbps=50.0), _link(), 2500.0, 20.0) == 1700
     )
@@ -63,7 +66,7 @@ def test_loss_rising_above_the_baseline_cuts():
 def test_rtt_inflation_still_cuts():
     controller = AbrController(slow_start=False)
     assert controller.step(_report(), _link(rtt_p50_ms=50.0), 2500.0, 0.0) is None
-    assert controller.step(_report(), _link(rtt_p50_ms=100.0), 2500.0, 1.0) == 1700
+    assert controller.step(_report(), _link(rtt_p50_ms=160.0), 2500.0, 1.0) == 1700
 
 
 def test_additive_increase():
@@ -92,7 +95,7 @@ def test_rate_limit_one_change_per_second():
 def test_hold_after_decrease():
     controller = AbrController(slow_start=False)
     assert controller.step(_report(), _link(rtt_p50_ms=50.0), 2500.0, 0.0) is None
-    assert controller.step(_report(), _link(rtt_p50_ms=100.0), 2500.0, 1.0) == 1700
+    assert controller.step(_report(), _link(rtt_p50_ms=160.0), 2500.0, 1.0) == 1700
     assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 2.0) is None
     assert controller.step(_report(video_rx_kbps=2000.0), _link(), 2500.0, 3.0) is None
     assert (
@@ -135,7 +138,7 @@ def test_slow_start_probes_without_receiver_evidence():
 
 
 def test_slow_start_ends_on_the_first_congestion_signal():
-    controller = AbrController(initial_kbps=500)
+    controller = AbrController(initial_kbps=500, loss_baseline=LossBaseline(confirmations=1))
     assert controller.step(_report(video_rx_kbps=500.0), _link(), 2500.0, 0.0) == 900
     # A loss rise above the seeded baseline ends the slow start and cuts.
     assert controller.step(_report(loss_pct=40.0, video_rx_kbps=200.0), _link(), 2500.0, 1.0) == 765
@@ -153,10 +156,11 @@ def test_loopback_jitter_is_not_congestion():
     assert (
         controller.step(_report(video_rx_kbps=2400.0), _link(rtt_p50_ms=11.8), 2500.0, 1.0) == 2500
     )
-    # The queue case on a 50 ms path is covered by
-    # test_rtt_inflation_still_cuts; a 1 -> 100 ms jump here is a delay step
-    # and the detector waits for it to settle instead of cutting.
-    assert controller.step(_report(), _link(rtt_p50_ms=100.0), 2500.0, 2.0) is None
+    # A queue on a 50 ms path still cuts (covered in detail by
+    # test_rtt_inflation_still_cuts).
+    queue = AbrController(initial_kbps=2000, slow_start=False)
+    assert queue.step(_report(), _link(rtt_p50_ms=50.0), 2500.0, 0.0) is None
+    assert queue.step(_report(), _link(rtt_p50_ms=160.0), 2500.0, 1.0) == 1700
 
 
 def test_delay_step_does_not_cut():
