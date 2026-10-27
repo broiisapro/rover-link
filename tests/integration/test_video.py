@@ -73,8 +73,17 @@ def _wait_for_window(
 
 
 def _kbps(records: list[dict], t_lo_ns: int, t_hi_ns: int) -> float:
+    """Encoded byte rate over a window: one access unit per ``frame_seq``.
+
+    The encoder may publish a second copy of a frame (decision K53); that copy
+    is wire load and is counted in the receiver report, not in the encoded
+    rate this helper measures.
+    """
     window = [record for record in records if t_lo_ns <= record["t_sent_ns"] <= t_hi_ns]
-    total_bytes = sum(record["bytes"] for record in window)
+    first = {}
+    for record in window:
+        first.setdefault(record["frame_seq"], record)
+    total_bytes = sum(record["bytes"] for record in first.values())
     duration_s = (t_hi_ns - t_lo_ns) / 1e9
     return total_bytes * 8 / 1000 / duration_s
 
@@ -145,8 +154,18 @@ def test_bitrate_command_changes_frame_bytes_rate(stack):
     records = _wait_for_records(video_tx, 90)
     assert len(records) >= 90, f"only {len(records)} video_tx records"
 
-    now_ns = time.time_ns()
-    before = _kbps(records, now_ns - 4_000_000_000, now_ns)
+    # The target passed 1500 kbit/s a moment ago; the encoder's byte rate
+    # follows it within a few frames. Wait for the measured window to catch
+    # up instead of sampling the ramp.
+    before = 0.0
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        records = _read_jsonl(video_tx)
+        now_ns = time.time_ns()
+        before = _kbps(records, now_ns - 4_000_000_000, now_ns)
+        if before > 1200.0:
+            break
+        time.sleep(1.0)
     assert before > 1200.0, f"baseline rate {before:.1f} kbit/s is not the encoded target"
 
     publish = stack.exec(
