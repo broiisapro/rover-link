@@ -43,7 +43,17 @@ def _is_loopback(peer: str) -> bool:
 def _records(path: Path) -> list[dict]:
     if not path.is_file():
         return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    lines = [line for line in path.read_text().splitlines() if line.strip()]
+    records = []
+    for index, line in enumerate(lines):
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            # Reading a live stream can catch the producer's write in progress.
+            if index == len(lines) - 1:
+                break
+            raise
+    return records
 
 
 def _router_log(stack, side: str) -> str:
