@@ -78,9 +78,7 @@ class FakeContainerExec:
         if commands[:4] == ["ip", "-o", "route", "get"]:
             return _completed(commands, stdout=IP_ROUTE)
         if commands[:3] == ["tc", "qdisc", "replace"]:
-            if not self.replace_ok:
-                return _completed(commands, returncode=2, stderr=self.replace_error)
-            return _completed(commands)
+            raise AssertionError("apply must rebuild the qdisc, not replace it")
         if commands[:3] == ["tc", "qdisc", "add"]:
             if not self.replace_ok:
                 return _completed(commands, returncode=2, stderr=self.replace_error)
@@ -259,7 +257,7 @@ def test_apply_commands_exact():
     expected = [
         "tc",
         "qdisc",
-        "replace",
+        "add",
         "dev",
         "eth1",
         "root",
@@ -275,9 +273,106 @@ def test_apply_commands_exact():
     ]
     for side in ("rover", "base"):
         assert (side, expected) in runner.calls
+        assert (side, ["tc", "qdisc", "del", "dev", "eth1", "root"]) in runner.calls
         assert (side, ["tc", "-j", "qdisc", "show", "dev", "eth1"]) in runner.calls
     assert readback.ok is True
     assert readback.rover == load_fixture("netem_delay_loss_rate.json")
+
+
+class StatefulTcExec:
+    """Fake ``exec_in`` that keeps one root netem qdisc per side.
+
+    ``tc qdisc replace`` merges the new clauses into the existing qdisc and
+    keeps every clause the command omits: this is the behaviour the real
+    kernel showed and the reason ``apply`` rebuilds the qdisc. ``tc qdisc
+    add`` starts from an empty specification and ``del`` removes it.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, list[str]]] = []
+        self.qdiscs: dict[str, dict] = {}
+
+    @staticmethod
+    def _parse(args: list[str]) -> dict:
+        options: dict = {}
+        index = 0
+        while index < len(args):
+            clause = args[index]
+            if clause == "delay":
+                milliseconds = float(args[index + 1].removesuffix("ms"))
+                options["delay"] = {"delay": milliseconds / 1000.0}
+                index += 2
+                if index < len(args) and args[index].endswith("ms"):
+                    options["delay"]["jitter"] = float(args[index].removesuffix("ms")) / 1000.0
+                    index += 3  # jitter, distribution, normal
+            elif clause == "loss":
+                if args[index + 1] == "gemodel":
+                    p, r, h, k = (float(value) for value in args[index + 2 : index + 6])
+                    options["loss-gemodel"] = {"p": p, "r": r, "1-h": h, "1-k": k}
+                    index += 6
+                else:
+                    options["loss-random"] = {"loss": float(args[index + 1].rstrip("%")) / 100.0}
+                    index += 2
+            elif clause == "rate":
+                options["rate"] = {
+                    "rate": float(args[index + 1].removesuffix("kbit")) * 1000.0 / 8.0
+                }
+                index += 2
+            elif clause == "limit":
+                options["limit"] = int(args[index + 1])
+                index += 2
+            else:
+                raise AssertionError(f"unexpected netem clause: {clause}")
+        return options
+
+    def _readback(self, side: str) -> str:
+        options = self.qdiscs.get(side)
+        if options is None:
+            return "[]"
+        return json.dumps([{"kind": "netem", "handle": "8001:", "root": True, "options": options}])
+
+    def __call__(self, side: str, argv):
+        commands = list(argv)
+        self.calls.append((side, commands))
+        if commands[:2] == ["getent", "hosts"]:
+            return _completed(commands, stdout=GETENT)
+        if commands[:4] == ["ip", "-o", "route", "get"]:
+            return _completed(commands, stdout=IP_ROUTE)
+        if commands[:3] in (["tc", "qdisc", "add"], ["tc", "qdisc", "replace"]):
+            new = self._parse(commands[7:])
+            if commands[2] == "replace" and side in self.qdiscs:
+                self.qdiscs[side].update(new)
+            else:
+                self.qdiscs[side] = new
+            return _completed(commands)
+        if commands[:3] == ["tc", "qdisc", "del"]:
+            if side not in self.qdiscs:
+                return _completed(
+                    commands, returncode=2, stderr="RTNETLINK answers: No such file or directory\n"
+                )
+            del self.qdiscs[side]
+            return _completed(commands)
+        if commands[:4] == ["tc", "-j", "qdisc", "show"]:
+            return _completed(commands, stdout=self._readback(side))
+        raise AssertionError(f"unexpected command: {(side, commands)}")
+
+
+def test_apply_clears_clauses_the_new_condition_omits():
+    runner = StatefulTcExec()
+    backend = NetemBackend(runner)
+
+    backend.apply(params(rate_kbit=500, loss_pct=0.0, limit_pkts=None))
+    assert runner.qdiscs["rover"]["rate"] == {"rate": 62500.0}
+
+    backend.apply(params(rate_kbit=None, loss_pct=5.0, limit_pkts=None))
+
+    for side in ("rover", "base"):
+        assert "rate" not in runner.qdiscs[side]
+        assert "limit" not in runner.qdiscs[side]
+        assert runner.qdiscs[side]["loss-random"] == {"loss": 0.05}
+    assert readback_matches(
+        params(rate_kbit=None, loss_pct=5.0, limit_pkts=None), json.loads(runner._readback("rover"))
+    )
 
 
 def test_apply_reports_command_failure():

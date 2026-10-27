@@ -174,6 +174,51 @@ def test_resume_line_refuses_nan() -> None:
         report.render_resume_line(rows, None)
 
 
+def _baseline_teleop_rows(**overrides: object) -> list[dict]:
+    rows = resume_rows()
+    for row in rows:
+        if row["condition_id"] == "c03_l20_d100_r2000" and row["profile"] == "baseline":
+            row.update(overrides)
+    return rows
+
+
+def test_resume_line_reports_an_undeliverable_baseline() -> None:
+    rows = _baseline_teleop_rows(teleop_p95_ms=float("nan"), teleop_delivery=0.01)
+
+    line = report.render_resume_line(rows, None)
+
+    assert line == (
+        "Rover Link — teleop p95 250 ms at 20% loss (stock: under 5% delivered); "
+        "video stalls cut 80% under an 800 kbit/s cap"
+    )
+    assert "stock: under 5% delivered" in line
+
+
+def test_resume_line_still_refuses_a_baseline_nan_without_undeliverable_delivery() -> None:
+    rows = _baseline_teleop_rows(teleop_p95_ms=float("nan"), teleop_delivery=0.5)
+
+    with pytest.raises(ValueError, match="NaN"):
+        report.render_resume_line(rows, None)
+
+
+def test_resume_line_refuses_a_tuned_nan_even_when_undelivered() -> None:
+    rows = resume_rows()
+    for row in rows:
+        if row["condition_id"] == "c03_l20_d100_r2000" and row["profile"] == "tuned":
+            row.update(teleop_p95_ms=float("nan"), teleop_delivery=0.01)
+
+    with pytest.raises(ValueError, match="NaN"):
+        report.render_resume_line(rows, None)
+
+
+def test_resume_line_uses_the_number_for_a_delivered_baseline() -> None:
+    rows = _baseline_teleop_rows(teleop_delivery=0.01)
+
+    line = report.render_resume_line(rows, None)
+
+    assert "(stock 500 ms)" in line
+
+
 def test_resume_line_refuses_zero_baseline_stall() -> None:
     rows = resume_rows()
     for row in rows:

@@ -7,8 +7,10 @@ resume line filled from fixed definitions: X is the tuned ``teleop_p95_ms``
 median at ``l20_d100_r2000``, B the baseline median there, Y is
 ``100 * (1 - tuned / baseline)`` of ``video_stall_pct`` at ``l5_d100_r800``
 (integers, rounded half up), and Z is ``failsafe_ms`` from ``bypass.json``
-when the file is present. A contended row or a NaN used by the definitions
-refuses the line with an error.
+when the file is present. A contended row, or a NaN on the tuned side, refuses
+the line with an error. A baseline teleop NaN is accepted only when the
+baseline delivery is below :data:`UNDELIVERABLE_DELIVERY` (decision K46); the
+stock clause then reads ``stock: under 5% delivered`` instead of a number.
 """
 
 from __future__ import annotations
@@ -27,6 +29,8 @@ REPORT_FILE = "report.md"
 BYPASS_FILE = "bypass.json"
 TELEOP_CONDITION = "l20_d100_r2000"
 VIDEO_CONDITION = "l5_d100_r800"
+UNDELIVERABLE_DELIVERY = 0.05
+DELIVERY_FOR_METRIC = {"teleop_p95_ms": "teleop_delivery"}
 
 EMULATION_NOTE = (
     "Every result in this report is emulated: the rover and base are two "
@@ -137,7 +141,14 @@ def _select(rows: list[dict[str, Any]], suffix: str, profile: str) -> list[dict[
     ]
 
 
-def _aggregate(rows: list[dict[str, Any]], suffix: str, profile: str, column: str) -> float:
+def _aggregate(
+    rows: list[dict[str, Any]],
+    suffix: str,
+    profile: str,
+    column: str,
+    *,
+    undeliverable_ok: bool = False,
+) -> float | None:
     selected = _select(rows, suffix, profile)
     if not selected:
         raise ValueError(f"no {profile} rows for condition *{suffix} in summary.csv")
@@ -149,24 +160,43 @@ def _aggregate(rows: list[dict[str, Any]], suffix: str, profile: str, column: st
         )
         raise ValueError(f"resume line refuses contended data: {labels}")
     if any(math.isnan(value) for value in values):
+        if undeliverable_ok and _is_undeliverable(selected, column):
+            return None
         raise ValueError(f"resume line refuses NaN in {column} for condition *{suffix} ({profile})")
     return float(median(values))
 
 
+def _is_undeliverable(rows: list[dict[str, Any]], column: str) -> bool:
+    """True when a NaN metric is explained by delivery below 0.05 (K46)."""
+    delivery_column = DELIVERY_FOR_METRIC.get(column)
+    if delivery_column is None:
+        return False
+    deliveries = [float(row[delivery_column]) for row in rows]
+    if any(math.isnan(value) for value in deliveries):
+        return False
+    return float(median(deliveries)) < UNDELIVERABLE_DELIVERY
+
+
 def render_resume_line(rows: list[dict[str, Any]], bypass: dict[str, Any] | None) -> str:
     tuned_teleop = _aggregate(rows, TELEOP_CONDITION, "tuned", "teleop_p95_ms")
-    baseline_teleop = _aggregate(rows, TELEOP_CONDITION, "baseline", "teleop_p95_ms")
+    baseline_teleop = _aggregate(
+        rows, TELEOP_CONDITION, "baseline", "teleop_p95_ms", undeliverable_ok=True
+    )
     tuned_stall = _aggregate(rows, VIDEO_CONDITION, "tuned", "video_stall_pct")
     baseline_stall = _aggregate(rows, VIDEO_CONDITION, "baseline", "video_stall_pct")
     if baseline_stall == 0:
         raise ValueError("resume line cannot compute the stall reduction: baseline stall is 0")
 
     teleop_ms = round_half_up(tuned_teleop)
-    stock_ms = round_half_up(baseline_teleop)
+    stock = (
+        "stock: under 5% delivered"
+        if baseline_teleop is None
+        else f"stock {round_half_up(baseline_teleop)} ms"
+    )
     stall_cut = round_half_up(100.0 * (1.0 - tuned_stall / baseline_stall))
 
     line = (
-        f"Rover Link — teleop p95 {teleop_ms} ms at 20% loss (stock {stock_ms} ms); "
+        f"Rover Link — teleop p95 {teleop_ms} ms at 20% loss ({stock}); "
         f"video stalls cut {stall_cut}% under an 800 kbit/s cap"
     )
     failsafe_ms = bypass.get("failsafe_ms") if bypass else None
