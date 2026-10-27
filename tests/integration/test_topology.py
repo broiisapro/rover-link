@@ -63,6 +63,78 @@ def _udp_datagrams(stack, side: str) -> int:
     raise AssertionError(f"no UdpOutDatagrams counter in:\n{result.stdout}")
 
 
+def _udp_router_sockets(stack, side: str = "rover") -> tuple[list[str], str]:
+    result = stack.exec(side, "ss", "-uanp", timeout=30.0)
+    assert result.returncode == 0, result.stderr
+    lines = [
+        line
+        for line in result.stdout.splitlines()
+        if ":7447" in line and "rmw_zenohd" in line and line.startswith("UNCONN")
+    ]
+    return lines, result.stdout
+
+
+def _wait_for_udp_router_socket(stack, side: str = "rover", timeout_s: float = 30.0) -> list[str]:
+    """Wait until the router's best-effort UDP socket exists.
+
+    The router binds it during startup; ``ss`` can be sampled before it
+    appears even though the TCP listener is already up.
+    """
+    deadline = time.monotonic() + timeout_s
+    output = ""
+    while True:
+        lines, output = _udp_router_sockets(stack, side)
+        if lines:
+            return lines
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"no UDP socket owned by rmw_zenohd on :7447:\n{output}")
+        time.sleep(0.5)
+
+
+def _radio_tcp_links(stack, side: str = "rover") -> tuple[list[str], str]:
+    result = stack.exec(side, "ss", "-tanp", timeout=30.0)
+    assert result.returncode == 0, result.stderr
+    lines = [
+        line
+        for line in result.stdout.splitlines()
+        if ":7447" in line and "rmw_zenohd" in line and "172." in line
+    ]
+    return lines, result.stdout
+
+
+def _wait_for_radio_tcp_link(stack, side: str = "rover", timeout_s: float = 30.0) -> list[str]:
+    deadline = time.monotonic() + timeout_s
+    output = ""
+    while True:
+        lines, output = _radio_tcp_links(stack, side)
+        if lines:
+            return lines
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"no radio TCP link owned by rmw_zenohd:\n{output}")
+        time.sleep(0.5)
+
+
+def _router_log_has_links(stack, side: str) -> tuple[bool, str]:
+    log = _router_log(stack, side)
+    accepted = [line for line in log.splitlines() if "link accepted" in line]
+    udp = [line for line in accepted if "src: udp/" in line and "is_reliable: false" in line]
+    tcp = [line for line in accepted if "src: tcp/" in line and "is_reliable: true" in line]
+    return bool(udp and tcp), log
+
+
+def _wait_for_router_links(stack, side: str = "rover", timeout_s: float = 30.0) -> str:
+    """Wait until the router log records one accepted UDP and one TCP link."""
+    deadline = time.monotonic() + timeout_s
+    log = ""
+    while True:
+        ok, log = _router_log_has_links(stack, side)
+        if ok:
+            return log
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"router log has no accepted UDP+TCP link pair:\n{log}")
+        time.sleep(0.5)
+
+
 @dataclass
 class ProfileStack:
     profile: str
@@ -243,6 +315,7 @@ def test_only_router_link_crosses_radio(profile_stack):
         if ":7447" in line and "rmw_zenohd" in line and line.startswith("UNCONN")
     ]
     if profile_stack.profile == "tuned":
+        udp_router = _wait_for_udp_router_socket(profile_stack)
         assert udp_router, f"tuned profile has no best-effort UDP socket:\n{udp.stdout}"
     else:
         assert not udp_router, f"baseline profile must stay TCP-only:\n{udp.stdout}"
@@ -252,25 +325,12 @@ def test_only_router_link_crosses_radio(profile_stack):
 def test_tuned_uses_udp_for_best_effort(stack):
     _wait_for_ready(stack)
 
-    sockets = stack.exec("rover", "ss", "-uanp", timeout=30.0)
-    assert sockets.returncode == 0, sockets.stderr
-    udp_router = [
-        line
-        for line in sockets.stdout.splitlines()
-        if ":7447" in line and "rmw_zenohd" in line and line.startswith("UNCONN")
-    ]
-    assert udp_router, f"no UDP socket owned by rmw_zenohd on :7447:\n{sockets.stdout}"
+    sockets = _wait_for_udp_router_socket(stack, timeout_s=30.0)
+    assert sockets, "no UDP socket owned by rmw_zenohd on :7447"
 
-    tcp_sockets = stack.exec("rover", "ss", "-tanp", timeout=30.0)
-    assert tcp_sockets.returncode == 0, tcp_sockets.stderr
-    tcp_router = [
-        line
-        for line in tcp_sockets.stdout.splitlines()
-        if ":7447" in line and "rmw_zenohd" in line and "172." in line
-    ]
-    assert tcp_router, f"no radio TCP link owned by rmw_zenohd:\n{tcp_sockets.stdout}"
+    _wait_for_radio_tcp_link(stack, timeout_s=30.0)
 
-    log = _router_log(stack, "rover")
+    log = _wait_for_router_links(stack, "rover", timeout_s=30.0)
     assert "Zenoh can be reached at: udp/" in log, "rover log has no UDP locator"
     assert "Zenoh can be reached at: tcp/" in log, "rover log has no TCP locator"
     accepted = [line for line in log.splitlines() if "link accepted" in line]
@@ -278,17 +338,32 @@ def test_tuned_uses_udp_for_best_effort(stack):
     tcp_links = [line for line in accepted if "src: tcp/" in line and "is_reliable: true" in line]
     assert udp_links, f"router log has no accepted best-effort UDP link:\n{log}"
     assert tcp_links, f"router log has no accepted reliable TCP link:\n{log}"
-    base_log = _router_log(stack, "base")
-    assert any(
-        "src: udp/" in line and "is_reliable: false" in line for line in base_log.splitlines()
-    ), "base log has no opened UDP link"
+
+    def _base_udp_link() -> bool:
+        base_log = _router_log(stack, "base")
+        return any(
+            "src: udp/" in line and "is_reliable: false" in line for line in base_log.splitlines()
+        )
+
+    deadline = time.monotonic() + 30.0
+    while not _base_udp_link():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"base log has no opened UDP link:\n{_router_log(stack, 'base')}")
+        time.sleep(0.5)
 
     video_rx = stack.run_dir / "base" / VIDEO_RX
     before_frames = len(_records(video_rx))
     before_udp = _udp_datagrams(stack, "rover")
-    time.sleep(6.0)
-    after_frames = len(_records(video_rx))
-    after_udp = _udp_datagrams(stack, "rover")
+    after_frames = before_frames
+    after_udp = before_udp
+    started = time.monotonic()
+    deadline = started + 30.0
+    while time.monotonic() < deadline:
+        time.sleep(2.0)
+        after_frames = len(_records(video_rx))
+        after_udp = _udp_datagrams(stack, "rover")
+        if after_frames > before_frames and after_udp > before_udp:
+            break
 
     assert after_frames > before_frames, "video frames did not keep flowing"
     assert after_udp > before_udp, (
@@ -297,7 +372,7 @@ def test_tuned_uses_udp_for_best_effort(stack):
     )
     print(
         f"udp proof: {after_frames - before_frames} video frames, "
-        f"{after_udp - before_udp} UdpOutDatagrams in 6 s"
+        f"{after_udp - before_udp} UdpOutDatagrams in {time.monotonic() - started:.1f} s"
     )
 
 

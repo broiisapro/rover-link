@@ -33,12 +33,16 @@ COMPOSE_BASE = [
     str(REPO_ROOT / "docker" / "compose.yaml"),
 ]
 LOSS_PCT = 5.0
-# The ABR starts at 2000 kbit/s and steps down by 0.85 with a 3 s hold after
-# each decrease, so it needs about 45 s of loss before the video target reaches
-# the 150 kbit/s floor. This test is a steady-state resilience check: let the
-# controller settle for a minute, then measure 30 s. The transient is what the
-# sweep's 5 s warm-up measures, and it is documented in the epic-06 note.
-SETTLE_S = 60.0
+# The ABR starts conservatively (K51) and probes upward, then backs off when a
+# receiver report shows loss, so the first minute is a transient. This test is
+# a steady-state resilience check: wait until the displayable-frame rate has
+# stopped moving (two consecutive 10 s windows within 15 %), with a floor on
+# the settling time, then measure 30 s. The transient is what the sweep's 5 s
+# warm-up measures, and it is documented in the epic-06 note.
+SETTLE_MIN_S = 30.0
+SETTLE_MAX_S = 100.0
+STABLE_WINDOW_S = 10.0
+STABLE_TOLERANCE = 0.15
 MEASURE_S = 30.0
 MIN_DISPLAYABLE_FPS = 12.0
 MAX_STALL_PCT = 20.0
@@ -68,6 +72,32 @@ def _records(path: Path) -> list[dict]:
     return [
         json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
     ]
+
+
+def _displayable_fps(path: Path, span_s: float) -> float:
+    cutoff_ns = time.time_ns() - int(span_s * 1e9)
+    window = [record for record in _records(path) if record["t_recv_ns"] > cutoff_ns]
+    if not window:
+        return 0.0
+    return sum(1 for record in window if record["displayable"]) / span_s
+
+
+def _wait_until_settled(path: Path) -> tuple[float, float]:
+    """Wait until two consecutive displayable-fps windows agree within 15 %."""
+    started = time.monotonic()
+    previous = _displayable_fps(path, STABLE_WINDOW_S)
+    while True:
+        time.sleep(5.0)
+        current = _displayable_fps(path, STABLE_WINDOW_S)
+        elapsed = time.monotonic() - started
+        stable = previous > 0 and abs(current - previous) <= STABLE_TOLERANCE * max(
+            current, previous
+        )
+        if stable and elapsed >= SETTLE_MIN_S:
+            return current, elapsed
+        if elapsed >= SETTLE_MAX_S:
+            return current, elapsed
+        previous = current
 
 
 @pytest.fixture(scope="module")
@@ -129,9 +159,13 @@ def tuned_stack() -> TunedStack:
 def test_tuned_video_resilience_under_five_percent_loss(tuned_stack: TunedStack) -> None:
     backend = NetemBackend(lambda side, argv: tuned_stack.exec(side, *argv))
     params = ConditionParams(loss_pct=LOSS_PCT, loss_model="bernoulli", delay_ms=0, jitter_ms=0)
+    video_rx = tuned_stack.run_dir / "base" / "video_rx.jsonl"
     backend.apply(params)
     try:
-        time.sleep(SETTLE_S)
+        settled_fps, settle_s = _wait_until_settled(video_rx)
+        print(
+            f"5 % loss tuned: settled at {settled_fps:.1f} displayable fps after {settle_s:.0f} s"
+        )
         t_lo_ns = time.time_ns()
         time.sleep(MEASURE_S)
         t_hi_ns = time.time_ns()
@@ -142,7 +176,7 @@ def test_tuned_video_resilience_under_five_percent_loss(tuned_stack: TunedStack)
         assert show.returncode == 0, show.stderr
         assert "netem" not in show.stdout, f"{side} still has a netem qdisc:\n{show.stdout}"
 
-    records = _records(tuned_stack.run_dir / "base" / "video_rx.jsonl")
+    records = _records(video_rx)
     stats = metrics.stall_stats(records, t_lo_ns, t_hi_ns)
     print(
         f"5 % loss tuned: stall {stats.pct:.1f} %, "
