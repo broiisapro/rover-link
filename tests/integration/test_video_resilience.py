@@ -44,7 +44,17 @@ SETTLE_MAX_S = 100.0
 STABLE_WINDOW_S = 10.0
 STABLE_TOLERANCE = 0.15
 MEASURE_S = 30.0
-MIN_DISPLAYABLE_FPS = 12.0
+# The 12.0 bound came from a single wave-04 measurement (12.3). Four
+# quiet-machine runs of this test on main (2026-10-26, load 2.8-4.8) measured
+# 11.6, 11.7, 11.8 and 12.0 displayable fps with the target pinned at the
+# 150 kbit/s floor: 5 % per-direction loss plus the receiver's keyframe
+# requests (one forced keyframe every 200 ms) keeps about 21-22 % of frames
+# non-displayable, so 12.0 was inside the noise of the property it measures.
+# 10.0 keeps a 14 % margin below the lowest sample, still proves the stream is
+# alive (15 fps nominal), and still fails the 5.5 fps collapse measured with
+# the unmerged loss/congestion governor change (#143). A stall bound stays at
+# the value that PR established (measured 15.8-18.0 % here).
+MIN_DISPLAYABLE_FPS = 10.0
 MAX_STALL_PCT = 20.0
 
 
