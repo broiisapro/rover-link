@@ -53,3 +53,19 @@ Give Rover Link a complete host-side harness: one CLI that starts and stops the 
 - `results/published` (FR-1.24) is produced in Epic 07; `report --resume-line` works against any analyzed directory but the committed README numbers come later.
 - Docker-backed coverage is one real sweep cell (plus the per-direction netem test); a full quick sweep inside `make test-integration` was left out to respect the three-minute test budget, so end-to-end coverage of all six conditions is the synthetic tree plus the measured per-cell timing.
 - The G9 bypass gate depends on `bypass.json`, which Epic 06 writes; until then the gate fails closed on a missing file.
+
+## Correction note (waves 03–05)
+
+Appended after the quiet-machine audits of waves 03 and 04 and the harness fixes they produced. Nothing above changes.
+
+**Pre-flight fixes the first real sweeps forced.** Three harness bugs were fixed before the wave-03 audit, each with a regression test: (1) the sweep reused one `NetemBackend` for every cell, so its cached interface name could still point at the `ground` network from the second cell onward — the qdisc landed on the wrong interface while the readback still matched; every cell now builds a fresh backend and re-resolves each side's radio interface; (2) a producer stopped at teardown can leave a half-written final JSONL line, which used to abort `analyze` — a final line that does not parse is now ignored; (3) `condition.json`'s `image_id` came from `RL_IMAGE` or a default rather than the image the stack was running, and now falls back to `docker compose config --images`.
+
+**Rules recorded after this epic closed.**
+
+- K46: in a `tuned < baseline` latency comparison, a baseline NaN explained by a baseline delivery ratio below 0.05 counts as worse than any finite tuned value, and the gate line prints the delivery ratio; a NaN on the tuned side still fails. The rule is in `gates.py` and in the gate file's comment.
+- K54: `report --resume-line` applies the same rule. An undeliverable baseline prints `stock: under 5% delivered` instead of a number; a NaN on the tuned side still refuses the line.
+- K38: sweep cells run with `RL_RERUN_MODE=off` unless a matrix sets `rerun_mode`. Dashboard recording costs CPU and disk and is not a measured output.
+- K39: the PRD §6 sub-sweeps de-duplicate to **17** conditions, so the full sweep is 17 × 2 profiles × 3 repetitions = **102** cells. Counts shown in `report.md` come from `meta.json`, never from a hard-coded number.
+- K40: Jazzy's `ros2 bag record` has no `--include-regex`; the sweep uses `--regex '/rl/.*'`, the same intent as FR-1.14.
+
+**Quiet-machine audit numbers.** Wave 03 (2026-10-20/21, load 2–3.5, `15b1a12`): quick sweep `SWEEP COMPLETE: 12/12` in **544 s**, no contended cells, **8/9 gates** — G1 51.7 ms, G2 105.9 / 204.3 ms, G3 tuned 131.6 ms vs baseline 18167 ms, G4 0.797, **G5 44.1 % (fail)**, G6 1.000, G7/G8 pass, G9 `blackout_delivered 0`, failsafe 271.6 ms, re-arm 1017 ms; the resume rehearsal printed `teleop p95 132 ms at 20% loss (stock 18167 ms); video stalls cut 42% under an 800 kbit/s cap; failsafe 272 ms`; the single one-CPU CI run was green. Wave 04 (2026-10-23, load 2–6, `cf669d9`): **6/9 gates** — G1, G2, G3, G7, G8 and G9 pass, **G4 0.574** at c03 (was 0.797), **G5 58.4 %** at c04 (was 44.1 %) and **G6 0.158** at c02 (was 1.000); every lossy capped tuned cell showed **3 Zenoh reconnects** (wave 03: 0) once the richer video source actually loaded the link (245–587 kbit/s under loss instead of the old 150 kbit/s floor), and the two failures were traced to the tuned router's short session budget rather than to the harness. `report --resume-line` refused because the baseline teleop p95 was NaN — the K46 rule then existed only in the gates, which K54 fixed — and the end-of-wave CI run failed on a non-existent `astral-sh/setup-uv@v10` action reference, fixed in the workflows.
