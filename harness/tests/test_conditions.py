@@ -54,7 +54,9 @@ class FakeRunner:
                 return _completed(commands, stdout="172.24.0.2      base\n")
             if inner[:4] == ["ip", "-o", "route", "get"]:
                 return _completed(commands, stdout="172.24.0.2 dev eth1 src 172.24.0.3\n")
-            if inner[:3] == ["tc", "qdisc", "replace"]:
+            if inner[:3] == ["tc", "qdisc", "replace"] or inner[:3] == ["tc", "qdisc", "add"]:
+                return _completed(commands)
+            if inner[:3] == ["tc", "qdisc", "del"]:
                 return _completed(commands)
             if inner[:4] == ["tc", "-j", "qdisc", "show"]:
                 return _completed(commands, stdout=self.readback)
@@ -200,7 +202,9 @@ def test_apply_through_compose_runner(tmp_path: Path):
     )
     assert code == 0
     assert runner.called("exec -T rover getent hosts base")
-    assert runner.called("exec -T rover tc qdisc replace dev eth1 root netem")
-    assert runner.called("exec -T base tc qdisc replace dev eth1 root netem")
+    assert runner.called("exec -T rover tc qdisc del dev eth1 root")
+    assert runner.called("exec -T rover tc qdisc add dev eth1 root netem")
+    assert runner.called("exec -T base tc qdisc del dev eth1 root")
+    assert runner.called("exec -T base tc qdisc add dev eth1 root netem")
     assert runner.called("exec -T rover tc -j qdisc show dev eth1")
     assert runner.called("exec -T base tc -j qdisc show dev eth1")
