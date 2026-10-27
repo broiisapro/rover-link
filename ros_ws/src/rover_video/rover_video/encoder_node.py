@@ -64,6 +64,19 @@ MAX_PENDING_DUPLICATES = 30
 # rate and the ABR has real range to work with.
 
 
+def duplicate_limit_for(profile: str, requested: int) -> int:
+    """The effective duplication threshold: tuned only, 0 disables (K53).
+
+    The baseline profile never duplicates, even when the shared parameter file
+    carries a limit for the tuned profile.
+    """
+    if int(requested) < 0:
+        raise ValueError("duplicate_max_kbps must not be negative")
+    if profile != "tuned":
+        return 0
+    return int(requested)
+
+
 def key_int_max_for(profile: str, requested: int) -> int:
     """The keyframe interval for a profile.
 
@@ -168,6 +181,8 @@ class FrameDuplicator:
         return self.enabled and int(bitrate_kbps) <= self._max_kbps
 
     def schedule(self, copy: DuplicateCopy, now_ns: int) -> None:
+        if not self.enabled:
+            return
         if len(self._pending) >= self._max_pending:
             self._pending.popleft()
             self.dropped += 1
@@ -254,9 +269,6 @@ class EncoderNode(Node):
         codec = str(self.get_parameter("codec").value)
         bitrate_kbps = int(self.get_parameter("bitrate_kbps").value)
         duplicate_max_kbps = int(self.get_parameter("duplicate_max_kbps").value)
-        if duplicate_max_kbps < 0:
-            self.get_logger().error("duplicate_max_kbps must not be negative")
-            raise SystemExit(2)
 
         profile = os.environ.get("RL_PROFILE", "")
         if not profile:
@@ -264,9 +276,13 @@ class EncoderNode(Node):
             raise SystemExit(2)
 
         # Decision K53: duplication is a tuned-profile measure. The baseline
-        # stays byte-for-byte the stock single-copy stream even when the
-        # parameter file carries a limit for the tuned profile.
-        self._duplicator = FrameDuplicator(duplicate_max_kbps if profile == "tuned" else 0)
+        # stays the stock single-copy stream even when the parameter file
+        # carries a limit for the tuned profile.
+        try:
+            self._duplicator = FrameDuplicator(duplicate_limit_for(profile, duplicate_max_kbps))
+        except ValueError as exc:
+            self.get_logger().error(str(exc))
+            raise SystemExit(2) from None
 
         try:
             self._video_writer = EventWriter(stream_path("video_tx"))

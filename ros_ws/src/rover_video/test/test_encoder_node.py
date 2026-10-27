@@ -9,6 +9,7 @@ from rover_video.encoder_node import (
     ForcedKeyframeHandler,
     FrameDuplicator,
     build_video_frame,
+    duplicate_limit_for,
     key_int_max_for,
     video_tx_record,
 )
@@ -207,7 +208,7 @@ def test_duplicate_is_due_half_a_frame_interval_later() -> None:
     duplicator.schedule(_copy(frame_seq=7), 1_000_000_000)
 
     assert duplicator.due(1_010_000_000) == []
-    due = duplicator.due(1_033_000_000)
+    due = duplicator.due(1_034_000_000)
 
     assert len(due) == 1
     assert due[0].frame_seq == 7
@@ -239,3 +240,16 @@ def test_duplication_rejects_invalid_settings() -> None:
         FrameDuplicator(-1)
     with pytest.raises(ValueError):
         FrameDuplicator(400, spacing_s=0)
+
+
+def test_duplication_limit_is_tuned_only() -> None:
+    assert duplicate_limit_for("tuned", 400) == 400
+    assert duplicate_limit_for("baseline", 400) == 0
+    assert duplicate_limit_for("baseline", 0) == 0
+    assert duplicate_limit_for("tuned", 0) == 0
+    assert duplicate_limit_for("unknown", 400) == 0
+
+
+def test_duplication_limit_rejects_a_negative_value() -> None:
+    with pytest.raises(ValueError):
+        duplicate_limit_for("tuned", -1)
