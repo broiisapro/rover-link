@@ -5,7 +5,9 @@ from __future__ import annotations
 import pytest
 from rover_video.encoder_node import (
     BitrateCommandHandler,
+    DuplicateCopy,
     ForcedKeyframeHandler,
+    FrameDuplicator,
     build_video_frame,
     key_int_max_for,
     video_tx_record,
@@ -176,3 +178,64 @@ def test_keyframe_interval_defaults_per_profile() -> None:
 def test_positive_keyframe_interval_overrides_the_profile() -> None:
     assert key_int_max_for("tuned", 7) == 7
     assert key_int_max_for("baseline", 30) == 30
+
+
+def _copy(frame_seq: int = 1, bitrate_kbps: int = 300) -> DuplicateCopy:
+    return DuplicateCopy(UNIT, frame_seq, "h264", bitrate_kbps)
+
+
+def test_duplication_off_by_default() -> None:
+    duplicator = FrameDuplicator(0)
+
+    assert duplicator.enabled is False
+    assert duplicator.should_duplicate(150) is False
+    duplicator.schedule(_copy(), 0)
+    assert duplicator.due(10**12) == []
+
+
+def test_duplication_is_active_at_or_below_the_limit() -> None:
+    duplicator = FrameDuplicator(400)
+
+    assert duplicator.should_duplicate(150) is True
+    assert duplicator.should_duplicate(400) is True
+    assert duplicator.should_duplicate(401) is False
+    assert duplicator.should_duplicate(2000) is False
+
+
+def test_duplicate_is_due_half_a_frame_interval_later() -> None:
+    duplicator = FrameDuplicator(400)
+    duplicator.schedule(_copy(frame_seq=7), 1_000_000_000)
+
+    assert duplicator.due(1_010_000_000) == []
+    due = duplicator.due(1_033_000_000)
+
+    assert len(due) == 1
+    assert due[0].frame_seq == 7
+    assert due[0].bitrate_kbps == 300
+    assert duplicator.scheduled == 1
+    assert duplicator.due(2_000_000_000) == []
+
+
+def test_duplicates_keep_send_order() -> None:
+    duplicator = FrameDuplicator(400)
+    duplicator.schedule(_copy(frame_seq=1), 0)
+    duplicator.schedule(_copy(frame_seq=2), 66_000_000)
+
+    assert [copy.frame_seq for copy in duplicator.due(100_000_000)] == [1, 2]
+
+
+def test_duplicate_queue_drops_the_oldest_copy_when_it_overflows() -> None:
+    duplicator = FrameDuplicator(400, max_pending=2)
+    duplicator.schedule(_copy(frame_seq=1), 0)
+    duplicator.schedule(_copy(frame_seq=2), 1)
+    duplicator.schedule(_copy(frame_seq=3), 2)
+
+    assert duplicator.dropped == 1
+    assert [copy.frame_seq for copy in duplicator.due(10**12)] == [2, 3]
+
+
+def test_duplication_rejects_invalid_settings() -> None:
+    with pytest.raises(ValueError):
+        FrameDuplicator(-1)
+    with pytest.raises(ValueError):
+        FrameDuplicator(400, spacing_s=0)

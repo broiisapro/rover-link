@@ -57,11 +57,14 @@ class ReceiverStats:
     ``frame_loss_pct`` comes from ``frame_seq`` gaps among the frames received
     in the window (frames the encoder sent but the receiver never saw); it is
     not inferred from the nominal 15 fps, so a slow encoder is not counted as
-    loss. With no frame in the window the percentage is 100 once any frame has
-    ever arrived, and 0 before the stream starts. ``max_gap_ms`` is the
-    largest interval between consecutive receipts inside the window, anchored
-    by the last receipt before it. The receiver subscribes only to video
-    frames, so ``total_rx_kbps`` counts the same bytes as ``video_rx_kbps``.
+    loss. A duplicate copy of a frame does not change it, while every received
+    byte (duplicate included) counts in ``video_rx_kbps`` so the governor sees
+    the real load. With no frame in the window the percentage is 100 once any
+    frame has ever arrived, and 0 before the stream starts. ``max_gap_ms`` is
+    the largest interval between consecutive unique receipts inside the
+    window, anchored by the last receipt before it. The receiver subscribes
+    only to video frames, so ``total_rx_kbps`` counts the same bytes as
+    ``video_rx_kbps``.
     """
 
     def __init__(self, window_s: float = DEFAULT_REPORT_WINDOW_S) -> None:
@@ -95,7 +98,7 @@ class ReceiverStats:
         window_start = now_ns - self._window_ns
         window_s = min(self._window_s, (now_ns - self._first_t_ns) / 1e9)
 
-        # First receipt wins for duplicates.
+        # First receipt wins for duplicates (loss percent and gap timing).
         seen: dict[int, tuple[int, int]] = {}
         for t_recv_ns, frame_seq, nbytes in self._frames:
             if t_recv_ns >= window_start and frame_seq not in seen:
@@ -104,7 +107,12 @@ class ReceiverStats:
             self._frames[0][0] if self._frames and self._frames[0][0] < window_start else None
         )
 
-        rx_bytes = sum(nbytes for _, nbytes in seen.values())
+        # Every received byte counts, including a duplicate copy of a frame
+        # (decision K53): the governor must see the real load the stream puts
+        # on the link, not the unique-frame rate.
+        rx_bytes = sum(
+            nbytes for t_recv_ns, _seq, nbytes in self._frames if t_recv_ns >= window_start
+        )
         rx_kbps = rx_bytes * 8 / 1000 / window_s
 
         if seen:
@@ -129,6 +137,34 @@ class ReceiverStats:
             frame_loss_pct=loss_pct,
             max_gap_ms=max_gap_ms,
         )
+
+
+class DuplicateFilter:
+    """Keep the first copy of each ``frame_seq`` and drop the rest.
+
+    Decision K53 publishes a frame twice while the target is small, so the
+    receiver must not feed the copy to the decoder: a second decode of the
+    same access unit would add an extra ``video_rx`` record at a 33 ms
+    spacing, which would fake displayable frames and hide stalls. Send order
+    is monotonic on this link, so any seq at or below the highest seen is a
+    duplicate or a stale reordering and is ignored.
+    """
+
+    def __init__(self) -> None:
+        self._highest: int | None = None
+        self.duplicates = 0
+
+    @property
+    def highest(self) -> int | None:
+        return self._highest
+
+    def is_new(self, frame_seq: int) -> bool:
+        seq = int(frame_seq)
+        if self._highest is not None and seq <= self._highest:
+            self.duplicates += 1
+            return False
+        self._highest = seq
+        return True
 
 
 class ReceiverCore:

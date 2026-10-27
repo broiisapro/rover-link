@@ -11,3 +11,10 @@
     # (1 s at 15 fps) on baseline and 10 frames (0.67 s) on tuned (issue #120).
     # A positive value overrides both.
     key_int_max: 0
+    # Adaptive frame duplication (decision K53): while the current target is
+    # at or below this many kbit/s, each access unit is published twice, 33 ms
+    # apart, so one random loss burst rarely takes both copies. 0 disables it,
+    # and the node itself never duplicates on the baseline profile. 400 keeps
+    # two copies inside the 800 kbit/s gate condition and leaves the reliable
+    # classes their share of the link.
+    duplicate_max_kbps: 400
