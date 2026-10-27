@@ -78,9 +78,7 @@ class FakeContainerExec:
         if commands[:4] == ["ip", "-o", "route", "get"]:
             return _completed(commands, stdout=IP_ROUTE)
         if commands[:3] == ["tc", "qdisc", "replace"]:
-            if not self.replace_ok:
-                return _completed(commands, returncode=2, stderr=self.replace_error)
-            return _completed(commands)
+            raise AssertionError("apply must rebuild the qdisc, not replace it")
         if commands[:3] == ["tc", "qdisc", "add"]:
             if not self.replace_ok:
                 return _completed(commands, returncode=2, stderr=self.replace_error)

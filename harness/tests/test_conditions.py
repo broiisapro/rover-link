@@ -54,7 +54,7 @@ class FakeRunner:
                 return _completed(commands, stdout="172.24.0.2      base\n")
             if inner[:4] == ["ip", "-o", "route", "get"]:
                 return _completed(commands, stdout="172.24.0.2 dev eth1 src 172.24.0.3\n")
-            if inner[:3] == ["tc", "qdisc", "replace"] or inner[:3] == ["tc", "qdisc", "add"]:
+            if inner[:3] == ["tc", "qdisc", "add"]:
                 return _completed(commands)
             if inner[:3] == ["tc", "qdisc", "del"]:
                 return _completed(commands)
