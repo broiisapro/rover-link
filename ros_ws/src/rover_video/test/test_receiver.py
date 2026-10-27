@@ -56,15 +56,19 @@ def test_report_no_frames_in_window_is_total_loss_once_started() -> None:
     assert report.frame_loss_pct == 100.0
 
 
-def test_report_ignores_duplicates_and_counts_first_receipt() -> None:
+def test_report_counts_duplicate_bytes_without_counting_duplicate_frames() -> None:
     stats = ReceiverStats(window_s=2.0)
     stats.note_frame(1, 0, 1000)
     stats.note_frame(2, T_NS, 1000)
-    stats.note_frame(2, T_NS + 1000, 1000)  # duplicate
+    stats.note_frame(2, T_NS + 1000, 1000)  # duplicate copy (decision K53)
     stats.note_frame(3, 2 * T_NS, 1000)
     report = stats.report(200_000_000)
+    # The duplicated frame is one frame for loss and gap purposes ...
     assert report.frame_loss_pct == 0.0
-    assert report.video_rx_kbps == pytest.approx(3 * 1000 * 8 / 0.2 / 1000, rel=1e-6)
+    assert report.max_gap_ms == pytest.approx(T_NS / 1e6, rel=1e-3)
+    # ... but all four received copies count as load for the governor.
+    assert report.video_rx_kbps == pytest.approx(4 * 1000 * 8 / 0.2 / 1000, rel=1e-6)
+    assert report.total_rx_kbps == report.video_rx_kbps
 
 
 def test_report_max_gap_is_the_largest_receipt_interval() -> None:
@@ -120,3 +124,27 @@ def test_core_stall_state_reflects_a_one_second_hole() -> None:
     assert stats.stall_active is False
     expected_stall_ns = (now - 15 * T_NS) - T_NS
     assert stats.stall_pct_10s == pytest.approx(100 * expected_stall_ns / now, rel=1e-6)
+
+
+def test_duplicate_filter_keeps_the_first_copy() -> None:
+    from rover_video.receiver import DuplicateFilter
+
+    dedupe = DuplicateFilter()
+
+    assert dedupe.is_new(1) is True
+    assert dedupe.is_new(2) is True
+    assert dedupe.is_new(2) is False
+    assert dedupe.is_new(3) is True
+    assert dedupe.is_new(1) is False
+    assert dedupe.duplicates == 2
+    assert dedupe.highest == 3
+
+
+def test_duplicate_filter_starts_every_stream_as_new() -> None:
+    from rover_video.receiver import DuplicateFilter
+
+    dedupe = DuplicateFilter()
+
+    assert dedupe.highest is None
+    assert dedupe.is_new(0) is True
+    assert dedupe.is_new(0) is False

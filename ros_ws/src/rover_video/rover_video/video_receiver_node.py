@@ -16,6 +16,10 @@ regular keyframe interval (decision K48). Each request is also logged as
 side has no JSONL stream for it (the stream schemas are frozen), so the node
 log is where the base-side half of the exchange can be counted.
 
+A second copy of a frame (encoder duplication, decision K53) is counted in
+the receiver report's byte rate but dropped before decoding and logged once,
+so it never becomes a ``video_rx`` record or a displayable frame.
+
 Decoding and the displayability/stall logic live in :mod:`rover_video.decoder`
 and :mod:`rover_video.receiver`; this node wires them to ROS.
 
@@ -43,7 +47,7 @@ from sensor_msgs.msg import Image
 
 from rover_video.decoder import DecodedFrame, DecoderError, VideoDecoder
 from rover_video.keyframe import KeyframeRequester
-from rover_video.receiver import ReceiverCore, ReceiverStats
+from rover_video.receiver import DuplicateFilter, ReceiverCore, ReceiverStats
 
 FRAMES_TOPIC = "/rl/video/frames"
 STATS_TOPIC = "/rl/video/stats"
@@ -108,6 +112,8 @@ class VideoReceiverNode(Node):
         self._core = ReceiverCore()
         self._stats = ReceiverStats()
         self._keyframe_requester = KeyframeRequester()
+        self._dedupe = DuplicateFilter()
+        self._duplicate_logged = False
         self._decoder: VideoDecoder | None = None
         self._pending: dict[int, _Pending] = {}
         self._next_index = 0
@@ -135,6 +141,14 @@ class VideoReceiverNode(Node):
             self._publish_keyframe_request(
                 int(request.t_sent_ns), int(request.last_good_frame_seq), request.reason
             )
+
+        # Decision K53: the second copy of a frame is dropped before decoding
+        # (the keyframe requester already ignores it and keeps its gap state).
+        if not self._dedupe.is_new(frame_seq):
+            if not self._duplicate_logged:
+                self._duplicate_logged = True
+                self.get_logger().info(f"duplicate video frame_seq={frame_seq}; ignoring the copy")
+            return
 
         codec = str(msg.codec) or "h264"
         if not self._ensure_decoder(codec):

@@ -9,6 +9,13 @@ the live encoder and logged to ``bitrate.jsonl`` with the command's reason.
 keyframe (at most one per 200 ms) and are logged to the same stream with
 reason ``keyframe_request``.
 
+On the tuned profile the node can also publish each access unit twice
+(decision K53): when the current target is at or below ``duplicate_max_kbps``
+the same ``frame_seq`` is sent again half a frame interval later, so one
+random loss burst rarely takes both copies. The receiver keeps the first
+copy and drops the duplicate. The parameter defaults to 0 (off) and the
+baseline profile never duplicates.
+
 Message construction and command handling are plain functions/classes so they
 can be unit-tested without a ROS graph.
 """
@@ -16,6 +23,8 @@ can be unit-tested without a ROS graph.
 from __future__ import annotations
 
 import os
+from collections import deque
+from dataclasses import dataclass
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -43,9 +52,29 @@ PROFILE_KEY_INT_MAX = {"baseline": 15, "tuned": 10}
 # produces at 15 fps, so each tick normally finds 0 or 1 access units.
 DRAIN_PERIOD_S = 1.0 / 60.0
 
+# A duplicate is sent half a nominal frame interval after the original. At
+# 15 fps that is 33 ms, far enough apart that independent packet loss (and
+# even a short burst) rarely takes both copies, and close enough that the
+# receiver's displayable stream sees no visible extra delay.
+DUPLICATE_SPACING_S = 1.0 / 30.0
+MAX_PENDING_DUPLICATES = 30
+
 # The SMPTE source at 16 px/frame fills every target in [150, 2500] kbit/s
 # within 3 % (measured), so a bitrate command is visible in the stack's byte
 # rate and the ABR has real range to work with.
+
+
+def duplicate_limit_for(profile: str, requested: int) -> int:
+    """The effective duplication threshold: tuned only, 0 disables (K53).
+
+    The baseline profile never duplicates, even when the shared parameter file
+    carries a limit for the tuned profile.
+    """
+    if int(requested) < 0:
+        raise ValueError("duplicate_max_kbps must not be negative")
+    if profile != "tuned":
+        return 0
+    return int(requested)
 
 
 def key_int_max_for(profile: str, requested: int) -> int:
@@ -96,6 +125,75 @@ def video_tx_record(
         "bitrate_kbps": int(bitrate_kbps),
         "codec": codec,
     }
+
+
+@dataclass(frozen=True)
+class DuplicateCopy:
+    """One scheduled re-publication of an access unit (decision K53)."""
+
+    unit: AccessUnit
+    frame_seq: int
+    codec: str
+    bitrate_kbps: int
+
+
+class FrameDuplicator:
+    """Schedules a second copy of each frame while the target is low.
+
+    ``max_kbps`` 0 disables duplication. ``due`` returns the copies whose
+    spacing has elapsed, oldest first, so the node can publish them from the
+    same timer that drains the encoder (no extra thread and no callbacks from
+    a foreign thread). ``max_pending`` bounds the memory held for copies if
+    the timer stalls: the oldest scheduled copy is dropped, which is the one
+    least likely to help by the time it could be sent.
+    """
+
+    def __init__(
+        self,
+        max_kbps: int,
+        *,
+        spacing_s: float = DUPLICATE_SPACING_S,
+        max_pending: int = MAX_PENDING_DUPLICATES,
+    ) -> None:
+        if max_kbps < 0:
+            raise ValueError("max_kbps must not be negative")
+        if spacing_s <= 0:
+            raise ValueError("spacing_s must be positive")
+        if max_pending < 1:
+            raise ValueError("max_pending must be positive")
+        self._max_kbps = int(max_kbps)
+        self._spacing_ns = int(spacing_s * 1e9)
+        self._max_pending = int(max_pending)
+        self._pending: deque[tuple[int, DuplicateCopy]] = deque()
+        self.scheduled = 0
+        self.dropped = 0
+
+    @property
+    def enabled(self) -> bool:
+        return self._max_kbps > 0
+
+    @property
+    def max_kbps(self) -> int:
+        return self._max_kbps
+
+    def should_duplicate(self, bitrate_kbps: int) -> bool:
+        """True while the current target is small enough to fit twice."""
+        return self.enabled and int(bitrate_kbps) <= self._max_kbps
+
+    def schedule(self, copy: DuplicateCopy, now_ns: int) -> None:
+        if not self.enabled:
+            return
+        if len(self._pending) >= self._max_pending:
+            self._pending.popleft()
+            self.dropped += 1
+        self._pending.append((int(now_ns) + self._spacing_ns, copy))
+        self.scheduled += 1
+
+    def due(self, now_ns: int) -> list[DuplicateCopy]:
+        copies: list[DuplicateCopy] = []
+        while self._pending and self._pending[0][0] <= int(now_ns):
+            copies.append(self._pending.popleft()[1])
+        return copies
 
 
 class BitrateCommandHandler:
@@ -167,13 +265,24 @@ class EncoderNode(Node):
         self.declare_parameter("bitrate_kbps", 2000)
         self.declare_parameter("force_keyframes", True)
         self.declare_parameter("key_int_max", 0)
+        self.declare_parameter("duplicate_max_kbps", 0)
         codec = str(self.get_parameter("codec").value)
         bitrate_kbps = int(self.get_parameter("bitrate_kbps").value)
+        duplicate_max_kbps = int(self.get_parameter("duplicate_max_kbps").value)
 
         profile = os.environ.get("RL_PROFILE", "")
         if not profile:
             self.get_logger().error("RL_PROFILE is not set")
             raise SystemExit(2)
+
+        # Decision K53: duplication is a tuned-profile measure. The baseline
+        # stays the stock single-copy stream even when the parameter file
+        # carries a limit for the tuned profile.
+        try:
+            self._duplicator = FrameDuplicator(duplicate_limit_for(profile, duplicate_max_kbps))
+        except ValueError as exc:
+            self.get_logger().error(str(exc))
+            raise SystemExit(2) from None
 
         try:
             self._video_writer = EventWriter(stream_path("video_tx"))
@@ -213,20 +322,35 @@ class EncoderNode(Node):
         self.get_logger().info(
             f"encoder started: codec={codec} bitrate_kbps={bitrate_kbps} key_int_max={key_int_max}"
         )
+        if self._duplicator.enabled:
+            self.get_logger().info(
+                f"video duplication: every frame while the target is <= "
+                f"{self._duplicator.max_kbps} kbit/s"
+            )
+        else:
+            self.get_logger().info("video duplication: off")
         self._timer = self.create_timer(DRAIN_PERIOD_S, self._drain)
 
+    def _publish_frame(
+        self, unit: AccessUnit, frame_seq: int, codec: str, bitrate_kbps: int
+    ) -> int:
+        t_sent_ns = now_ns()
+        self._publisher.publish(build_video_frame(unit, frame_seq, codec, bitrate_kbps, t_sent_ns))
+        self._video_writer.write(video_tx_record(unit, frame_seq, codec, bitrate_kbps, t_sent_ns))
+        return t_sent_ns
+
     def _drain(self) -> None:
+        for copy in self._duplicator.due(now_ns()):
+            self._publish_frame(copy.unit, copy.frame_seq, copy.codec, copy.bitrate_kbps)
         codec = self._pipeline.codec
         for unit in self._pipeline.drain():
             self._frame_seq += 1
-            t_sent_ns = now_ns()
             bitrate_kbps = self._pipeline.bitrate_kbps
-            self._publisher.publish(
-                build_video_frame(unit, self._frame_seq, codec, bitrate_kbps, t_sent_ns)
-            )
-            self._video_writer.write(
-                video_tx_record(unit, self._frame_seq, codec, bitrate_kbps, t_sent_ns)
-            )
+            t_sent_ns = self._publish_frame(unit, self._frame_seq, codec, bitrate_kbps)
+            if self._duplicator.should_duplicate(bitrate_kbps):
+                self._duplicator.schedule(
+                    DuplicateCopy(unit, self._frame_seq, codec, bitrate_kbps), t_sent_ns
+                )
 
     def _on_bitrate_command(self, msg: BitrateCommand) -> None:
         try:
