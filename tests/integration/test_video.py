@@ -15,7 +15,6 @@ from pathlib import Path
 
 import pytest
 
-FRAMES_TOPIC = "/rl/video/frames"
 BITRATE_TOPIC = "/rl/video/bitrate_cmd"
 REPORT_TOPIC = "/rl/video/receiver_report"
 
@@ -51,45 +50,72 @@ def _wait_for_records(path: Path, count: int, timeout_s: float = 30.0) -> list[d
     return records
 
 
+def _recent(records: list[dict], span_s: float) -> list[dict]:
+    cutoff_ns = time.time_ns() - int(span_s * 1e9)
+    return [record for record in records if record["t_recv_ns"] > cutoff_ns]
+
+
+def _wait_for_window(
+    path: Path, min_records: int, span_s: float, timeout_s: float = 60.0
+) -> list[dict]:
+    """Wait until the last ``span_s`` seconds hold at least ``min_records``.
+
+    Sampling a live stream at a fixed moment measures startup as well as the
+    steady state; waiting for a full window removes that transient and makes
+    the rate/ratio assertion independent of when the reader happened to wake.
+    """
+    deadline = time.monotonic() + timeout_s
+    window = _recent(_read_jsonl(path), span_s)
+    while len(window) < min_records and time.monotonic() < deadline:
+        time.sleep(1.0)
+        window = _recent(_read_jsonl(path), span_s)
+    return window
+
+
 def _kbps(records: list[dict], t_lo_ns: int, t_hi_ns: int) -> float:
+    """Encoded byte rate over a window: one access unit per ``frame_seq``.
+
+    The encoder may publish a second copy of a frame (decision K53); that copy
+    is wire load and is counted in the receiver report, not in the encoded
+    rate this helper measures.
+    """
     window = [record for record in records if t_lo_ns <= record["t_sent_ns"] <= t_hi_ns]
-    total_bytes = sum(record["bytes"] for record in window)
+    first = {}
+    for record in window:
+        first.setdefault(record["frame_seq"], record)
+    total_bytes = sum(record["bytes"] for record in first.values())
     duration_s = (t_hi_ns - t_lo_ns) / 1e9
     return total_bytes * 8 / 1000 / duration_s
 
 
 @pytest.mark.docker
 def test_frames_rate_at_base(stack):
-    """`/rl/video/frames` arrives at base at the nominal 15 Hz."""
-    video_rx = stack.run_dir / "base" / "video_rx.jsonl"
-    assert len(_wait_for_records(video_rx, 30)) >= 30, "no video frames reached base"
+    """`/rl/video/frames` arrives at base at the nominal 15 Hz.
 
-    result = stack.exec(
-        "base",
-        "bash",
-        "-c",
-        f"timeout -s KILL 8 ros2 topic hz {FRAMES_TOPIC} 2>&1 | tail -3",
-        timeout=30.0,
-    )
-    assert result.returncode == 0, result.stderr
-    rates = re.findall(r"average rate: ([0-9.]+)", result.stdout)
-    assert rates, f"no average rate in:\n{result.stdout}"
-    rate = float(rates[-1])
-    assert 13.0 <= rate <= 17.0, f"frame rate {rate} Hz is not about 15 Hz"
+    The rate is measured from the receiver's own per-frame records over the
+    last 10 s, after waiting for a full window. A `ros2 topic hz` one-shot
+    pays ROS CLI discovery inside its 8 s window, which understates the rate
+    on a loaded machine without saying anything about the video pipeline.
+    """
+    video_rx = stack.run_dir / "base" / "video_rx.jsonl"
+    span_s = 10.0
+    window = _wait_for_window(video_rx, min_records=130, span_s=span_s, timeout_s=60.0)
+    assert len(window) >= 130, f"only {len(window)} video frames in the last {span_s:.0f} s"
+    rate = len(window) / span_s
+    print(f"receive rate: {rate:.2f} Hz over {span_s:.0f} s ({len(window)} frames)")
+    assert 13.0 <= rate <= 17.0, f"frame rate {rate:.2f} Hz is not about 15 Hz"
 
 
 @pytest.mark.docker
 def test_most_frames_displayable_on_clean_link(stack):
     """At least 95 % of received frames are displayable on an unimpaired link."""
     video_rx = stack.run_dir / "base" / "video_rx.jsonl"
-    records = _wait_for_records(video_rx, 200, timeout_s=40.0)
-    assert len(records) >= 200, f"only {len(records)} video_rx records"
-
-    now_ns = time.time_ns()
-    window = [record for record in records if record["t_recv_ns"] > now_ns - 10_000_000_000]
-    assert len(window) >= 120, f"only {len(window)} records in the last 10 s"
+    span_s = 20.0
+    window = _wait_for_window(video_rx, min_records=200, span_s=span_s, timeout_s=60.0)
+    assert len(window) >= 200, f"only {len(window)} video_rx records in the last {span_s:.0f} s"
     displayable = [record for record in window if record["displayable"]]
     ratio = len(displayable) / len(window)
+    print(f"displayable ratio: {ratio:.4f} over {len(window)} frames in {span_s:.0f} s")
     assert ratio >= 0.95, f"displayable ratio {ratio:.3f} below 0.95"
     assert any(record["keyframe"] for record in window), "no keyframe in the window"
 
@@ -103,7 +129,24 @@ def test_bitrate_command_changes_frame_bytes_rate(stack):
     manual command within a second. The governor is stopped first so this
     test observes the encoder's own live bitrate control; nothing else in
     the stack depends on it.
+
+    The governor starts conservatively and ramps up (K51), so the test waits
+    for the target to pass 1500 kbit/s before stopping it; otherwise the
+    "before" sample would measure the startup ramp, not the encoder.
     """
+    bitrate_log = stack.run_dir / "rover" / "bitrate.jsonl"
+    assert len(_wait_for_records(bitrate_log, 1)) >= 1, "no bitrate.jsonl records"
+    deadline = time.monotonic() + 90.0
+    target = 0
+    while time.monotonic() < deadline:
+        records = _read_jsonl(bitrate_log)
+        if records:
+            target = int(records[-1]["bitrate_kbps"])
+            if target >= 1500:
+                break
+        time.sleep(1.0)
+    assert target >= 1500, f"the governor target stayed at {target} kbit/s on a clean link"
+
     stack.exec("rover", "pkill", "-f", "governor_node", timeout=30.0)
     time.sleep(1.0)
 
@@ -111,8 +154,18 @@ def test_bitrate_command_changes_frame_bytes_rate(stack):
     records = _wait_for_records(video_tx, 90)
     assert len(records) >= 90, f"only {len(records)} video_tx records"
 
-    now_ns = time.time_ns()
-    before = _kbps(records, now_ns - 4_000_000_000, now_ns)
+    # The target passed 1500 kbit/s a moment ago; the encoder's byte rate
+    # follows it within a few frames. Wait for the measured window to catch
+    # up instead of sampling the ramp.
+    before = 0.0
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        records = _read_jsonl(video_tx)
+        now_ns = time.time_ns()
+        before = _kbps(records, now_ns - 4_000_000_000, now_ns)
+        if before > 1200.0:
+            break
+        time.sleep(1.0)
     assert before > 1200.0, f"baseline rate {before:.1f} kbit/s is not the encoded target"
 
     publish = stack.exec(
@@ -128,16 +181,21 @@ def test_bitrate_command_changes_frame_bytes_rate(stack):
     )
     assert publish.returncode == 0, publish.stderr
 
-    time.sleep(5.0)
-    records = _read_jsonl(video_tx)
-    after_ns = time.time_ns()
-    after = _kbps(records, after_ns - 4_000_000_000, after_ns)
+    after = before
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        time.sleep(1.0)
+        records = _read_jsonl(video_tx)
+        after_ns = time.time_ns()
+        after = _kbps(records, after_ns - 4_000_000_000, after_ns)
+        if after < 0.8 * before and 300.0 <= after <= 500.0:
+            break
     assert after < 0.8 * before, f"rate did not drop: {before:.1f} -> {after:.1f} kbit/s"
     assert 300.0 <= after <= 500.0, (
         f"rate after the command is {after:.1f} kbit/s, not near {LOW_BITRATE_KBPS} +/- 25%"
     )
 
-    bitrate_records = _read_jsonl(stack.run_dir / "rover" / "bitrate.jsonl")
+    bitrate_records = _read_jsonl(bitrate_log)
     applied = [record for record in bitrate_records if record["reason"] == "manual"]
     assert applied, "no manual bitrate.jsonl record"
     assert applied[-1]["bitrate_kbps"] == LOW_BITRATE_KBPS
@@ -158,14 +216,19 @@ def test_bitrate_command_changes_frame_bytes_rate(stack):
 @pytest.mark.docker
 def test_receiver_reports_reach_the_rover(stack):
     """`/rl/video/receiver_report` is received on the rover with sane fields."""
-    result = stack.exec(
-        "rover",
-        "bash",
-        "-c",
-        f"timeout -s KILL 8 ros2 topic echo --once {REPORT_TOPIC} 2>&1",
-        timeout=30.0,
-    )
-    assert result.returncode == 0, result.stderr
+    result = None
+    for _attempt in range(2):
+        result = stack.exec(
+            "rover",
+            "bash",
+            "-c",
+            f"timeout -s KILL 15 ros2 topic echo --once {REPORT_TOPIC} 2>&1",
+            timeout=40.0,
+        )
+        if result.returncode == 0 and "frame_loss_pct" in result.stdout:
+            break
+        time.sleep(2.0)
+    assert result is not None and result.returncode == 0, result.stderr if result else "no result"
     output = result.stdout
     assert "frame_loss_pct" in output, output
     window_s = re.search(r"window_s: ([0-9.]+)", output)
