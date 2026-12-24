@@ -1,7 +1,7 @@
 """Stack control: canonical compose invocation, up/down/status (FR-1.16).
 
 Every harness module runs Docker through :class:`Compose`, which builds the
-canonical invocation from decision K13::
+one invocation used everywhere::
 
     docker compose --project-directory <repo> -f <repo>/docker/compose.yaml ...
 
