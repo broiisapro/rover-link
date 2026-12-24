@@ -68,6 +68,7 @@ class Cell:
         # Video bytes per second, and the part of them that goes over radio900.
         self.video = [20_000 + 10_000 * (t * 7 % 5) for t in range(-5, 43)]
         self.leak = 0.0
+        self.cap = math.inf  # bytes per second that radio900 lets through
 
     def event(self, t: float, action: str, took: float = 0.3) -> dict:
         return {
@@ -113,7 +114,8 @@ class Cell:
         samples, frames = [], []
         for n, size in enumerate(self.video):
             samples.append({"t_ns": at(n - 5), **{radio: int(b) for radio, b in sent.items()}})
-            sent["radio900"] += 7_700 + 150 * (n % 4 - 1.5) + self.leak * size
+            control = 7_700 + 150 * (n % 4 - 1.5) + self.leak * size
+            sent["radio900"] += min(control, self.cap)
             sent["radio24"] += 34_000 + (1 - self.leak) * size
             frames += [
                 {
@@ -226,6 +228,16 @@ def test_a_share_that_cannot_be_told_is_no_share(cell):
     cell.video = [cell.video[0]] * len(cell.video)  # nothing to tell video from the rest by
     assert math.isnan(cell.row().video_radio24_pct)
     cell.video = [1_000 + 10 * (t % 3) for t in range(len(cell.video))]  # drowned in the rest
+    assert math.isnan(cell.row().video_radio24_pct)
+
+
+@pytest.mark.parametrize("leak", [0.3, 0.5, 1])
+def test_a_full_control_radio_hides_no_leak(cell, leak):
+    """At its cap it sends the same however much video there is, which looks like none."""
+    slow = cell.condition.networks["radio900"].model_copy(update={"rate_kbit": 250})
+    cell.condition.networks["radio900"] = slow
+    cell.leak, cell.cap = leak, 250_000 / 8
+    cell.video = [4 * size for size in cell.video]
     assert math.isnan(cell.row().video_radio24_pct)
 
 
