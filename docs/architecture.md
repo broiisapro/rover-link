@@ -11,6 +11,7 @@ Rover Link is a ROS 2 Jazzy communications layer for a planetary-style rover on 
 - The host harness controls containers only through `docker compose` and `docker compose exec`. No control traffic crosses the radio.
 - Both containers have `NET_ADMIN` so the harness can apply `tc netem` to each container's radio interface (found with `ip -o route get <peer-ip>`, never assumed to be `eth0`).
 - Config files are bind-mounted read-only from `configs/`; run outputs are bind-mounted read-write from `runs/`.
+- `/opt/rl/ready.sh` reports READY once every topic of its side has delivered a message (video as whole frames or as shards) and, on a profile whose routers also use UDP, the router has logged that link. Without the second check a stack whose traffic all goes over TCP looks ready and gets measured as a normal one.
 - Compose is always invoked from the repo root as `docker compose --project-directory . -f docker/compose.yaml <cmd>`, so the root `.env` sets `COMPOSE_PROJECT_NAME` and relative paths resolve against the repo root. Overlays given with `--compose FILE` add one more `-f` each, after the base file and in the order given. Each checkout uses its own project name, so several stacks can run side by side.
 
 ## Settings for one run
@@ -107,7 +108,7 @@ Only messages with `t_sent_ns ∈ [t_start + warmup, t_end]` count. Messages sen
 
 ## Impairment backends
 
-`impair/base.py` defines the `ImpairBackend` protocol (`probe`, `apply`, `clear`). `netem` applies `tc qdisc replace ... root netem` inside each container and reads back `tc -j qdisc show`; a readback mismatch is an error. If `sch_netem` is unavailable in the Docker VM kernel, a userspace relay backend is used and every result is labelled `backend: relay` with a fidelity note. netem's randomness cannot be seeded, so published sweeps use three repetitions.
+`impair/base.py` defines the `ImpairBackend` protocol (`probe`, `apply`, `clear`). `netem` applies `tc qdisc replace ... root netem` inside each container and reads back `tc -j qdisc show`; a readback mismatch is an error. There is no other backend: if the kernel has no `sch_netem`, `rover-link probe` prints `netem: unavailable` and exits 2, and no impaired condition can be measured. netem's randomness cannot be seeded, so published sweeps use three repetitions.
 
 Kickoff probe result (2026-10-17, Apple M5, Docker Desktop, kernel 6.12.76-linuxkit): netem is available with `NET_ADMIN`. A 100 ms egress delay raised ping RTT from about 0.5 ms to about 104 ms, and Gilbert–Elliott loss and normal-distribution jitter were accepted. `tc -j qdisc show` reports delay and jitter in seconds, rate in bytes per second and loss as a fraction, so readback comparisons convert units.
 
