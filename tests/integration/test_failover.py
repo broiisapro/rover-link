@@ -2,11 +2,12 @@
 
 ``radio24`` goes dark on both sides. Small pictures have to arrive over
 ``radio900`` meanwhile, driving must not notice, and full video has to come back
-by itself. The limits are loose: this shows that failover works, and the
-failover sweep measures how fast it is.
+by itself. ``radio900`` is as slow as in its budget all along: on a fast one,
+pictures could never get in the way of driving. The limits are loose: this shows
+that failover works, and the failover sweep measures how fast it is.
 
 Everything is judged by the time stamps in the event logs, against stamps taken
-in a container right before ``tc``. How fast this test polls does not matter.
+in a container. How fast this test polls does not matter.
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ from pathlib import Path
 
 import pytest
 from rover_link_harness.compose import Compose
+from rover_link_harness.impair.base import ConditionParams
+from rover_link_harness.impair.netem import build_queue_args
 
 pytestmark = pytest.mark.docker
 
@@ -29,6 +32,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 OUTAGE_S = 5.0
 THUMBNAIL_WITHIN_S = 2.5
 FULL_WITHIN_S = 3.5
+# What radio900 can carry, as in configs/profiles/tuned-dual/budget.yaml.
+CONTROL_RADIO = ConditionParams(
+    loss_pct=0, loss_model="bernoulli", delay_ms=0, jitter_ms=0, rate_kbit=250
+)
 # The rover stops by itself when it hears nothing for this long.
 FAILSAFE_S = 0.5
 # Frames sent before the governor knows about the outage. Down after 600 ms
@@ -89,6 +96,12 @@ def dual():
         stack.down()
 
 
+def _now_ns(stack: Compose) -> int:
+    done = stack.exec_in("rover", ["date", "+%s%N"])
+    assert done.returncode == 0, done.stderr
+    return int(done.stdout)
+
+
 def _tc_on_both_sides(stack: Compose, interfaces: dict[str, str], action: str, *rest: str) -> int:
     """Change the queue of one radio and return the time right before."""
     stamps = []
@@ -102,9 +115,12 @@ def _tc_on_both_sides(stack: Compose, interfaces: dict[str, str], action: str, *
 
 def test_video_radio_lost_for_five_seconds(dual):
     stack, logs = dual
-    interfaces = {side: stack.radio_interfaces(side)["radio24"] for side in ("rover", "base")}
+    by_side = {side: stack.radio_interfaces(side) for side in ("rover", "base")}
+    interfaces = {side: radios["radio24"] for side, radios in by_side.items()}
+    slow = build_queue_args(CONTROL_RADIO)
+    _tc_on_both_sides(stack, {s: r["radio900"] for s, r in by_side.items()}, "add", *slow)
     # Both radios answer and full video runs, so there is something to lose.
-    now_ns = time.time_ns()
+    now_ns = _now_ns(stack)
     _wait("full video", lambda: len(logs.pictures("full", now_ns)) > 30, 60.0)
     for radio in ("radio900", "radio24"):
         _wait(
@@ -121,13 +137,14 @@ def test_video_radio_lost_for_five_seconds(dual):
     _wait("full video after the outage", lambda: bool(logs.pictures("full", light_ns)), 30.0)
     full_ns = min(logs.pictures("full", light_ns))
     time.sleep(2.0)  # driving goes on after the switch back, too
-    end_ns = time.time_ns()
+    end_ns = _now_ns(stack)
 
     thumbnails = [t for t in logs.pictures("thumbnail", dark_ns) if t < light_ns]
+    # The rover ignores a command that arrives too late, so it is no driving.
     driving = [
         row["t_recv_ns"]
         for row in logs.rows("rover/teleop_rx.jsonl")
-        if dark_ns <= row["t_recv_ns"] <= end_ns
+        if dark_ns <= row["t_recv_ns"] <= end_ns and not row["stale"]
     ]
     gap_s = max(b - a for a, b in itertools.pairwise([dark_ns, *sorted(driving), end_ns])) / 1e9
     first_s = (min(thumbnails) - dark_ns) / 1e9 if thumbnails else None
