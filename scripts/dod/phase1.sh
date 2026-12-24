@@ -24,7 +24,6 @@ set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh" || exit 2
 
 QUICK_SWEEP_MAX_S=720
-RELAY=""
 
 check_architecture() {
   [ "$(cat "$OUT_FILE")" = arm64 ] || why "printed \"$(cat "$OUT_FILE")\", expected exactly \"arm64\""
@@ -46,14 +45,8 @@ check_test_ros() {
 check_test_integration() { NOTE="$(last_line)"; } # skipped tests should be seen
 
 check_probe() {
-  case "$(first_line)" in
-    "netem: available") ;;
-    "netem: unavailable -> backend=relay")
-      RELAY=yes
-      NOTE="no netem here: the later steps use the relay backend"
-      ;;
-    *) why "first line is \"$(first_line)\", expected \"netem: available\"" ;;
-  esac
+  [ "$(first_line)" = "netem: available" ] ||
+    why "first line is \"$(first_line)\", expected \"netem: available\""
 }
 
 check_bypass() {
@@ -78,9 +71,6 @@ check_analyze() {
   for plot in teleop_p95_vs_loss video_stall_vs_rate telemetry_delivery_vs_loss; do
     expect_file "results/quick/plots/$plot.png"
   done
-  if [ -n "$RELAY" ] && ! grep -q '^Fidelity note' "$CLONE/results/quick/report.md"; then
-    why "report.md has no fidelity note although the relay backend was used"
-  fi
   contended="$(contended_cells "$CLONE/results/quick/summary.csv")"
   if [ "$contended" != 0 ]; then
     NOTE="contended cells: $contended. Their numbers do not count, and neither do gates on them"
@@ -116,7 +106,7 @@ steps() {
   step test_ros image "exit 0, last line \"Summary: N tests, 0 errors, 0 failures, M skipped\"" \
     make test-ros "$image" "$ours" "RL_DOCKER_RUN_OPTS=--name $PROJECT-ros-tests"
   quiet_step test_integration "sync image" "exit 0" make test-integration "$image" "$ours"
-  step probe "sync image" "exit 0, first line \"netem: available\" (or the relay backend instead)" \
+  step probe "sync image" "exit 0, first line \"netem: available\"" \
     uv run rover-link probe
   quiet_step bypass "sync image" "exit 0, starts with \"BYPASS CHECK PASSED: 0 teleop msgs delivered ...\"" \
     uv run rover-link bypass-check --out results/quick/bypass.json

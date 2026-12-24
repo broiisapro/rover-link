@@ -183,6 +183,8 @@ def test_a_wrong_line_fails_its_step_and_the_rest_still_runs(check):
         ("test-host", "2 failed, 338 passed in 9s", "test_host", "2 failed"),
         ("test-ros", "Summary: 0 tests, 0 errors, 0 failures, 0 skipped", "test_ros", "0 tests"),
         ("probe", "netem: broken", "probe", 'expected "netem: available"'),
+        # There is no other way to impair the link, so nothing after it can count.
+        ("probe", "netem: unavailable -> backend=relay", "probe", 'expected "netem: available"'),
         ("bypass", "BYPASS CHECK PASSED: 1 teleop msgs", "bypass", "expected"),
         ("sweep", "SWEEP COMPLETE: 11/12 cells", "sweep", "11/12"),
         ("rrd-check", "RRD CHECK PASSED: 11/12 entities", "rrd_check", "11/12"),
