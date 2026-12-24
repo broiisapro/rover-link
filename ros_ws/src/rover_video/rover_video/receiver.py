@@ -68,7 +68,10 @@ class ReceiverStats:
     the real load. With no frame in the window the percentage is 100 once any
     frame has ever arrived, and 0 before the stream starts. ``max_gap_ms`` is
     the largest interval between consecutive unique receipts inside the
-    window, anchored by the last receipt before it. The receiver subscribes
+    window, anchored by the last receipt before it. When a frame comes as
+    shards, ``note_bytes`` counts every shard on arrival, parity, copies and
+    shards of lost frames included, and the rebuilt frame adds no bytes of its
+    own. The receiver subscribes
     only to video frames, so ``total_rx_kbps`` counts the same bytes as
     ``video_rx_kbps``.
     """
@@ -79,17 +82,26 @@ class ReceiverStats:
         self._window_s = window_s
         self._window_ns = int(window_s * 1e9)
         self._frames: deque[tuple[int, int, int]] = deque()  # (t_recv_ns, seq, bytes)
+        self._loose_bytes: deque[tuple[int, int]] = deque()  # (t_recv_ns, bytes)
         self._first_t_ns: int | None = None
-        self._last_seq: int | None = None
 
     def note_frame(self, frame_seq: int, t_recv_ns: int, nbytes: int) -> None:
         frame_seq = int(frame_seq)
         t_recv_ns = int(t_recv_ns)
+        self._note_first(t_recv_ns)
+        self._frames.append((t_recv_ns, frame_seq, int(nbytes)))
+        self._prune(t_recv_ns)
+
+    def note_bytes(self, t_recv_ns: int, nbytes: int) -> None:
+        """Count received bytes that are not, or not yet, a whole frame."""
+        self._note_first(t_recv_ns)
+        self._loose_bytes.append((t_recv_ns, nbytes))
+        while self._loose_bytes[0][0] < t_recv_ns - self._window_ns:
+            self._loose_bytes.popleft()
+
+    def _note_first(self, t_recv_ns: int) -> None:
         if self._first_t_ns is None or t_recv_ns < self._first_t_ns:
             self._first_t_ns = t_recv_ns
-        self._frames.append((t_recv_ns, frame_seq, int(nbytes)))
-        self._last_seq = frame_seq
-        self._prune(t_recv_ns)
 
     def _prune(self, now_ns: int) -> None:
         cutoff = now_ns - self._window_ns
@@ -118,7 +130,7 @@ class ReceiverStats:
         # on the link, not the unique-frame rate.
         rx_bytes = sum(
             nbytes for t_recv_ns, _seq, nbytes in self._frames if t_recv_ns >= window_start
-        )
+        ) + sum(nbytes for t_recv_ns, nbytes in self._loose_bytes if t_recv_ns >= window_start)
         rx_kbps = rx_bytes * 8 / 1000 / window_s
 
         if seen:
@@ -126,7 +138,7 @@ class ReceiverStats:
             expected = max(seqs) - min(seqs) + 1
             loss_pct = 100.0 * max(0, expected - len(seqs)) / expected
         else:
-            loss_pct = 100.0 if self._last_seq is not None else 0.0
+            loss_pct = 100.0
 
         receipts = sorted(t for t, _ in seen.values())
         if anchor_t_ns is not None:

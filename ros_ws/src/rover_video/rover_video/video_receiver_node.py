@@ -45,12 +45,19 @@ from rover_link_common.classes import TopicClass
 from rover_link_common.events import EventWriter, now_ns, stream_path
 from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
-from rover_link_msgs.msg import KeyframeRequest, ReceiverReport, VideoFrame, VideoStats
+from rover_link_msgs.msg import (
+    KeyframeRequest,
+    ReceiverReport,
+    VideoFrame,
+    VideoShard,
+    VideoStats,
+)
 from sensor_msgs.msg import Image
 
 from rover_video.decoder import DecodedFrame, DecoderError, VideoDecoder
 from rover_video.keyframe import KeyframeRequest as Request
 from rover_video.sender import FULL, THUMBNAIL
+from rover_video.shard_qos import SHARD_TOPIC, shard_qos
 from rover_video.stream_receiver import StreamReceiver, newest_picture
 
 FRAMES_TOPIC = "/rl/video/frames"
@@ -88,6 +95,9 @@ class VideoReceiverNode(Node):
             FRAMES_TOPIC,
             self._on_frame,
             profile_for(TopicClass.VIDEO, profile, FRAMES_TOPIC),
+        )
+        self._shards_subscription = self.create_subscription(
+            VideoShard, SHARD_TOPIC, self._on_shard, shard_qos(profile)
         )
         self._thumbnails_subscription = self.create_subscription(
             VideoFrame,
@@ -140,6 +150,9 @@ class VideoReceiverNode(Node):
 
     def _on_frame(self, msg: VideoFrame) -> None:
         self._full.on_frame(msg, now_ns())
+
+    def _on_shard(self, msg: VideoShard) -> None:
+        self._full.on_shard(msg, now_ns())
 
     def _on_thumbnail(self, msg: VideoFrame) -> None:
         self._thumbnails.on_frame(msg, now_ns())
