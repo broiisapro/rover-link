@@ -24,4 +24,6 @@ jobs:
       - run: uv run rover-link probe
       - name: tests
         run: |
+          sudo mkdir -p runs
+          sudo chown -R $USER runs
           uv run pytest tests/integration/test_abr_closed_loop.py tests/integration/test_link_monitor.py -m docker -q -rA
