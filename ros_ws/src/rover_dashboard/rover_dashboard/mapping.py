@@ -36,6 +36,7 @@ ESTOP_LABELS = {0: "ARMED", 1: "LINK_LOSS", 2: "OPERATOR"}
 ROVER_STATE_TOPIC = "/rl/rover/state"
 LINK_QUALITY_PREFIX = "/rl/link/quality/"
 VIDEO_FRAMES_TOPIC = "/rl/video/frames"
+VIDEO_SHARD_TOPIC = "/rl/video/shard"
 VIDEO_STATS_TOPIC = "/rl/video/stats"
 VIDEO_THUMB_TOPIC = "/rl/video/thumb"
 RADIO_HEALTH_TOPIC = "/rl/link/radio_health"
@@ -102,6 +103,7 @@ class EntityMapper:
         self._rec = recorder
         self._class_times: dict[str, deque[int]] = {cls.value: deque() for cls in TopicClass}
         self._frame_bytes: deque[tuple[int, int]] = deque()
+        self._last_shard_frame: int | None = None
         self._last_thumb_ns: int | None = None
         self._last_estop: str | None = None
         self._last_stall: str | None = None
@@ -120,6 +122,8 @@ class EntityMapper:
             self.on_link_quality(topic.removeprefix(LINK_QUALITY_PREFIX), message, t_ns)
         elif topic == VIDEO_FRAMES_TOPIC:
             self.on_video_frame(message, t_ns)
+        elif topic == VIDEO_SHARD_TOPIC:
+            self.on_video_shard(message, t_ns)
         elif topic == VIDEO_STATS_TOPIC:
             self.on_video_stats(message, t_ns)
         elif topic == VIDEO_THUMB_TOPIC:
@@ -173,6 +177,21 @@ class EntityMapper:
             rr.Scalars([float(message.bitrate_kbps)]),
         )
         self._rec.log("/video/bitrate/actual_kbps", rr.Scalars([actual_kbps]))
+
+    def on_video_shard(self, message: Any, t_ns: int) -> None:
+        """A piece of a frame, or parity for it; both are video on the link.
+
+        One point per frame. A target of 0 means that the sender left it out.
+        """
+        self._frame_bytes.append((t_ns, len(message.data)))
+        if message.frame_seq == self._last_shard_frame:
+            return
+        self._last_shard_frame = message.frame_seq
+        self._rec.set_time(TIMELINE, timestamp=wall_time(t_ns))
+        if message.bitrate_kbps:
+            target_kbps = float(message.bitrate_kbps)
+            self._rec.log("/video/bitrate/target_kbps", rr.Scalars([target_kbps]))
+        self._rec.log("/video/bitrate/actual_kbps", rr.Scalars([self.actual_kbps(t_ns)]))
 
     def on_video_stats(self, message: Any, t_ns: int) -> None:
         label = "stall" if message.stall_active else "ok"
