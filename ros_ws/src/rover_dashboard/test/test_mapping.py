@@ -11,6 +11,7 @@ import time
 import pytest
 import rerun as rr
 import sensor_msgs.msg
+from fake_recorder import FakeRecorder
 from rover_dashboard.mapping import (
     RATE_WINDOW_NS,
     THUMB_MIN_INTERVAL_NS,
@@ -21,40 +22,6 @@ from rover_dashboard.mapping import (
 from rover_link_msgs.msg import LinkQuality, RoverState, VideoFrame, VideoStats
 
 T0 = 1_700_000_000_000_000_000
-
-
-class FakeRecorder:
-    def __init__(self) -> None:
-        self.times: list[tuple[str, object]] = []
-        self.logs: list[tuple[str, object]] = []
-
-    def set_time(self, timeline: str, *, timestamp: object) -> None:
-        self.times.append((timeline, timestamp))
-
-    def log(self, entity_path: str, entity: object) -> None:
-        self.logs.append((entity_path, entity))
-
-    def paths(self) -> list[str]:
-        return [path for path, _ in self.logs]
-
-    def path_count(self, path: str) -> int:
-        return self.paths().count(path)
-
-    def entity(self, path: str) -> object:
-        for logged_path, entity in reversed(self.logs):
-            if logged_path == path:
-                return entity
-        raise AssertionError(f"{path} was never logged: {self.paths()}")
-
-    def scalar(self, path: str) -> float:
-        entity = self.entity(path)
-        assert isinstance(entity, rr.Scalars)
-        return float(entity.scalars.as_arrow_array().to_pylist()[0])
-
-    def text(self, path: str) -> str:
-        entity = self.entity(path)
-        assert isinstance(entity, rr.TextLog)
-        return str(entity.text.as_arrow_array().to_pylist()[0])
 
 
 def _rover_state(x: float = 0.0, y: float = 0.0, yaw: float = 0.0, estop: int = 0) -> RoverState:

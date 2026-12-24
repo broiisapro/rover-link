@@ -26,6 +26,10 @@ RATE_WINDOW_NS = 1_000_000_000
 THUMB_MIN_INTERVAL_NS = 200_000_000
 TRAJECTORY_RADIUS_M = 0.05
 POSE_ARROW_M = 0.4
+BREADCRUMB_RADIUS_M = 0.15
+NAV_GOAL_RADIUS_M = 0.4
+#: Every crumb redraws the whole trail, so its length is bounded.
+MAX_BREADCRUMBS = 1000
 
 ESTOP_LABELS = {0: "ARMED", 1: "LINK_LOSS", 2: "OPERATOR"}
 
@@ -34,6 +38,12 @@ LINK_QUALITY_PREFIX = "/rl/link/quality/"
 VIDEO_FRAMES_TOPIC = "/rl/video/frames"
 VIDEO_STATS_TOPIC = "/rl/video/stats"
 VIDEO_THUMB_TOPIC = "/rl/video/thumb"
+RADIO_HEALTH_TOPIC = "/rl/link/radio_health"
+VIDEO_MODE_TOPIC = "/rl/video/mode"
+ROVER_MODE_TOPIC = "/rl/autonomy/mode"
+BREADCRUMB_TOPIC = "/rl/autonomy/breadcrumbs"
+
+RETURN_MODE = "AUTONOMY_RETURN"
 
 
 class Recorder(Protocol):
@@ -95,6 +105,10 @@ class EntityMapper:
         self._last_thumb_ns: int | None = None
         self._last_estop: str | None = None
         self._last_stall: str | None = None
+        self._last_video_mode: str | None = None
+        self._last_rover_mode: str | None = None
+        self._breadcrumbs: deque[list[float]] = deque(maxlen=MAX_BREADCRUMBS)
+        self._nav_goal: list[float] | None = None
 
     def handle(self, topic: str, cls: str, message: Any, t_ns: int) -> None:
         """Count the message for its class, then map it by topic."""
@@ -110,6 +124,14 @@ class EntityMapper:
             self.on_video_stats(message, t_ns)
         elif topic == VIDEO_THUMB_TOPIC:
             self.on_thumbnail(message, t_ns)
+        elif topic == RADIO_HEALTH_TOPIC:
+            self.on_radio_health(message, t_ns)
+        elif topic == VIDEO_MODE_TOPIC:
+            self._log_mode("/video/mode", message, "_last_video_mode", t_ns)
+        elif topic == ROVER_MODE_TOPIC:
+            self.on_rover_mode(message, t_ns)
+        elif topic == BREADCRUMB_TOPIC:
+            self.on_breadcrumb(message, t_ns)
 
     def on_rover_state(self, message: Any, t_ns: int) -> None:
         x = float(message.x)
@@ -163,6 +185,36 @@ class EntityMapper:
         self._rec.set_time(TIMELINE, timestamp=wall_time(t_ns))
         self._rec.log("/video/decoded", rr.Image(thumbnail_array(message)))
 
+    def on_radio_health(self, message: Any, t_ns: int) -> None:
+        self._rec.set_time(TIMELINE, timestamp=wall_time(t_ns))
+        for name in ("up", "loss_pct", "rtt_ms"):
+            value = float(getattr(message, name))
+            self._rec.log(f"/link/radio/{message.radio}/{name}", rr.Scalars([value]))
+
+    def on_rover_mode(self, message: Any, t_ns: int) -> None:
+        """The mode on change, and the goal while the rover drives back to it."""
+        self._log_mode("/rover/mode", message, "_last_rover_mode", t_ns)
+        returning = message.mode == RETURN_MODE
+        goal = [float(message.target_x), float(message.target_y)] if returning else None
+        if goal == self._nav_goal:
+            return
+        self._nav_goal = goal
+        self._rec.set_time(TIMELINE, timestamp=wall_time(t_ns))
+        self._rec.log(
+            "/rover/nav_goal",
+            rr.Clear(recursive=False)
+            if goal is None
+            else rr.Points2D([goal], radii=[NAV_GOAL_RADIUS_M]),
+        )
+
+    def on_breadcrumb(self, message: Any, t_ns: int) -> None:
+        self._breadcrumbs.append([float(message.x), float(message.y)])
+        self._rec.set_time(TIMELINE, timestamp=wall_time(t_ns))
+        self._rec.log(
+            "/rover/breadcrumbs",
+            rr.Points2D(list(self._breadcrumbs), radii=[BREADCRUMB_RADIUS_M]),
+        )
+
     def actual_kbps(self, t_ns: int) -> float:
         """Received frame bytes in the trailing second, in kbit/s."""
         cutoff = t_ns - RATE_WINDOW_NS
@@ -181,12 +233,19 @@ class EntityMapper:
                 events.popleft()
             self._rec.log(f"/classes/rx_hz/{cls.value}", rr.Scalars([float(len(events))]))
 
-    def _log_change(self, entity_path: str, label: str, attr: str, t_ns: int) -> None:
+    def _log_mode(self, entity_path: str, message: Any, attr: str, t_ns: int) -> None:
+        """Log a mode with its reason; a new reason alone is not a change."""
+        mode, reason = str(message.mode), str(message.reason)
+        self._log_change(entity_path, mode, attr, t_ns, f"{mode}: {reason}" if reason else mode)
+
+    def _log_change(
+        self, entity_path: str, label: str, attr: str, t_ns: int, text: str | None = None
+    ) -> None:
         if getattr(self, attr) == label:
             return
         setattr(self, attr, label)
         self._rec.set_time(TIMELINE, timestamp=wall_time(t_ns))
-        self._rec.log(entity_path, rr.TextLog(label))
+        self._rec.log(entity_path, rr.TextLog(text or label))
 
 
 class DashboardLogger:
