@@ -11,6 +11,9 @@ name: CI
 # two jobs still run and report, but their steps are skipped, because a merge
 # waits for them by name. Anything else, and every run on main, tests it all.
 #
+# The image is built from scratch in both jobs. A cache of its layers was timed:
+# 20 s faster when nothing in the image changed, 10 s slower when ROS code did.
+#
 # The integration tests shape the radio link with the kernel's `netem`. When
 # the runner's kernel does not have it, even after loading the module, only the
 # tests that do not need it run, and the job summary says so. There is no other
@@ -90,20 +93,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         if: needs.changes.outputs.stack == 'true'
-      - uses: docker/setup-buildx-action@v4
-        if: needs.changes.outputs.stack == 'true'
-      # Only main writes the cache, so pull requests cannot push it out.
       - name: build image
         if: needs.changes.outputs.stack == 'true'
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: docker/Dockerfile
-          platforms: linux/arm64
-          load: true
-          tags: ${{ env.RL_IMAGE }}
-          cache-from: type=gha
-          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
+        run: make image
       - name: test the ROS packages
         if: needs.changes.outputs.stack == 'true'
         run: docker run --rm --platform linux/arm64 "$RL_IMAGE" /opt/rl/test-ros.sh
@@ -127,20 +119,9 @@ jobs:
       - name: sync
         if: needs.changes.outputs.stack == 'true'
         run: uv sync --frozen
-      - uses: docker/setup-buildx-action@v4
-        if: needs.changes.outputs.stack == 'true'
-      # Only main writes the cache, so pull requests cannot push it out.
       - name: build image
         if: needs.changes.outputs.stack == 'true'
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: docker/Dockerfile
-          platforms: linux/arm64
-          load: true
-          tags: ${{ env.RL_IMAGE }}
-          cache-from: type=gha
-          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
+        run: make image
       - name: probe netem
         id: probe
         if: needs.changes.outputs.stack == 'true'
