@@ -90,8 +90,10 @@ def stall_stats(
     """Return video stall percentage, stalls per minute and displayable fps.
 
     The nominal frame interval is ``T = 1 / fps``. A stall is any gap between
-    consecutive displayable frames greater than ``k * T``. The stalled fraction
-    is ``100 * sum(gap - T over stall gaps) / (t_hi_ns - t_lo_ns)``. Non-displayable
+    consecutive displayable frames greater than ``k * T``. The start and the end of
+    the window count as such frames: otherwise a video that stops for good, or
+    never really starts, would have no stall at all. The stalled fraction is
+    ``100 * sum(gap - T over stall gaps) / (t_hi_ns - t_lo_ns)``. Non-displayable
     frames never end a stall, and displayable fps is the number of displayable
     frames in the window divided by the measured duration.
 
@@ -100,13 +102,12 @@ def stall_stats(
     Receive time, not decode time, is the frame's stamp here: ``t_decoded_ns``
     is nullable in the schema and decoder queueing only delays it further, so
     arrival is the one wall-clock stamp of the display pipeline that always
-    exists. With no displayable frame in the window the stalled fraction is
-    undefined and NaN (gates treat NaN as FAIL); with exactly one frame there is
-    no gap and the stalled fraction is 0.
+    exists. When the receiver logged nothing at all, not even outside the window,
+    it may not have run: the stalled fraction is NaN (gates treat NaN as FAIL).
     """
     frames = window(video_rx, t_lo_ns, t_hi_ns, key="t_recv_ns")
     duration_ns = t_hi_ns - t_lo_ns
-    if duration_ns <= 0:
+    if duration_ns <= 0 or not video_rx:
         return StallStats(float("nan"), float("nan"), 0.0)
 
     first_rx: dict[int, dict] = {}
@@ -119,13 +120,11 @@ def stall_stats(
     displayable_recv_ns = sorted(
         record["t_recv_ns"] for record in first_rx.values() if record["displayable"]
     )
-    if not displayable_recv_ns:
-        return StallStats(float("nan"), float("nan"), 0.0)
-
     frame_interval_ns = 1_000_000_000 / fps
+    edges = [t_lo_ns, *displayable_recv_ns, t_hi_ns]
     stall_gaps = [
         later - earlier
-        for earlier, later in zip(displayable_recv_ns, displayable_recv_ns[1:], strict=False)
+        for earlier, later in zip(edges, edges[1:], strict=False)
         if later - earlier > k * frame_interval_ns
     ]
     stall_pct = 100.0 * sum(gap - frame_interval_ns for gap in stall_gaps) / duration_ns
@@ -211,7 +210,7 @@ def _host_stats(cell_dir: Path) -> dict | None:
     return _read_json(cell_dir / "host_stats.json")
 
 
-def _contended(cell_dir: Path) -> bool:
+def is_contended(cell_dir: Path) -> bool:
     stats = _host_stats(cell_dir)
     if not stats:
         return False
@@ -220,6 +219,11 @@ def _contended(cell_dir: Path) -> bool:
 
 def _mean(values: list[float]) -> float:
     return float(np.mean(values)) if values else float("nan")
+
+
+def profile_label(profile: str, variant: str | None) -> str:
+    """What the profile column says: ``tuned``, or ``tuned:key3`` for a variant."""
+    return profile if variant is None else f"{profile}:{variant}"
 
 
 def _failsafe_trips(events: list[dict], t_lo_ns: int, t_hi_ns: int) -> int:
@@ -241,7 +245,7 @@ def _failsafe_trips(events: list[dict], t_lo_ns: int, t_hi_ns: int) -> int:
 
 
 def summarize_cell(cell_dir: Path) -> SummaryRow:
-    """Read one cell's streams and return the FR-1.19 summary row.
+    """Read one cell's streams and return its ``summary.csv`` row.
 
     Latency values are NaN when delivery is below 0.05; gates treat NaN as FAIL.
     Missing streams yield NaN (or 0 for the integer counters) instead of an
@@ -250,7 +254,7 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
     ``readback_ok`` requires a matching ``tc -j`` readback for both
     sides, ``bag_ok`` requires both bags to be readable with a non-empty
     ``/rl/rover/state`` and ``/rl/link/quality/rover``, and ``contended`` is
-    ``load_avg_max > 8`` from ``host_stats.json`` (decision K26).
+    ``load_avg_max > 8`` from ``host_stats.json``.
     """
     condition = ConditionJson.model_validate_json((cell_dir / "condition.json").read_text())
     t_lo_ns = condition.t_warm_ns
@@ -290,7 +294,7 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
 
     return SummaryRow(
         condition_id=condition.condition_id,
-        profile=condition.profile,
+        profile=profile_label(condition.profile, condition.variant),
         rep=condition.rep,
         loss_pct=float(condition.params.loss_pct),
         loss_model=condition.params.loss_model,
@@ -318,5 +322,5 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
         readback_ok=_readback_ok(condition),
         bag_ok=_bag_ok(cell_dir),
         backend=condition.backend,
-        contended=_contended(cell_dir),
+        contended=is_contended(cell_dir),
     )

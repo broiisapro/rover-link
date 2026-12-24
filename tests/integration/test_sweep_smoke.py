@@ -1,6 +1,6 @@
-"""End-to-end sweep cell on the real stack (FR-1.14 / FR-1.18).
+"""End-to-end sweep cell on the real stack.
 
-One short cell through ``run-condition`` must produce the full K26 layout
+One short cell through ``run-condition`` must produce the full cell layout
 (condition metadata, both sides' event streams, readable MCAP bags in both
 containers, readback for both sides) and leave no stack running. The
 measurement window is 8 s so the whole test stays well inside the 3 minute
@@ -10,13 +10,14 @@ budget for Docker-backed tests.
 from __future__ import annotations
 
 import json
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
 import yaml
 from mcap.reader import make_reader
 from rover_link_harness import sweep
-from rover_link_harness.metrics import BAG_REQUIRED_TOPICS
+from rover_link_harness.metrics import BAG_REQUIRED_TOPICS, summarize_cell
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONDITION_ID = "smoke_d100"
@@ -31,6 +32,22 @@ conditions:
     delay_ms: 100
     rate_kbit: 2000
 profiles: [tuned]
+"""
+
+
+VARIANT_MATRIX = """\
+# One variant cell: a keyframe every 3 frames instead of the default 15. The
+# second node shows that settings on the base side can be read back too.
+duration_s: 8
+warmup_s: 2
+conditions:
+  - {id: smoke_clean, loss_pct: 0, delay_ms: 20}
+variants:
+  - name: key3
+    profile: tuned
+    params:
+      encoder_node: {key_int_max: 3}
+      heartbeat_node: {estop_engaged: false}
 """
 
 
@@ -115,3 +132,29 @@ def test_run_condition_produces_full_cell(stack, tmp_path):
     remaining = stack.compose("ps", "-q", timeout=30.0)
     assert remaining.returncode == 0, remaining.stderr
     assert remaining.stdout.strip() == "", f"stack left running: {remaining.stdout}"
+
+
+@pytest.mark.docker
+def test_variant_changes_the_running_node(stack, tmp_path):
+    matrix = tmp_path / "variants.yaml"
+    matrix.write_text(VARIANT_MATRIX, encoding="utf-8")
+    out = tmp_path / "out"
+
+    code = sweep.main(
+        action="sweep", repo_root=REPO_ROOT, env=stack.env, matrix=str(matrix), out=str(out)
+    )
+    assert code == 0
+
+    cell = out / "smoke_clean" / "tuned--key3" / "rep01"
+    assert json.loads((cell / "params_readback.json").read_text()) == {
+        "encoder_node": {"key_int_max": 3},
+        "heartbeat_node": {"estop_engaged": False},
+    }
+    assert summarize_cell(cell).profile == "tuned:key3"
+
+    # The setting is not only reported: the recorded video has the keyframes.
+    frames = [json.loads(line) for line in (cell / "rover" / "video_tx.jsonl").open()]
+    keyframes = [frame["frame_seq"] for frame in frames if frame["keyframe"]]
+    gaps = [later - earlier for earlier, later in pairwise(keyframes)]
+    assert len(gaps) >= 20, keyframes
+    assert max(gaps) <= 3, gaps

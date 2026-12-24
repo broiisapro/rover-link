@@ -1,8 +1,8 @@
-"""The real bypass and failsafe check (FR-1.22).
+"""The real bypass and failsafe check.
 
 ``rover-link bypass-check`` owns the stack lifecycle here: it brings the tuned
 stack up, blacks out both radio egress paths for 5 s and tears everything down
-again. The test only asserts the K28 result and that no stack is left running.
+again. The test only asserts the reported result and that no stack is left running.
 
 One attempt: the check takes its times inside the containers, on the clock the
 events use, so a slow machine is no reason for a command to be counted. If one

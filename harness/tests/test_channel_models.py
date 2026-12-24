@@ -6,6 +6,7 @@ import ast
 import dataclasses
 import math
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -41,6 +42,14 @@ def test_mean_rssi_known_values():
     assert mean_rssi_dbm(1.0, rssi_d0_dbm=-40.0, d0_m=1.0, exponent=2.7) == pytest.approx(-40.0)
     assert mean_rssi_dbm(100.0, rssi_d0_dbm=-40.0, d0_m=1.0, exponent=2.0) == pytest.approx(-80.0)
     assert mean_rssi_dbm(50.0, rssi_d0_dbm=-55.0, d0_m=5.0, exponent=3.0) == pytest.approx(-85.0)
+
+
+def test_defaults_are_the_documented_ones():
+    """The mobility scenarios and the monitor's RSSI use the same numbers."""
+    assert mean_rssi_dbm(1.0) == -40.0
+    assert mean_rssi_dbm(10.0) == pytest.approx(-67.0)
+    assert path_loss_db(10.0) == pytest.approx(27.0)
+    assert snr_db(-95.0) == 0.0
 
 
 def test_distance_below_d0_is_clamped():
@@ -112,6 +121,24 @@ def test_shadowing_correlation_decays(seed):
     for lag in (1, 2, 4, 8, 16):
         empirical = np.corrcoef(shadowing[:-lag], shadowing[lag:])[0, 1]
         assert empirical == pytest.approx(math.exp(-lag * step_m / d_corr_m), abs=0.04), lag
+
+
+def test_shadowing_distance_and_strength_are_exact():
+    """Tight enough to notice a distance 10% off or a spread 2% off.
+
+    Five sequences together hold about 125,000 independent values: the standard
+    error is about 0.003 for the correlation and 0.2% for the spread.
+    """
+    step_m, d_corr_m, sigma_db, samples = 5.0, 20.0, 6.0, 100_000
+    paths = [
+        shadowing_path_db(np.arange(samples) * step_m, sigma_db, d_corr_m, seed=seed)
+        for seed in SEEDS
+    ]
+    # One decorrelation distance apart, where a wrong distance shows most.
+    lag = int(d_corr_m / step_m)
+    pairs = [np.corrcoef(path[:-lag], path[lag:])[0, 1] for path in paths]
+    assert np.mean(pairs) == pytest.approx(math.exp(-1), abs=0.015)
+    assert np.sqrt(np.mean(np.square(paths))) == pytest.approx(sigma_db, rel=0.01)
 
 
 def test_shadowing_correlation_with_uneven_steps():
@@ -417,6 +444,37 @@ def test_fit_ge_reports_independent_loss_as_independent(seed):
     fitted = fit_ge(losses)
     assert fitted.p + fitted.r == pytest.approx(1.0)
     assert ge_mean_loss(fitted) == pytest.approx(losses.mean())
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_fit_ge_finds_bursts_in_a_short_recording(seed):
+    """A minute of packets is enough evidence; asking for much more would miss it."""
+    params = GEParams(p=0.02, r=0.3, h=0.3, k=0.99)
+    fitted = fit_ge(ge_losses(params, 3000, seed=seed))
+    assert fitted.p + fitted.r < 0.9
+
+
+def _with_an_outage(where):
+    """1000 packets with 5% independent loss and 120 lost ones in a row."""
+    losses = np.random.default_rng(3).random(1000) < 0.05
+    return np.insert(losses, where, np.ones(120, bool))
+
+
+@pytest.mark.parametrize("where", [0, 1000], ids=["starts", "ends"])
+def test_fit_ge_warns_when_the_only_outage_is_at_an_end(where):
+    losses = _with_an_outage(where)
+    with pytest.warns(RuntimeWarning, match="only at an end"):
+        fitted = fit_ge(losses)
+    # Why it warns: this is nowhere near the 15% that were lost.
+    assert abs(ge_mean_loss(fitted) - losses.mean()) > 0.08
+
+
+def test_fit_ge_does_not_warn_about_an_outage_in_the_middle():
+    losses = _with_an_outage(500)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fitted = fit_ge(losses)
+    assert ge_mean_loss(fitted) == pytest.approx(losses.mean(), abs=0.03)
 
 
 # --- determinism and portability ---------------------------------------------

@@ -269,7 +269,7 @@ def test_main_returns_one_and_prints_fail(tmp_path: Path, capsys: pytest.Capture
 
 
 def test_undeliverable_baseline_counts_as_worse(tmp_path: Path) -> None:
-    """A baseline too lossy to sample latency loses the comparison (K46)."""
+    """A baseline too lossy to sample latency loses the comparison."""
     rows = base_rows()
     baseline = get_row(rows, "c03_l20_d100_r2000", "baseline")
     baseline["teleop_p95_ms"] = float("nan")
@@ -389,3 +389,42 @@ def test_undeliverable_rule_needs_a_lower_is_better_comparison() -> None:
 
     assert not ok
     assert "NaN on profile=baseline" in detail
+
+
+def variant_rows(**changes) -> list[dict]:
+    """The tuned rows again, labelled as a variant and changed."""
+    return [
+        row | {"profile": "tuned:key3"} | changes
+        for row in base_rows()
+        if row["profile"] == "tuned"
+    ]
+
+
+def test_phase1_gates_ignore_variants(tmp_path: Path) -> None:
+    bad = variant_rows(
+        readback_ok=False, bag_ok=False, science_crc_fail=9, video_stall_pct=99.0, teleop_p95_ms=9e9
+    )
+    directory = write_tree(tmp_path, rows=base_rows() + bad, bypass=DEFAULT_BYPASS)
+    code, lines = gates.evaluate(PHASE1, directory)
+    assert code == 0, lines
+    assert lines[-1] == "GATES: 9/9 PASSED"
+
+
+def test_a_good_variant_cannot_pass_a_gate_for_its_profile() -> None:
+    check = {"column": "readback_ok", "op": "==", "value": True, "scope": "every_row"}
+    ok, detail = gates.evaluate_check(check, variant_rows(), "median")
+    assert not ok
+    assert "no rows" in detail
+
+
+def test_a_gate_can_name_variants() -> None:
+    check = {
+        "condition": "c04_l5_d100_r800",
+        "profile": "tuned:key3",
+        "column": "video_stall_pct",
+        "op": "<",
+        "other_profile": "tuned",
+    }
+    assert gates.evaluate_check(check, base_rows() + variant_rows(video_stall_pct=3.0), "median")[0]
+    worse = base_rows() + variant_rows(video_stall_pct=7.0)
+    assert not gates.evaluate_check(check, worse, "median")[0]

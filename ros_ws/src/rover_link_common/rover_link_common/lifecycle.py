@@ -1,4 +1,4 @@
-"""rclpy shutdown guard shared by every node (decision K37).
+"""rclpy shutdown guard shared by every node.
 
 A stack stop sends SIGINT to the launch process, which forwards it to the
 nodes while the main thread is already unwinding. The rclpy signal handler and
