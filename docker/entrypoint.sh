@@ -44,6 +44,7 @@ fi
 mkdir -p "$run_dir/$side"
 router_log="$run_dir/$side/zenohd.log"
 events_file="$run_dir/$side/zenoh_events.jsonl"
+restart_flag="$(mktemp -u)"
 
 # Router overrides: the endpoints from endpoints.yaml plus scouting disabled.
 # The rover router connects to nothing; the base router connects to the rover.
@@ -69,11 +70,20 @@ PY
 
 # The router runs in its own session so signals reach the whole ros2-run
 # process group. RUST_LOG at zenoh_transport=debug is what makes the router
-# log the transport open/close lines the scraper below matches.
+# log the transport open/close lines the scraper below matches. When the router
+# exits it is started again only if the scraper asked for that.
+: >"$router_log"
 RUST_LOG="${RUST_LOG:-zenoh_transport=debug,zenoh=info}" \
 ZENOH_ROUTER_CONFIG_URI="$router_config" \
 ZENOH_CONFIG_OVERRIDE="$router_override" \
-setsid ros2 run rmw_zenoh_cpp rmw_zenohd >"$router_log" 2>&1 &
+setsid bash -c '
+  while true; do
+    rm -f "$1"
+    code=0
+    ros2 run rmw_zenoh_cpp rmw_zenohd || code=$?
+    [ -e "$1" ] || exit "$code"
+  done
+' router "$restart_flag" >>"$router_log" 2>&1 &
 router_pid=$!
 
 for _ in $(seq 1 50); do
@@ -98,13 +108,46 @@ fi
 #   close: "Closing transport with peer: <remote>"
 # Only router-to-router transports are radio-link events; local client
 # sessions are ignored.
-python3 -u - "$router_log" "$events_file" <<'PY' &
+#
+# It also restarts a router that has lost track of the other one. Zenoh 1.10.1
+# can close a dead session a second time after the new one is open, and then
+# drops the live router from its routing. Both links stay up, almost nothing is
+# forwarded, and it does not recover (eclipse-zenoh/zenoh#2864). The router then
+# logs about 90 of the lines below per second. A single burst of 15 was seen on
+# a link that went on working, so a restart takes 50 within 5 seconds.
+python3 -u - "$router_log" "$events_file" "$restart_flag" <<'PY' &
 import json
+import os
 import re
+import signal
 import sys
 import time
+from collections import deque
+from pathlib import Path
 
-log_path, events_path = sys.argv[1], sys.argv[2]
+log_path, events_path, restart_flag = sys.argv[1:4]
+lost_track = re.compile(
+    r"Cannot find link|Could not find corresponding link in routers network"
+    r"|unknown link mapping|unknown routing context id|from unknown router node_id"
+)
+LINES, WITHIN_S, PAUSE_S = 50, 5.0, 30.0
+recent = deque(maxlen=LINES)
+last_restart = float("-inf")
+
+
+def restart_router(events):
+    print("entrypoint: the router lost track of the other side; restarting it", flush=True)
+    Path(restart_flag).touch()
+    for comm in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            if comm.read_text().strip() == "rmw_zenohd":
+                os.kill(int(comm.parent.name), signal.SIGKILL)
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+    record = {"event": "router_restarted", "t_ns": time.time_ns()}
+    events.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+
 ansi = re.compile(r"\x1b\[[0-9;]*m")
 opened = re.compile(r"New transport opened between \S+ and (\S+) - whatami: (\w+)")
 closed = re.compile(r"Closing transport with peer: (\S+)")
@@ -118,6 +161,15 @@ with open(log_path, encoding="utf-8", errors="replace") as log, \
             time.sleep(0.2)
             continue
         line = ansi.sub("", line)
+        if lost_track.search(line):
+            now = time.monotonic()
+            recent.append(now)
+            enough = len(recent) == LINES and now - recent[0] <= WITHIN_S
+            if enough and now - last_restart > PAUSE_S:
+                last_restart = now
+                recent.clear()
+                restart_router(events)
+            continue
         match = opened.search(line)
         if match:
             zid, kind = match.group(1), match.group(2)
