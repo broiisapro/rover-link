@@ -28,5 +28,7 @@
     # both radios; the base only answers. A reader on the base has to check the
     # age of the last health message: with the way back dead, none arrive.
     radio_outage_ms: 600
+    # `side` (rover or base) is not set here, because both sides read this file. It
+    # comes from RL_SIDE.
     # All are read once at start and cannot be changed while the node runs. The
     # random numbers come from RL_SEED.

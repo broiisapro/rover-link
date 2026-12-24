@@ -1,4 +1,4 @@
-"""Rover-side bandwidth governor node (FR-1.9, FR-1.12).
+"""Rover-side bandwidth governor node.
 
 Every second the governor folds the latest receiver report and link-quality
 sample into a capacity estimate, allocates the budget, drives the ABR and
@@ -12,8 +12,9 @@ governor stays passive: no allocation, no bitrate commands, no parameter
 writes.
 
 On a profile with two radios the node also publishes ``VideoMode``: on every
-change, and once a second so that a restarted encoder learns it. Changes are
-logged to ``video_mode.jsonl``.
+change, and once a second so that a restarted encoder learns it. The first one
+waits for the health of the radios, because a governor that restarts during an
+outage must not ask for full video. Changes are logged to ``video_mode.jsonl``.
 
 The fields of ``GovernorSettings`` are this node's parameters, set in
 ``config/params.yaml``.
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import time
 
 import rclpy
 from rcl_interfaces.msg import ParameterDescriptor
@@ -61,6 +63,9 @@ MODE_TOPIC = "/rl/video/mode"
 MODE_LOG = "video_mode"
 TICK_PERIOD_S = 1.0
 STARTUP_PERIOD_S = 0.2
+# Without a link monitor the mode is published after this many seconds: the
+# stack counts as ready only once every topic has had a message.
+MODE_WAIT_TICKS = 3
 SIM_NODE = "sim_node"
 SCIENCE_NODE = "science_node"
 
@@ -221,14 +226,15 @@ class GovernorNode(Node):
                 VideoMode, MODE_TOPIC, profile_for(TopicClass.LINK, profile, MODE_TOPIC)
             )
             self._mode_writer = EventWriter(stream_path(MODE_LOG))
-            self._publish_mode(now_ns(), log=True)
+            self._mode_ticks = 0
+            self._mode_known = False
             self.create_subscription(
                 RadioHealth,
                 RADIO_HEALTH_TOPIC,
                 self._on_radio_health,
                 profile_for(TopicClass.LINK, profile, RADIO_HEALTH_TOPIC),
             )
-            self.create_timer(TICK_PERIOD_S, lambda: self._publish_mode(now_ns()))
+            self.create_timer(TICK_PERIOD_S, self._mode_tick)
         self.create_timer(TICK_PERIOD_S, self._tick)
 
         # The encoder starts from its own parameter default, and the first
@@ -273,14 +279,28 @@ class GovernorNode(Node):
         self.runner.core.science.note_arrivals(float(msg.rx_kbps), now_ns() / 1e9)
 
     def _on_radio_health(self, msg: RadioHealth) -> None:
-        stamp = now_ns()
         failover = self.runner.core.failover
-        if failover.on_health(str(msg.radio), bool(msg.up), float(msg.rtt_ms), stamp / 1e9):
-            self._publish_mode(stamp, log=True)
-            self.get_logger().info(f"video mode {failover.mode}: {failover.reason}")
+        # Both stamps are the monitor's. After its clock was set back the last
+        # answer lies ahead, and the monitor calls the radio down until the next.
+        silent_s = abs(msg.t_ns - msg.last_reply_ns) / 1e9 if msg.last_reply_ns else None
+        changed = failover.on_health(
+            str(msg.radio), bool(msg.up), float(msg.rtt_ms), time.monotonic(), silent_s
+        )
+        if changed or (failover.heard and not self._mode_known):
+            self._publish_mode(log=True)
 
-    def _publish_mode(self, t_ns: int, log: bool = False) -> None:
+    def _mode_tick(self) -> None:
+        self._mode_ticks += 1
+        changed = self.runner.core.failover.check(time.monotonic())
+        if changed or self._mode_known:
+            self._publish_mode(log=changed)
+        elif self._mode_ticks >= MODE_WAIT_TICKS:
+            self._publish_mode(log=True)
+
+    def _publish_mode(self, log: bool = False) -> None:
         failover = self.runner.core.failover
+        self._mode_known = True
+        t_ns = now_ns()
         msg = VideoMode()
         msg.t_ns = int(t_ns)
         msg.mode = failover.mode
@@ -290,6 +310,7 @@ class GovernorNode(Node):
             self._mode_writer.write(
                 {"t_ns": int(t_ns), "mode": failover.mode, "reason": failover.reason}
             )
+            self.get_logger().info(f"video mode {failover.mode}: {failover.reason}")
 
     def close_log(self) -> None:
         if self._mode_writer is not None:

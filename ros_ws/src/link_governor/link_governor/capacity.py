@@ -1,4 +1,4 @@
-"""Link capacity estimate for the bandwidth budget (FR-1.12 support).
+"""Link capacity estimate for the bandwidth budget.
 
 The governor may not read the impairment settings, so capacity comes from
 what the receiver and the link monitor report. A receiver report's delivered

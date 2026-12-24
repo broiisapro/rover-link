@@ -1,4 +1,4 @@
-"""Capacity estimate behaviour (FR-1.12 support)."""
+"""Capacity estimate behaviour."""
 
 from types import SimpleNamespace
 

@@ -1,4 +1,4 @@
-"""Simulated RSSI from a log-distance path-loss model (FR-1.13).
+"""Simulated RSSI from a log-distance path-loss model.
 
 There is no radio hardware: RSSI is always labelled ``simulated`` and every
 sample is derived from the rover's simulated distance to base. The model is

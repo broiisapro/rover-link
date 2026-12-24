@@ -1,4 +1,4 @@
-"""Where the monitor's RSSI comes from, and the channel-model source (FR-4.5).
+"""Where the monitor's RSSI comes from, and the channel-model source.
 
 There is no radio hardware: both sources compute RSSI from the rover's
 simulated position. ``legacy`` is the plain path loss with independent noise in
