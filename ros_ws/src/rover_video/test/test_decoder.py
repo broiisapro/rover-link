@@ -65,6 +65,36 @@ def test_roundtrip_decodes_every_access_unit(codec: str) -> None:
 
 
 @pytest.mark.parametrize("codec", CODECS)
+def test_decoding_starts_at_the_next_keyframe_when_the_first_frame_is_lost(codec: str) -> None:
+    """Every keyframe has to carry the headers a decoder needs to start."""
+    encoder = EncoderPipeline(codec, 500, key_int_max=5)
+    decoder = VideoDecoder(codec)
+    units = []
+    encoder.start()
+    try:
+        deadline = time.monotonic() + 20.0
+        while len(units) < 20 and time.monotonic() < deadline:
+            unit = encoder.get_au(timeout=0.5)
+            if unit is not None:
+                units.append(unit)
+    finally:
+        encoder.stop()
+    assert len(units) == 20
+
+    decoder.start()
+    try:
+        for index, unit in enumerate(units[1:], start=1):
+            decoder.push(unit.data, index, unit.keyframe)
+        first = decoder.pull(timeout=5.0)
+    finally:
+        decoder.stop()
+
+    second_keyframe = next(i for i, unit in enumerate(units) if i > 0 and unit.keyframe)
+    assert first is not None, "nothing was decoded after the first frame was lost"
+    assert first.pts_index == second_keyframe
+
+
+@pytest.mark.parametrize("codec", CODECS)
 def test_garbage_access_units_produce_no_output(codec: str) -> None:
     decoder = VideoDecoder(codec)
     decoder.start()

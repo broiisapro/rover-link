@@ -8,4 +8,6 @@ uint16 k
 uint16 m
 uint32 frame_bytes
 string codec
+# The encoder's target, as in VideoFrame.
+uint32 bitrate_kbps
 uint8[] data
