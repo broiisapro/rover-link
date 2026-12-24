@@ -24,9 +24,10 @@
     # keyframes. A band of intra blocks crosses the picture once per keyframe
     # interval, so there are no large frames after the first one. After a lost
     # frame nothing is displayable until a cycle that started later is complete,
-    # which can take almost two intervals, and asking for a keyframe does not
-    # shorten that at intervals below 40 frames. low_rate_key_int is ignored
-    # while this is on; with h265 the node warns and runs without it.
+    # which can take almost two intervals, and longer when the decoder holds
+    # pictures back after the loss. Asking for a keyframe does not shorten that
+    # at intervals below 40 frames. low_rate_key_int is ignored while this is
+    # on; with h265 the node warns and runs without it.
     intra_refresh: false
     # Adaptive frame duplication: while the current target is
     # at or below this many kbit/s, each access unit is published twice, 33 ms
