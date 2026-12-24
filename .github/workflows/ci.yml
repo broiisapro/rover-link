@@ -7,6 +7,10 @@ name: CI
 # linux/arm64 only. Merging waits for one job, `required`, which passes only
 # when every other job has passed.
 #
+# A pull request that changes only documents skips the image and the stack. The
+# two jobs still run and report, but their steps are skipped, because a merge
+# waits for them by name. Anything else, and every run on main, tests it all.
+#
 # The integration tests shape the radio link with the kernel's `netem`. When
 # the runner's kernel does not have it, even after loading the module, only the
 # tests that do not need it run, and the job summary says so. There is no other
@@ -30,6 +34,34 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: changes
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    outputs:
+      stack: ${{ steps.decide.outputs.stack }}
+    steps:
+      # GitHub checks out the pull request merged into main, so the difference
+      # to the first parent is exactly what the pull request changes.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: decide whether the stack has to be tested
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          stack=true
+          if [ "$EVENT" = pull_request ]; then
+            files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+            printf '%s\n' "$files"
+            if [ -n "$files" ] && ! grep -qvE '^(docs/.*|[^/]*\.md|LICENSE)$' <<< "$files"; then
+              stack=false
+            fi
+          fi
+          echo "stack=$stack" >> "$GITHUB_OUTPUT"
+
   host-tests:
     name: host-tests
     if: github.event.pull_request.draft != true
@@ -49,6 +81,7 @@ jobs:
 
   ros-build-test:
     name: ros-build-test
+    needs: changes
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
@@ -56,11 +89,28 @@ jobs:
       RL_IMAGE: rover-link:ci
     steps:
       - uses: actions/checkout@v7
-      - name: build the image and test the ROS packages
-        run: make test-ros
+        if: needs.changes.outputs.stack == 'true'
+      - uses: docker/setup-buildx-action@v4
+        if: needs.changes.outputs.stack == 'true'
+      # Only main writes the cache, so pull requests cannot push it out.
+      - name: build image
+        if: needs.changes.outputs.stack == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/arm64
+          load: true
+          tags: ${{ env.RL_IMAGE }}
+          cache-from: type=gha
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
+      - name: test the ROS packages
+        if: needs.changes.outputs.stack == 'true'
+        run: docker run --rm --platform linux/arm64 "$RL_IMAGE" /opt/rl/test-ros.sh
 
   integration-smoke:
     name: integration-smoke
+    needs: changes
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
@@ -69,15 +119,31 @@ jobs:
       COMPOSE_PROJECT_NAME: rl-ci
     steps:
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.stack == 'true'
       - uses: astral-sh/setup-uv@v7
+        if: needs.changes.outputs.stack == 'true'
         with:
           version: "0.13.1"
       - name: sync
+        if: needs.changes.outputs.stack == 'true'
         run: uv sync --frozen
+      - uses: docker/setup-buildx-action@v4
+        if: needs.changes.outputs.stack == 'true'
+      # Only main writes the cache, so pull requests cannot push it out.
       - name: build image
-        run: make image
+        if: needs.changes.outputs.stack == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/arm64
+          load: true
+          tags: ${{ env.RL_IMAGE }}
+          cache-from: type=gha
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
       - name: probe netem
         id: probe
+        if: needs.changes.outputs.stack == 'true'
         run: |
           out=$(uv run rover-link probe)
           printf '%s\n' "$out"
@@ -100,6 +166,7 @@ jobs:
           fi
       - name: report netem
         id: netem
+        if: needs.changes.outputs.stack == 'true'
         env:
           AT_START: ${{ steps.probe.outputs.available }}
           AFTER_MODPROBE: ${{ steps.modprobe.outputs.available }}
@@ -140,7 +207,7 @@ jobs:
 
   required:
     name: required
-    needs: [host-tests, ros-build-test, integration-smoke]
+    needs: [changes, host-tests, ros-build-test, integration-smoke]
     if: always() && github.event.pull_request.draft != true
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
