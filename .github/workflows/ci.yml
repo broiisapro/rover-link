@@ -1,198 +1,27 @@
 name: CI
 
-# One manual run per wave (decision K43). The jobs run one after another so the
-# single self-hosted runner never runs two jobs at once, and every Docker step
-# is capped at one CPU in total (decision K34).
-#
-# The `runner` input selects the fleet: `self-hosted` (the default) keeps the
-# one-CPU caps and the local runner labels; `ubuntu-24.04-arm` is the hosted
-# path used at ship (PRD section 14), where the caps are not applied, uv is
-# installed by an action, and integration-smoke probes netem first, tries to
-# load `sch_netem`, and otherwise runs only the non-netem integration tests.
-
+# Throwaway branch: runs only the stack tests under study.
 on:
   workflow_dispatch:
-    inputs:
-      runner:
-        description: "Where to run the jobs"
-        type: choice
-        options:
-          - self-hosted
-          - ubuntu-24.04-arm
-        default: self-hosted
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  host-tests:
-    name: host-tests
-    runs-on: ${{ inputs.runner == 'ubuntu-24.04-arm' && fromJSON('["ubuntu-24.04-arm"]') || fromJSON('["self-hosted", "macOS", "ARM64"]') }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - name: install uv
-        if: inputs.runner == 'ubuntu-24.04-arm'
-        uses: astral-sh/setup-uv@v7
-        with:
-          version: "0.13.1"
-      - name: sync
-        run: uv sync --frozen
-      - name: lint
-        run: make lint
-      - name: test
-        run: make test-host
-
-  ros-build-test:
-    name: ros-build-test
-    needs: host-tests
-    runs-on: ${{ inputs.runner == 'ubuntu-24.04-arm' && fromJSON('["ubuntu-24.04-arm"]') || fromJSON('["self-hosted", "macOS", "ARM64"]') }}
+  stack-tests:
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     env:
-      RL_IMAGE: rover-link:ci-${{ github.run_id }}-${{ github.run_attempt }}
-      RL_BUILDER: ${{ inputs.runner == 'ubuntu-24.04-arm' && '' || 'rl-ci-1cpu' }}
-      RL_DOCKER_RUN_OPTS: ${{ inputs.runner == 'ubuntu-24.04-arm' && '' || '--cpus=1' }}
+      RL_IMAGE: rover-link:ci
+      COMPOSE_PROJECT_NAME: rl-ci
     steps:
       - uses: actions/checkout@v7
-      - name: detect
-        id: detect
-        run: |
-          if [ -f docker/Dockerfile ]; then
-            echo "has_docker=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_docker=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: ensure one-cpu builder
-        if: steps.detect.outputs.has_docker == 'true' && inputs.runner != 'ubuntu-24.04-arm'
-        run: |
-          docker buildx inspect rl-ci-1cpu >/dev/null 2>&1 || \
-            docker buildx create --name rl-ci-1cpu --driver docker-container \
-              --driver-opt cpu-quota=100000 --driver-opt cpu-period=100000
-      - name: skip
-        if: steps.detect.outputs.has_docker == 'false'
-        run: |
-          echo "::notice::ros-build-test skipped: docker/Dockerfile not present yet"
-      - name: test ros
-        if: steps.detect.outputs.has_docker == 'true'
-        run: make test-ros
-      - name: remove image
-        if: always()
-        run: docker image rm -f "$RL_IMAGE" || true
-
-  integration-smoke:
-    name: integration-smoke
-    needs: ros-build-test
-    runs-on: ${{ inputs.runner == 'ubuntu-24.04-arm' && fromJSON('["ubuntu-24.04-arm"]') || fromJSON('["self-hosted", "macOS", "ARM64"]') }}
-    timeout-minutes: 90
-    env:
-      RL_IMAGE: rover-link:ci-int-${{ github.run_id }}-${{ github.run_attempt }}
-      COMPOSE_PROJECT_NAME: rl-ci-${{ github.run_id }}-${{ github.job }}
-      RL_BUILDER: ${{ inputs.runner == 'ubuntu-24.04-arm' && '' || 'rl-ci-1cpu' }}
-      RL_CPUS_ROVER: ${{ inputs.runner == 'ubuntu-24.04-arm' && '' || '0.6' }}
-      RL_CPUS_BASE: ${{ inputs.runner == 'ubuntu-24.04-arm' && '' || '0.4' }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: install uv
-        if: inputs.runner == 'ubuntu-24.04-arm'
-        uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v7
         with:
           version: "0.13.1"
-      - name: detect
-        id: detect
+      - run: uv sync --frozen
+      - run: make image
+      - run: uv run rover-link probe
+      - name: tests
         run: |
-          if [ -f docker/Dockerfile ]; then
-            echo "has_docker=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_docker=false" >> "$GITHUB_OUTPUT"
-          fi
-          if [ -d tests/integration ]; then
-            echo "has_itests=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_itests=false" >> "$GITHUB_OUTPUT"
-          fi
-          if [ -f harness/rover_link_harness/probe.py ]; then
-            echo "has_probe=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_probe=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: ensure one-cpu builder
-        if: steps.detect.outputs.has_docker == 'true' && inputs.runner != 'ubuntu-24.04-arm'
-        run: |
-          docker buildx inspect rl-ci-1cpu >/dev/null 2>&1 || \
-            docker buildx create --name rl-ci-1cpu --driver docker-container \
-              --driver-opt cpu-quota=100000 --driver-opt cpu-period=100000
-      - name: skip
-        if: steps.detect.outputs.has_docker == 'false'
-        run: |
-          echo "::notice::integration-smoke skipped: docker/Dockerfile not present yet"
-      - name: sync
-        if: steps.detect.outputs.has_docker == 'true'
-        run: uv sync --frozen
-      - name: build image
-        if: steps.detect.outputs.has_docker == 'true'
-        run: make image
-      - name: probe netem
-        id: probe
-        if: steps.detect.outputs.has_docker == 'true' && inputs.runner == 'ubuntu-24.04-arm' && steps.detect.outputs.has_probe == 'true'
-        run: |
-          out=$(uv run rover-link probe)
-          printf '%s\n' "$out"
-          if printf '%s\n' "$out" | grep -q '^netem: available$'; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: try to load sch_netem
-        id: modprobe
-        if: steps.probe.outputs.available == 'false'
-        run: |
-          sudo modprobe sch_netem || true
-          out=$(uv run rover-link probe)
-          printf '%s\n' "$out"
-          if printf '%s\n' "$out" | grep -q '^netem: available$'; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: integration tests
-        if: inputs.runner != 'ubuntu-24.04-arm' && steps.detect.outputs.has_docker == 'true' && steps.detect.outputs.has_itests == 'true'
-        run: make test-integration
-      - name: integration tests (netem available)
-        if: inputs.runner == 'ubuntu-24.04-arm' && steps.detect.outputs.has_docker == 'true' && steps.detect.outputs.has_itests == 'true' && (steps.probe.outputs.available == 'true' || steps.modprobe.outputs.available == 'true')
-        run: make test-integration
-      - name: integration tests (no netem)
-        if: inputs.runner == 'ubuntu-24.04-arm' && steps.detect.outputs.has_docker == 'true' && steps.detect.outputs.has_itests == 'true' && steps.probe.outputs.available != 'true' && steps.modprobe.outputs.available != 'true'
-        run: |
-          echo "::warning::kernel netem is unavailable on this runner; running only the non-netem integration tests"
-          uv run pytest tests/integration -m docker -q \
-            --ignore=tests/integration/test_netem_apply.py \
-            --ignore=tests/integration/test_bypass.py \
-            --ignore=tests/integration/test_sweep_smoke.py \
-            --ignore=tests/integration/test_link_monitor.py \
-            --ignore=tests/integration/test_zenoh_priority.py
-      - name: smoke gate
-        if: inputs.runner == 'ubuntu-24.04-arm' && steps.detect.outputs.has_docker == 'true' && (steps.probe.outputs.available == 'true' || steps.modprobe.outputs.available == 'true')
-        run: |
-          uv run rover-link bypass-check --out results/ci_smoke/bypass.json
-          for condition in c00_clean_d50 c03_l20_d100_r2000 c04_l5_d100_r800; do
-            uv run rover-link run-condition configs/sweeps/quick.yaml \
-              --condition "$condition" --profile tuned --out results/ci_smoke
-          done
-          uv run rover-link analyze results/ci_smoke
-          uv run rover-link gate results/ci_smoke --gates configs/gates/ci_smoke.yaml
-      - name: probe
-        if: inputs.runner != 'ubuntu-24.04-arm' && steps.detect.outputs.has_docker == 'true' && steps.detect.outputs.has_probe == 'true'
-        run: uv run rover-link probe
-      - name: compose down
-        if: always()
-        run: |
-          if [ -f docker/compose.yaml ]; then
-            docker compose --project-directory . -f docker/compose.yaml down -v --remove-orphans || true
-          fi
-      - name: remove image
-        if: always()
-        run: docker image rm -f "$RL_IMAGE" || true
+          uv run pytest tests/integration/test_abr_closed_loop.py tests/integration/test_link_monitor.py -m docker -q -rA
