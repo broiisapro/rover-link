@@ -1,14 +1,27 @@
 import importlib
+import inspect
 from typing import Annotated, Literal
 
 import typer
+import yaml
 
 from rover_link_harness import __version__
 
-Profile = Literal["baseline", "tuned"]
+Profile = Literal["baseline", "tuned", "tuned-dual"]
 LossModel = Literal["bernoulli", "gemodel"]
 
+ComposeFiles = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--compose",
+        metavar="FILE",
+        help="Compose file to layer over docker/compose.yaml. Repeat it to add more, in order.",
+    ),
+]
+
 app = typer.Typer()
+traces_app = typer.Typer()
+app.add_typer(traces_app, name="traces", help="Manage the link traces used by realism sweeps.")
 
 
 def _version_callback(value: bool) -> None:
@@ -28,12 +41,35 @@ def _error(exc: Exception) -> typer.Exit:
     return typer.Exit(1)
 
 
-def _dispatch(subcommand: str, module_name: str, options: dict[str, object]) -> None:
+def _is_module_or_parent(name: str | None, module: str) -> bool:
+    """Whether name is the module itself or one of the packages it lives in."""
+    return name is not None and f"{module}.".startswith(f"{name}.")
+
+
+def _yaml_kind(path: str) -> object:
+    """The ``kind`` of a YAML file; None lets its usual reader report a bad file."""
     try:
-        module = importlib.import_module(f"rover_link_harness.{module_name}")
+        with open(path, encoding="utf-8") as handle:
+            data = yaml.safe_load(handle)
+    except (OSError, ValueError, yaml.YAMLError):
+        return None
+    return data.get("kind") if isinstance(data, dict) else None
+
+
+def _dispatch(subcommand: str, module_name: str, options: dict[str, object]) -> None:
+    full_name = f"rover_link_harness.{module_name}"
+    try:
+        module = importlib.import_module(full_name)
+        # A main() that swallows unknown options would run the base stack and
+        # label the results as if the overlays had been there.
+        if options.get("compose_files") and (
+            "compose_files" not in inspect.signature(module.main).parameters
+        ):
+            subcommand = f"{subcommand} --compose"
+            raise NotImplementedError
         code = module.main(**options)
     except ModuleNotFoundError as exc:
-        if exc.name == f"rover_link_harness.{module_name}":
+        if _is_module_or_parent(exc.name, full_name):
             raise _not_implemented(subcommand) from None
         raise _error(exc) from None
     except NotImplementedError:
@@ -62,9 +98,13 @@ def probe() -> None:
 @app.command("up")
 def up(
     profile: Annotated[Profile, typer.Option("--profile")] = "tuned",
+    compose: ComposeFiles = None,
 ) -> None:
     """Start the rover and base stack."""
-    _dispatch("up", "compose", {"action": "up", "profile": profile})
+    options: dict[str, object] = {"action": "up", "profile": profile}
+    if compose:
+        options["compose_files"] = compose
+    _dispatch("up", "compose", options)
 
 
 @app.command("down")
@@ -147,19 +187,20 @@ def sweep(
     out: Annotated[str, typer.Option("--out", metavar="DIR")],
     reps: Annotated[int, typer.Option("--reps")] = 1,
     resume: Annotated[bool, typer.Option("--resume/--no-resume")] = False,
+    compose: ComposeFiles = None,
 ) -> None:
     """Run every cell in a sweep matrix."""
-    _dispatch(
-        "sweep",
-        "sweep",
-        {
-            "action": "sweep",
-            "matrix": matrix,
-            "out": out,
-            "reps": reps,
-            "resume": resume,
-        },
-    )
+    options: dict[str, object] = {
+        "action": "sweep",
+        "matrix": matrix,
+        "out": out,
+        "reps": reps,
+        "resume": resume,
+    }
+    if compose:
+        options["compose_files"] = compose
+    module_name = "realism.sweep" if _yaml_kind(matrix) == "realism" else "sweep"
+    _dispatch("sweep", module_name, options)
 
 
 @app.command("analyze")
@@ -176,15 +217,24 @@ def gate(
     gates: Annotated[str, typer.Option("--gates", metavar="FILE")],
 ) -> None:
     """Evaluate gates against analyzed results."""
-    _dispatch("gate", "gates", {"directory": directory, "gates": gates})
+    module_name = "realism.gates" if _yaml_kind(gates) == "realism" else "gates"
+    _dispatch("gate", module_name, {"directory": directory, "gates": gates})
 
 
 @app.command("report")
 def report(
     directory: Annotated[str, typer.Argument(metavar="DIR")],
     resume_line: Annotated[bool, typer.Option("--resume-line/--no-resume-line")] = False,
+    compare: Annotated[
+        str | None,
+        typer.Option("--compare", metavar="DIR", help="Compare with the results in DIR."),
+    ] = None,
 ) -> None:
     """Render a markdown report for a results directory."""
+    if compare is not None:
+        if resume_line:
+            raise typer.BadParameter("--resume-line cannot be combined with --compare")
+        _dispatch("report", "realism.report", {"dir": directory, "compare": compare})
     _dispatch("report", "report", {"directory": directory, "resume_line": resume_line})
 
 
@@ -211,3 +261,22 @@ def rrd_check(
 ) -> None:
     """Check that a recording contains every required entity."""
     _dispatch("rrd-check", "rrd", {"file": file})
+
+
+@app.command("scenario")
+def scenario(
+    file: Annotated[str, typer.Argument(metavar="FILE")],
+    out: Annotated[str, typer.Option("--out", metavar="DIR")],
+) -> None:
+    """Run a scripted scenario and record its result."""
+    _dispatch("scenario", "scenario", {"file": file, "out": out})
+
+
+@traces_app.command("fetch")
+def traces_fetch(
+    offline: Annotated[
+        bool, typer.Option("--offline", help="Use only what is already on disk.")
+    ] = False,
+) -> None:
+    """Fetch the link traces."""
+    _dispatch("traces fetch", "traces.fetch", {"offline": offline})
