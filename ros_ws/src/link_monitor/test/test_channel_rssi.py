@@ -2,6 +2,7 @@
 
 import inspect
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -50,6 +51,8 @@ def test_mean_follows_the_path_loss():
         shadowing_sigma_db=0.0,
         rician_k=1e12,
     )
+    rssi = make_rssi(replace(settings, d0_m=10.0), seed=1)
+    assert rssi.rssi_dbm(100.0) == pytest.approx(-50.0, abs=1e-3)
     rssi = make_rssi(settings, seed=1)
     for x, expected in ((0.0, -30.0), (1.0, -30.0), (10.0, -50.0), (100.0, -70.0)):
         rssi.on_position(x, 0.0)
@@ -90,12 +93,42 @@ def test_driving_back_counts_as_distance_travelled():
     assert seen[0] != pytest.approx(seen[2], abs=0.1)
 
 
+def test_a_curve_counts_with_both_coordinates():
+    """The same distance driven, once along x and once along y."""
+    along = []
+    for direction in ((1.0, 0.0), (0.0, 1.0)):
+        core = MonitorCore("rover", rssi=make_rssi(NO_FADING, seed=7))
+        for metres in range(101):
+            core.on_rover_state(metres * direction[0], metres * direction[1])
+        along.append(core.quality(0).rssi_dbm)
+    assert along[0] == pytest.approx(along[1], abs=1e-3)
+
+
+def test_fading_and_shadowing_do_not_share_random_numbers():
+    shadowing, fading = [], []
+    for seed in range(400):
+        rssi = make_rssi(replace(SETTINGS, shadowing_d_corr_m=1.0), seed=seed)
+        rssi.on_position(0.0, 0.0)
+        rssi.on_position(0.05, 0.0)
+        shadowing.append(rssi._shadowing.value_db)
+        fading.append(rssi.rssi_dbm(1.0) + 40.0 - shadowing[-1])
+    assert abs(np.corrcoef(shadowing, fading)[0, 1]) < 0.2
+
+
 def test_fading_varies_between_samples_of_a_parked_rover():
     rssi = make_rssi(SETTINGS, seed=7)
     gains = np.array([rssi.rssi_dbm(1.0) for _ in range(20_000)])
     power = 10.0 ** (gains / 10.0)
     k = SETTINGS.rician_k
     assert np.std(power) / np.mean(power) == pytest.approx(math.sqrt(1 + 2 * k) / (1 + k), rel=0.05)
+
+
+def test_an_unknown_distance_gives_no_value_and_does_not_stop_the_monitor():
+    core = MonitorCore("rover", rssi=make_rssi(SETTINGS, seed=7))
+    core.on_rover_state(math.nan, 0.0)
+    assert math.isnan(core.quality(0).rssi_dbm)
+    core.on_rover_state(10.0, 0.0)
+    assert math.isfinite(core.quality(1).rssi_dbm)
 
 
 def test_a_position_that_is_not_a_number_is_ignored():
