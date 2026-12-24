@@ -3,12 +3,21 @@
 The files have about one row a second, not exactly one: many rows are two
 seconds apart, a few share a second, and trains leave longer gaps. Time comes
 from the timestamps, never from the row number. Rows in the same second are
-averaged, and a second without a row repeats the one before it (``held``).
+averaged, and a second without a row repeats the one before it (``held``). A gap
+of more than ``MAX_GAP_S`` is refused, because repeating one value for that long
+would be made up.
 
 ``DL_bitrate`` and ``UL_bitrate`` are in kbit/s. A ``-`` is a value the phone
-didn't report, for example the SNR outside LTE, and becomes NaN. The mobility
-mode isn't in the file: the dataset has a folder for each mode, so the caller
-passes it in from the manifest.
+didn't report, for example the SNR outside LTE, and becomes NaN.
+
+The rates are what a download got, not what the link could carry. A second at
+zero can be a lost link or a pause between downloads, and the files don't tell
+the two apart. Their ``State`` column is ``I`` in 72 of the 419 such seconds of
+the committed samples and ``D`` in the others. The dataset's page doesn't say
+what that means, so it isn't used, and every second at zero counts as an outage.
+
+The mobility mode isn't in the file: the dataset has a folder for each mode, so
+the caller passes it in from the manifest.
 """
 
 from __future__ import annotations
@@ -25,6 +34,7 @@ STEP_MS = 1000
 TIME_FORMAT = "%Y.%m.%d_%H.%M.%S"
 RATES = ("DL_bitrate", "UL_bitrate")
 SIGNALS = ("RSRP", "RSRQ", "SNR")
+MAX_GAP_S = 30
 
 
 @dataclass(frozen=True)
@@ -79,6 +89,8 @@ def _read(path: Path) -> dict[int, list[dict[str, float]]]:
             second = int((moment - start).total_seconds())
             if second < latest:
                 raise ValueError(f"{where}: time goes backwards")
+            if second - latest > MAX_GAP_S:
+                raise ValueError(f"{where}: no samples for {second - latest} s")
             latest = second
             values = {column: _value(row, column, where) for column in (*RATES, *SIGNALS)}
             seconds.setdefault(second, []).append(values)

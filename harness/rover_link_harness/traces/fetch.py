@@ -6,6 +6,7 @@ only the committed sample and the generated traces, so it needs no network.
 
 from __future__ import annotations
 
+import http.client
 import io
 import os
 import urllib.request
@@ -76,13 +77,19 @@ def _store(path: Path, data: bytes) -> None:
 
 
 def _once(download: Download) -> Download:
-    """Remember downloads for this run: six traces share one archive."""
-    seen: dict[str, bytes] = {}
+    """Ask for each address once in a run, even if it fails: six traces share an archive."""
+    seen: dict[str, bytes | Exception] = {}
 
     def cached(url: str) -> bytes:
         if url not in seen:
-            seen[url] = download(url)
-        return seen[url]
+            try:
+                seen[url] = download(url)
+            except (OSError, http.client.HTTPException) as exc:
+                seen[url] = exc
+        found = seen[url]
+        if isinstance(found, Exception):
+            raise TraceError(f"download failed: {found!r}") from found
+        return found
 
     return cached
 
