@@ -5,10 +5,13 @@ two tables share ``condition_id``, ``profile`` and ``rep``.
 
 - ``failover_ms``: from the outage of ``radio24`` to the first thumbnail that can
   be shown. ``recovery_ms``: from the end of the outage to the first full frame
-  that can be shown. Both start when the change began to be made, as recorded by
-  the sweep in ``network_events.jsonl``, not when it was planned. NaN when no
-  such picture came before the outage, or the cell, was over. With more than one
-  outage in a cell, the first one counts.
+  that can be shown and has at least half of the usual frames in the second that
+  starts with it: a single frame is not yet video. Both start when the change
+  began to be made, as recorded by the sweep in ``network_events.jsonl``, not when
+  it was planned. NaN when no such picture came before the outage, or the cell,
+  was over. ``failover_ms`` is also NaN when the last picture before the outage
+  wasn't a full frame: then the video had left a radio that still worked. With
+  more than one outage in a cell, the first one counts.
 - ``teleop_p95_before_ms`` and ``teleop_p95_outage_ms`` compare commands sent
   before the outage with those sent while it lasted. ``teleop_p95_ratio`` is the
   second divided by the first. As everywhere, a command counts once however often
@@ -19,8 +22,10 @@ two tables share ``condition_id``, ``profile`` and ``rep``.
   a plain share would be too low whenever there is little video. Instead: how many
   more bytes did ``radio900`` send in the seconds with more video? None means that
   all video used ``radio24``. NaN when the video hardly changed, when that number is
-  less certain than ``MAX_ERROR``, or when ``radio900`` was full at any time: then
-  it sends the same however much video there is.
+  less certain than ``MAX_ERROR``, when ``radio900`` sent clearly less with more
+  video, or when it was full at any time: then it sends the same however much video
+  there is. Seconds in which the rover sent small pictures, which go over
+  ``radio900``, count as seconds without ``radio24``.
 - ``router_restarts``: how often a router had to be restarted in the cell, on both
   sides together. The times above then include the restart.
 
@@ -54,6 +59,7 @@ INTERFACE_BYTES = "interface_bytes_{side}.jsonl"
 MAX_ERROR = 0.02
 # From this share of its rate on, a radio counts as full.
 FULL = 0.9
+VIDEO_FPS = 15
 NAN = float("nan")
 
 # Runs inside a container for the length of a cell. One process that reads two
@@ -108,16 +114,32 @@ class FailoverRow(BaseModel):
 FAILOVER_COLUMNS: tuple[str, ...] = tuple(FailoverRow.model_fields)
 
 
-def _first_picture_ms(video_rx: list[dict], stream: str, from_ns: int, until_ns: int) -> float:
-    """Milliseconds from ``from_ns`` to the first displayable frame of a stream."""
-    shown = [
+def _shown_ns(video_rx: list[dict], stream: str, from_ns: int, until_ns: int) -> list[int]:
+    """When the displayable frames of a stream arrived, in order."""
+    return sorted(
         record["t_recv_ns"]
         for record in video_rx
         if record.get("stream", "full") == stream
         and record["displayable"]
         and from_ns <= record["t_recv_ns"] < until_ns
-    ]
-    return (min(shown) - from_ns) / 1e6 if shown else NAN
+    )
+
+
+def _failover_ms(video_rx: list[dict], warm_ns: int, outage_ns: int, ends_ns: int) -> float:
+    full = _shown_ns(video_rx, "full", warm_ns, outage_ns)
+    small = _shown_ns(video_rx, "thumbnail", warm_ns, outage_ns)
+    if not full or (small and small[-1] > full[-1]):
+        return NAN
+    shown = _shown_ns(video_rx, "thumbnail", outage_ns, ends_ns)
+    return (shown[0] - outage_ns) / 1e6 if shown else NAN
+
+
+def _recovery_ms(video_rx: list[dict], ends_ns: int, until_ns: int) -> float:
+    shown = _shown_ns(video_rx, "full", ends_ns, until_ns)
+    for first in shown:
+        if sum(first <= t < first + 1_000_000_000 for t in shown) >= VIDEO_FPS / 2:
+            return (first - ends_ns) / 1e6
+    return NAN
 
 
 def _video_share_pct(condition: ConditionJson, cell_dir: Path, t_hi_ns: int) -> float:
@@ -129,22 +151,30 @@ def _video_share_pct(condition: ConditionJson, cell_dir: Path, t_hi_ns: int) -> 
     )
     if len(samples) < 4:
         return NAN
-    frames = [
-        record
-        for record in _read_jsonl(cell_dir / "rover" / "video_tx.jsonl")
-        if record.get("stream", "full") == "full"
-    ]
-    # Per second: the video sent, and everything radio900 sent.
-    video, _ = np.histogram(
-        [record["t_sent_ns"] for record in frames],
-        bins=[sample["t_ns"] for sample in samples],
-        weights=[record["bytes"] for record in frames],
+    sent = _read_jsonl(cell_dir / "rover" / "video_tx.jsonl")
+    # Per second: the video sent in each size, and everything radio900 sent.
+    video, small = (
+        np.histogram(
+            [record["t_sent_ns"] for record in frames],
+            bins=[sample["t_ns"] for sample in samples],
+            weights=[record["bytes"] for record in frames],
+        )[0].astype(float)
+        for frames in (
+            [record for record in sent if record.get("stream", "full") == stream]
+            for stream in ("full", "thumbnail")
+        )
     )
     other = np.diff([float(sample[CONTROL_RADIO]) for sample in samples])
     seconds = np.diff([sample["t_ns"] / 1e9 for sample in samples])
     rate_kbit = (condition.networks or {})[CONTROL_RADIO].rate_kbit
     if rate_kbit and (other / seconds).max() > FULL * rate_kbit * 125:
         return NAN
+    no_small = small == 0
+    if not no_small.any():
+        return 0.0
+    if no_small.sum() < 3:
+        return NAN
+    video, other = video[no_small], other[no_small]
     video = video - video.mean()
     other = other - other.mean()
     spread = float(video @ video)
@@ -153,9 +183,9 @@ def _video_share_pct(condition: ConditionJson, cell_dir: Path, t_hi_ns: int) -> 
     leak = float(video @ other) / spread
     rest = other - leak * video
     error = math.sqrt(float(rest @ rest) / (len(other) - 2) / spread)
-    if error > MAX_ERROR:
+    if error > MAX_ERROR or leak < -3 * MAX_ERROR:
         return NAN
-    return 100.0 * (1.0 - min(1.0, max(0.0, leak)))
+    return 100.0 * float(no_small.mean()) * (1.0 - min(1.0, max(0.0, leak)))
 
 
 def summarize_failover(cell_dir: Path) -> FailoverRow:
@@ -185,12 +215,12 @@ def summarize_failover(cell_dir: Path) -> FailoverRow:
     outage_ends_ns = restore["t_begin_ns"] if restore else condition.t_end_ns
 
     video_rx = _read_jsonl(cell_dir / "base" / "video_rx.jsonl")
-    row["failover_ms"] = _first_picture_ms(
-        video_rx, "thumbnail", outage["t_begin_ns"], outage_ends_ns
+    row["failover_ms"] = _failover_ms(
+        video_rx, condition.t_warm_ns, outage["t_begin_ns"], outage_ends_ns
     )
     if restore is not None:
         until_ns = later[1]["t_begin_ns"] if len(later) > 1 else condition.t_end_ns
-        row["recovery_ms"] = _first_picture_ms(video_rx, "full", outage_ends_ns, until_ns)
+        row["recovery_ms"] = _recovery_ms(video_rx, outage_ends_ns, until_ns)
 
     tx = _read_jsonl(cell_dir / "base" / "teleop_tx.jsonl")
     rx = _read_jsonl(cell_dir / "rover" / "teleop_rx.jsonl")
