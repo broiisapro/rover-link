@@ -18,8 +18,9 @@ two tables share ``condition_id``, ``profile`` and ``rep``.
   and ``radio900`` always sends some 8 kB/s of probes, telemetry and headers, so
   a plain share would be too low whenever there is little video. Instead: how many
   more bytes did ``radio900`` send in the seconds with more video? None means that
-  all video used ``radio24``. NaN when the video hardly changed, or when that
-  number is less certain than ``MAX_ERROR``.
+  all video used ``radio24``. NaN when the video hardly changed, when that number is
+  less certain than ``MAX_ERROR``, or when ``radio900`` was full at any time: then
+  it sends the same however much video there is.
 
 NaN fails every gate.
 """
@@ -49,6 +50,8 @@ EVENTS_FILE = "network_events.jsonl"
 INTERFACE_BYTES = "interface_bytes_{side}.jsonl"
 # The gate asks for 95 %, so the leak has to be known to within 2 %.
 MAX_ERROR = 0.02
+# From this share of its rate on, a radio counts as full.
+FULL = 0.9
 NAN = float("nan")
 
 # Runs inside a container for the length of a cell. One process that reads two
@@ -114,9 +117,12 @@ def _first_picture_ms(video_rx: list[dict], stream: str, from_ns: int, until_ns:
     return (min(shown) - from_ns) / 1e6 if shown else NAN
 
 
-def _video_share_pct(cell_dir: Path, t_lo_ns: int, t_hi_ns: int) -> float:
+def _video_share_pct(condition: ConditionJson, cell_dir: Path, t_hi_ns: int) -> float:
     samples = window(
-        _read_jsonl(cell_dir / INTERFACE_BYTES.format(side="rover")), t_lo_ns, t_hi_ns, key="t_ns"
+        _read_jsonl(cell_dir / INTERFACE_BYTES.format(side="rover")),
+        condition.t_warm_ns,
+        t_hi_ns,
+        key="t_ns",
     )
     if len(samples) < 4:
         return NAN
@@ -132,6 +138,10 @@ def _video_share_pct(cell_dir: Path, t_lo_ns: int, t_hi_ns: int) -> float:
         weights=[record["bytes"] for record in frames],
     )
     other = np.diff([float(sample[CONTROL_RADIO]) for sample in samples])
+    seconds = np.diff([sample["t_ns"] / 1e9 for sample in samples])
+    rate_kbit = (condition.networks or {})[CONTROL_RADIO].rate_kbit
+    if rate_kbit and (other / seconds).max() > FULL * rate_kbit * 125:
+        return NAN
     video = video - video.mean()
     other = other - other.mean()
     spread = float(video @ video)
@@ -154,7 +164,7 @@ def summarize_failover(cell_dir: Path) -> FailoverRow:
         "condition_id": condition.condition_id,
         "profile": profile_label(condition.profile, condition.variant),
         "rep": condition.rep,
-        "video_radio24_pct": _video_share_pct(cell_dir, condition.t_warm_ns, healthy_until_ns),
+        "video_radio24_pct": _video_share_pct(condition, cell_dir, healthy_until_ns),
     }
     row |= dict.fromkeys((name for name in FAILOVER_COLUMNS if name not in row), NAN)
 
