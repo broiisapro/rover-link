@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import sys
+import threading
 
 import pytest
 from link_monitor.radio_health import RadioProbe, RadioSettings
@@ -96,6 +98,42 @@ def test_an_outage_shows_in_every_field():
     assert health.rx_kbps == 0.0
     # The answer to the last probe before the outage.
     assert 0 <= health.last_reply_ns - last_reply_ns <= 100 * MS
+
+
+def test_a_clock_set_back_does_not_keep_a_dead_radio_up():
+    radio = Radio()
+    radio.run(5000)
+    assert radio.probe.health(radio.now_ms * MS).up
+    assert not radio.probe.health((radio.now_ms - 10_000) * MS).up
+
+
+def test_bytes_can_be_counted_while_the_health_is_computed():
+    """The node does the two on different threads."""
+    probe = RadioProbe("radio24")
+    stop = threading.Event()
+    clock = [0]
+    failures = []
+
+    def count():
+        while not stop.is_set():
+            probe.add_rx_bytes(100, clock[0])
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    counter = threading.Thread(target=count)
+    counter.start()
+    try:
+        # A second per step, so that old entries leave the window all the time.
+        for _ in range(300):
+            clock[0] += 1000 * MS
+            probe.health(clock[0])
+    except RuntimeError as exc:
+        failures.append(exc)
+    finally:
+        stop.set()
+        counter.join()
+        sys.setswitchinterval(interval)
+    assert failures == []
 
 
 def test_the_outage_time_is_a_setting():
