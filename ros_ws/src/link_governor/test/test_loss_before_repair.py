@@ -17,6 +17,7 @@ from link_governor.congestion import report_loss_pct
 from link_governor.governor import GovernorCore
 from link_governor.settings import GovernorSettings
 from rover_link_common.budget import load_budget
+from rover_link_msgs.msg import ReceiverReport
 
 NAN = math.nan
 LOSS_AWARE = GovernorSettings(loss_aware=True)
@@ -114,3 +115,10 @@ def test_the_larger_loss_counts(frame_loss, packet_loss, expected):
 
 def test_reports_without_the_field_still_work():
     assert report_loss_pct(SimpleNamespace(frame_loss_pct=6.0)) == 6.0
+
+
+def test_the_field_has_this_name_in_the_real_message():
+    msg = ReceiverReport()
+    assert msg.packet_loss_pct == 0.0
+    msg.packet_loss_pct = 10.0
+    assert report_loss_pct(msg) == 10.0
