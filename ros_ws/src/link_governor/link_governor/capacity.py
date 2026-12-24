@@ -5,12 +5,12 @@ what the receiver and the link monitor report. A receiver report's delivered
 throughput is demand-limited: when the offered rate is below the link's
 capacity, the delivered rate says nothing about how much the link could
 carry. Taking a windowed maximum of delivered throughput therefore throttles
-the budget down to whatever happened to be offered (decision K41: the tuned
+the budget down to whatever happened to be offered (measured: the tuned
 profile collapsed to the 150 kbit/s video floor on a clean link).
 
 The estimator is instead congestion-window shaped:
 
-* It starts at ``initial_kbps`` (a conservative value, K51) and runs a
+* It starts at ``initial_kbps`` (a conservative value) and runs a
   TCP-style slow start: while no congestion signal has been seen it
   multiplies the estimate by ``slow_start_factor`` per second. The first
   signal ends the slow start for good.
@@ -35,13 +35,14 @@ report is a congestion signal on its own, though, and backs the estimate off:
 a receiver that is getting nothing while the link drops frames or queues is
 not evidence that the link is fine.
 
-Receiver reports that stop arriving are themselves a congestion signal
-(decision K44). Once the newest report is older than ``staleness_s``, every
-update applies the multiplicative decrease for the elapsed interval instead
-of holding the last estimate or probing up. Delivered-throughput evidence
-expires with the reports that carried it, so a pre-blackout floor cannot pin
-the estimate while the link is silent; when fresh reports return they seed
-the delivered window again and normal probing resumes.
+Receiver reports that stop arriving are themselves a congestion signal: a
+link that carries nothing back is not known to be fine. Once the newest
+report is older than ``staleness_s``, every update applies the
+multiplicative decrease for the elapsed interval instead of holding the last
+estimate or probing up. Delivered-throughput evidence expires with the
+reports that carried it, so a pre-blackout floor cannot pin the estimate
+while the link is silent; when fresh reports return they seed the delivered
+window again and normal probing resumes.
 """
 
 from __future__ import annotations
@@ -173,7 +174,7 @@ def load_capacity_config(profile: str) -> CapacityConfig:
 
 
 class CapacityEstimator:
-    """Congestion-window capacity estimate with upward probing (K41)."""
+    """Congestion-window capacity estimate with upward probing."""
 
     def __init__(
         self,
