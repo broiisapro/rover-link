@@ -308,7 +308,7 @@ def test_a_failed_cell_stops_nothing_and_what_finished_is_analysed(session):
     assert "with FAILURES in: check " in session.summary()
 
 
-def start_and_hold(session: Session, *options: str) -> subprocess.Popen:
+def start_and_hold(session: Session, *options: str, **popen) -> subprocess.Popen:
     process = subprocess.Popen(
         session.command(*options),
         env=session.env,
@@ -316,6 +316,7 @@ def start_and_hold(session: Session, *options: str) -> subprocess.Popen:
         stderr=subprocess.STDOUT,
         text=True,
         start_new_session=True,
+        **popen,
     )
     deadline = time.monotonic() + 30
     while not (session.fake / "holding").exists():
@@ -364,6 +365,25 @@ def test_stop_and_resume(session, sent, code):
     assert len(session.calls("measured")) == len(set(session.calls("measured"))) == 6
     assert len(session.calls("make image")) == 1
     assert session.history()[1]["cells"] == "1"
+
+
+def test_a_session_started_in_the_background_interrupts_its_sweep(session):
+    """Shells start background jobs with Ctrl-C ignored, and children inherit that.
+
+    A sweep that ignores it would go on measuring while the tools it runs in the
+    same process group are gone, and could call the damaged cell finished.
+    """
+    session.planned(sweep_block("one"))
+    (session.fake / "hold-one-1").touch()
+
+    process = start_and_hold(
+        session, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN)
+    )
+    process.send_signal(signal.SIGTERM)
+    output = process.communicate(timeout=20)[0]
+
+    assert process.returncode == 143, output
+    assert "INTERRUPTED" in (session.out / "logs/one.1.log").read_text()
 
 
 def test_a_busy_machine(session):
