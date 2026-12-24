@@ -1,7 +1,7 @@
 """Running stall accounting for the video receiver (FR-1.11).
 
-Definitions match PRD section 5: with the nominal interval ``T = 1/15 s``, a
-stall is any gap between consecutive *displayable* frames greater than
+Definitions match the sweep's ``metrics.stall_stats``: with the nominal
+interval ``T = 1/15 s``, a stall is any gap between consecutive *displayable* frames greater than
 ``3T``. The stall time of such a gap is ``gap - T`` (one nominal interval is
 discounted per stall), and the stall percentage is the summed stall time over
 the window duration. Non-displayable frames never end a stall, because only
@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+
+from rover_video.clock import was_set_back
 
 FPS = 15.0
 STALL_FACTOR = 3.0
@@ -66,6 +68,7 @@ class StallTracker:
     def add_frame(self, t_ns: int, displayable: bool) -> None:
         """Feed one received frame; only displayable frames affect the state."""
         t_ns = int(t_ns)
+        self._check_clock(t_ns)
         if self._first_frame_ns is None or t_ns < self._first_frame_ns:
             self._first_frame_ns = t_ns
         if not displayable:
@@ -74,6 +77,13 @@ class StallTracker:
         self._last_displayable_ns = t_ns
         self._displayable_total += 1
         self._prune(t_ns)
+
+    def _check_clock(self, now_ns: int) -> None:
+        """Start again after the clock was set back; old stamps mean nothing then."""
+        if was_set_back(now_ns, self._last_displayable_ns):
+            self._displayable.clear()
+            self._last_displayable_ns = None
+            self._first_frame_ns = now_ns
 
     def _prune(self, now_ns: int) -> None:
         """Keep at most one displayable stamp older than the window."""
@@ -84,6 +94,7 @@ class StallTracker:
     def stats(self, now_ns: int) -> StallStats:
         """The running stats at ``now_ns`` (wall clock)."""
         now_ns = int(now_ns)
+        self._check_clock(now_ns)
         if self._first_frame_ns is None:
             return StallStats(fps_displayable=0.0, stall_active=False, stall_pct_10s=0.0)
 

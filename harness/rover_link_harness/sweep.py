@@ -48,18 +48,21 @@ summary columns then describe ``radio900``, which carries teleop. When each even
 really happened is in ``network_events.jsonl``; one that comes more than a second
 late fails the cell.
 
-Runs write under ``runs/<run_id>/<condition>/<profile>/rep<NN>/``; the copy
-lands under ``<out>/<condition>/<profile>/rep<NN>/`` with a ``done.marker``.
+Runs write under ``runs/<run_id>/cell<NNN>/``. The containers see all of ``runs/``,
+so nothing there says what the link does: ``condition.json`` and
+``network_events.jsonl`` are kept outside until the cell is stored. The copy lands
+under ``<out>/<condition>/<profile>/rep<NN>/`` with a ``done.marker``.
 A cell's folder is copied under a temporary name and renamed when it is whole,
 so it never holds files from two runs. ``--resume`` skips a cell only when its
-marker is intact and its ``condition.json`` asks for the same settings; anything
-else starts again from nothing. A failing cell is recorded without a marker,
-the sweep continues, and the final line is ``SWEEP COMPLETE: <done>/<total>
-cells`` with a non-zero exit code if any cell failed.
+marker is intact and its ``condition.json`` names the same settings, image, commit
+and seed; anything else starts again from nothing. A failing cell is recorded
+without a marker, the sweep continues, and the final line is ``SWEEP COMPLETE:
+<done>/<total> cells`` with a non-zero exit code if any cell failed.
 
 ``RL_WAIT_QUIET=<load>`` holds each cell back until the 1-minute load average is
 below that value, checking every 30 s. After ``RL_WAIT_QUIET_MAX_S`` seconds
-(1800) the cell runs anyway, and counts as contended by the usual rule.
+(1800) the cell runs anyway, and counts as contended by the usual rule. With this
+set, ``--resume`` measures contended cells again.
 """
 
 from __future__ import annotations
@@ -70,6 +73,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -86,7 +90,7 @@ from rover_link_harness.failover import EVENTS_FILE, INTERFACE_BYTES, sampler_co
 from rover_link_harness.impair.base import ImpairBackend, ImpairError
 from rover_link_harness.impair.dual import RADIOS, DualNetemBackend
 from rover_link_harness.impair.netem import NetemBackend
-from rover_link_harness.metrics import profile_label
+from rover_link_harness.metrics import is_contended, profile_label
 from rover_link_harness.render_zenoh import TOPICS_PATH
 from rover_link_harness.schemas import (
     ConditionJson,
@@ -311,7 +315,12 @@ def load_matrix(path: Path) -> Matrix:
 
 
 def expand_cells(matrix: Matrix, reps: int = 1) -> list[CellSpec]:
-    """Expand conditions x (profiles, then variants) x reps in a deterministic order."""
+    """Every condition, then every repeat, then every profile and variant, in this order.
+
+    The settings of one repeat run right after each other. If all repeats of one
+    setting came first, a machine that slowly gets warmer or busier would look
+    like a difference between settings.
+    """
     subjects: list[tuple[Profile, str | None, dict | None]] = [
         (profile, None, None) for profile in matrix.profiles
     ]
@@ -321,8 +330,8 @@ def expand_cells(matrix: Matrix, reps: int = 1) -> list[CellSpec]:
         params = condition.main_params()
         networks = condition.network_params()
         events = [event.to_event() for event in condition.events] if networks else None
-        for profile, variant, override in subjects:
-            for rep in range(1, reps + 1):
+        for rep in range(1, reps + 1):
+            for profile, variant, override in subjects:
                 specs.append(
                     CellSpec(
                         condition_id=condition.id,
@@ -657,8 +666,16 @@ def stop_bags(compose: Compose, clock: RealClock, timeout_s: float = BAG_STOP_TI
             compose.exec_in(side, ["pkill", "-KILL", "-f", "ros2 bag record"])
 
 
-def store_cell(run_dir: Path, out_dir: Path, *, done: bool) -> None:
-    """Copy a run folder to its place in the results, whole or not at all.
+def new_run_dir(folder: Path) -> Path:
+    """The next ``cell<NNN>`` in a folder. The containers see the name."""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"cell{len(list(folder.iterdir())) + 1:03d}"
+    path.mkdir()
+    return path
+
+
+def store_cell(run_dir: Path, private_dir: Path, out_dir: Path, *, done: bool) -> None:
+    """Copy both folders of a run to its place in the results, whole or not at all.
 
     The copy gets its name, and a finished cell its marker, only once every
     file is there. An interruption can therefore not leave a cell that looks
@@ -668,6 +685,7 @@ def store_cell(run_dir: Path, out_dir: Path, *, done: bool) -> None:
     if partial.exists():
         shutil.rmtree(partial)
     shutil.copytree(run_dir, partial)
+    shutil.copytree(private_dir, partial, dirs_exist_ok=True)
     if done:
         (partial / DONE_MARKER).write_text(DONE_TEXT, encoding="utf-8")
     partial.rename(out_dir)
@@ -699,7 +717,19 @@ def why_not_done(ctx: CellContext, cell: CellSpec) -> str | None:
         and found.t_warm_ns - found.t_start_ns == int(ctx.warmup_s * 1e9)
         and found.t_end_ns - found.t_warm_ns == int(ctx.duration_s * 1e9)
     )
-    return None if same else "it was measured with different settings"
+    if not same:
+        return "it was measured with different settings"
+    # One table has to come from one version of the project.
+    if found.image_id != ctx.image_id:
+        return "it was measured with another image"
+    if found.git_sha != ctx.git_sha:
+        return "it was measured with another commit"
+    if found.seed != ctx.seed:
+        return "it was measured with another seed"
+    # Its numbers don't count. Without the wait, a second try would be no better.
+    if ctx.quiet is not None and is_contended(out_dir):
+        return "the machine was busy when it was measured"
+    return None
 
 
 def run_events(
@@ -736,14 +766,17 @@ def run_events(
 
 def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
     """Run one cell. Returns (ok, reason). Never raises for a failing cell."""
-    rel = cell.relpath()
-    run_dir_host = ctx.runs_root / ctx.run_id / rel
-    run_dir_container = f"/runs/{ctx.run_id}/{rel.as_posix()}"
-    out_dir = ctx.out_root / rel
+    with tempfile.TemporaryDirectory(prefix="rover-link-cell-") as private_dir:
+        return _run_cell(ctx, cell, Path(private_dir))
+
+
+def _run_cell(ctx: CellContext, cell: CellSpec, private_dir: Path) -> tuple[bool, str]:
+    out_dir = ctx.out_root / cell.relpath()
     try:
-        run_dir_host.mkdir(parents=True)
-    except FileExistsError:
-        return False, f"run folder already exists: {run_dir_host}"
+        run_dir_host = new_run_dir(ctx.runs_root / ctx.run_id)
+    except OSError as exc:
+        return False, f"could not make a run folder: {exc}"
+    run_dir_container = f"/runs/{ctx.run_id}/{run_dir_host.name}"
     # Before the run, not after it: a process killed half-way stores nothing,
     # and the old results would then be analysed as if they belonged here.
     try:
@@ -783,6 +816,7 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
         if cell.params_override is not None:
             write_params_file(run_dir_host / PARAMS_FILE, cell.params_override)
             ctx.compose.env[PARAMS_ENV] = f"{run_dir_container}/{PARAMS_FILE}"
+        ctx.compose.env["RL_RUN_DIR"] = run_dir_container
         ctx.compose.up(profile=cell.profile, run_dir=run_dir_container)
         if cell.params_override is not None:
             reported = check_params(ctx.compose, ctx.clock, cell.params_override)
@@ -808,7 +842,7 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
 
         ctx.clock.sleep(ctx.warmup_s)
         if cell.events:
-            run_events(ctx.clock, backend, cell, t_warm_ns, run_dir_host / EVENTS_FILE)
+            run_events(ctx.clock, backend, cell, t_warm_ns, private_dir / EVENTS_FILE)
             ctx.clock.sleep(max(0.0, (t_end_ns - ctx.clock.now_ns()) / 1e9))
         else:
             ctx.clock.sleep(ctx.duration_s)
@@ -865,12 +899,12 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
                 networks=cell.networks,
                 events=cell.events,
             )
-            (run_dir_host / "condition.json").write_text(
+            (private_dir / "condition.json").write_text(
                 condition.model_dump_json(indent=2) + "\n", encoding="utf-8"
             )
 
         try:
-            store_cell(run_dir_host, out_dir, done=finished)
+            store_cell(run_dir_host, private_dir, out_dir, done=finished)
         except OSError as exc:
             finished = False
             failure = failure or f"could not store the results: {exc}"

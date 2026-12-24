@@ -13,9 +13,9 @@ traces:
   - att-lte-driving-down
   - att-lte-driving-2016-down
   - tmobile-lte-driving-down
-  - tmobile-lte-driving-up
+  - {id: tmobile-lte-driving-up, offset_s: 1}   # begins with an outage
   - verizon-lte-driving-down
-  - verizon-lte-driving-up
+  - {id: verizon-lte-driving-up, offset_s: 3}   # so does this one
   - raca-static-1
   - raca-pedestrian-1
   - raca-car-1

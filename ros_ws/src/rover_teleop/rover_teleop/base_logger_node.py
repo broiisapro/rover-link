@@ -1,4 +1,4 @@
-"""Base-side telemetry and science logger (FR-1.8, FR-1.9 verification).
+"""Base-side telemetry and science logger.
 
 Appends every received ``RoverState`` to ``telemetry_rx.jsonl`` and every
 received ``ScienceSample`` to ``science_rx.jsonl``, verifying the CRC-32

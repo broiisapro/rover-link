@@ -67,6 +67,7 @@ class Cell:
         self.copies: list[tuple[int, float, float]] = []
         # Video bytes per second, and the part of them that goes over radio900.
         self.video = [20_000 + 10_000 * (t * 7 % 5) for t in range(-5, 43)]
+        self.small_sent = self.thumbs
         self.leak = 0.0
         self.cap = math.inf  # bytes per second that radio900 lets through
 
@@ -129,6 +130,19 @@ class Cell:
                 }
                 for i in range(FPS)
             ]
+        frames += [
+            {
+                "frame_seq": i,
+                "t_capture_ns": at(t),
+                "t_sent_ns": at(t),
+                "bytes": 1_500,
+                "keyframe": True,
+                "bitrate_kbps": 60,
+                "codec": "h264",
+                "stream": "thumbnail",
+            }
+            for i, t in enumerate(self.small_sent)
+        ]
         jsonl("rover/video_tx.jsonl", frames)
         jsonl(INTERFACE_BYTES.format(side="rover"), samples)
         jsonl(EVENTS_FILE, self.events)
@@ -179,6 +193,30 @@ def test_no_picture_in_time_is_no_number(cell):
     assert math.isnan(cell.row().recovery_ms)
 
 
+def test_a_switch_that_came_before_the_outage_is_no_number(cell):
+    """The rover gave up a radio that worked: that is not a switch in 0 ms."""
+    cell.full = [t for t in cell.full if t < 4 or t > 26]
+    cell.thumbs = [4 + i / 2 for i in range(44)]
+    assert math.isnan(cell.row().failover_ms)
+    # A video that wasn't there before the outage can't switch either.
+    cell.thumbs = [t for t in cell.thumbs if t > 11]
+    cell.full = [t for t in cell.full if t > 26]
+    assert math.isnan(cell.row().failover_ms)
+
+
+def test_a_switch_and_back_before_the_outage_changes_nothing(cell):
+    cell.full = [t for t in cell.full if not 4 <= t < 6]
+    cell.thumbs = [4.2, 4.7, 5.2, *cell.thumbs]
+    assert cell.row().failover_ms == pytest.approx(1200)
+
+
+def test_one_frame_is_not_yet_video(cell):
+    cell.full = sorted([25.1, *cell.full])
+    assert cell.row().recovery_ms == pytest.approx(1500, abs=1000 / FPS)
+    cell.full = [t for t in cell.full if t < 26]
+    assert math.isnan(cell.row().recovery_ms)
+
+
 def test_teleop_is_compared_with_the_time_before_the_outage(cell):
     row = cell.row()
     assert row.teleop_p95_before_ms == pytest.approx(40)
@@ -224,6 +262,20 @@ def test_video_share_comes_from_the_counters_while_both_radios_work(cell, leak):
     assert cell.row().video_radio24_pct == pytest.approx(100 * (1 - leak), abs=3)
 
 
+def test_small_pictures_on_two_working_radios_are_not_on_the_video_radio(cell):
+    """They go over radio900, so the seconds with them count against the share."""
+    cell.small_sent = [6 + i / 2 for i in range(39)]  # 4 of the 10 s before the outage
+    assert cell.row().video_radio24_pct == pytest.approx(60, abs=1)
+    cell.small_sent = [i / 2 for i in range(50)]
+    assert cell.row().video_radio24_pct == 0
+
+
+def test_less_traffic_with_more_video_is_no_share(cell):
+    """Something else than video changed, so the counters say nothing about video."""
+    cell.leak = -0.1
+    assert math.isnan(cell.row().video_radio24_pct)
+
+
 def test_a_share_that_cannot_be_told_is_no_share(cell):
     cell.video = [cell.video[0]] * len(cell.video)  # nothing to tell video from the rest by
     assert math.isnan(cell.row().video_radio24_pct)
@@ -250,6 +302,7 @@ def test_no_counters_is_no_share(cell):
 @pytest.mark.parametrize("events", [[], [("radio900", "blackout")]])
 def test_a_cell_without_an_outage_of_the_video_radio(cell, events):
     cell.events = [cell.event(10, action) | {"network": radio} for radio, action in events]
+    cell.small_sent = []
     row = cell.row()
     assert math.isnan(row.failover_ms) and math.isnan(row.recovery_ms)
     assert math.isnan(row.teleop_p95_ratio)

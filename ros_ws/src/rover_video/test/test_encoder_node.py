@@ -2,18 +2,31 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
+from rover_link_common.classes import TopicClass
+from rover_link_common.qos import profile_for
+from rover_link_msgs.msg import LinkQuality, RadioHealth
+from rover_video import fec
+from rover_video.duplicate import DuplicateCopy, FrameDuplicator, duplicate_limit_for
 from rover_video.encoder_node import (
     BitrateCommandHandler,
-    DuplicateCopy,
     ForcedKeyframeHandler,
-    FrameDuplicator,
     build_video_frame,
-    duplicate_limit_for,
+    build_video_shards,
+    intra_refresh_for,
     key_int_max_for,
+    loss_source,
+    low_rate_summary,
+    small_picture_summary,
+    video_loss_pct,
     video_tx_record,
 )
+from rover_video.low_rate import LowRateInterval, SmallPicture
 from rover_video.pipeline import AccessUnit
+from rover_video.shard_qos import shard_qos
+from rover_video.shards import QUEUE_DEPTH, split_frame
 
 UNIT = AccessUnit(
     data=b"\x00\x01\x02\x03",
@@ -78,10 +91,17 @@ def test_video_tx_record_schema_and_bytes() -> None:
         "keyframe",
         "bitrate_kbps",
         "codec",
+        "stream",
     }
+    assert record["stream"] == "full"
     assert record["bytes"] == len(UNIT.data)
     assert record["frame_seq"] == 3
     assert record["keyframe"] is True
+
+
+def test_video_tx_record_names_the_thumbnail_stream() -> None:
+    record = video_tx_record(UNIT, 1, "h264", 48, t_sent_ns=99, stream="thumbnail")
+    assert record["stream"] == "thumbnail"
 
 
 def test_bitrate_command_applies_and_logs() -> None:
@@ -173,6 +193,7 @@ def test_rejected_force_key_unit_event_is_not_logged() -> None:
 def test_keyframe_interval_defaults_per_profile() -> None:
     assert key_int_max_for("baseline", 0) == 15
     assert key_int_max_for("tuned", 0) == 10
+    assert key_int_max_for("tuned-dual", 0) == 10
     assert key_int_max_for("unknown", 0) == 15
 
 
@@ -244,6 +265,7 @@ def test_duplication_rejects_invalid_settings() -> None:
 
 def test_duplication_limit_is_tuned_only() -> None:
     assert duplicate_limit_for("tuned", 400) == 400
+    assert duplicate_limit_for("tuned-dual", 400) == 400
     assert duplicate_limit_for("baseline", 400) == 0
     assert duplicate_limit_for("baseline", 0) == 0
     assert duplicate_limit_for("tuned", 0) == 0
@@ -253,3 +275,82 @@ def test_duplication_limit_is_tuned_only() -> None:
 def test_duplication_limit_rejects_a_negative_value() -> None:
     with pytest.raises(ValueError):
         duplicate_limit_for("tuned", -1)
+
+
+def test_low_rate_interval_is_reported_off_unless_both_settings_are_positive() -> None:
+    assert low_rate_summary(LowRateInterval(0, 0), 10) == "off"
+    assert low_rate_summary(LowRateInterval(3, 0), 10) == "off"
+    assert low_rate_summary(LowRateInterval(0, 300), 10) == "off"
+
+
+def test_low_rate_interval_is_reported_with_its_threshold() -> None:
+    assert (
+        low_rate_summary(LowRateInterval(3, 300), 10)
+        == "at least every 3 frames while the target is <= 300 kbit/s"
+    )
+
+
+def test_low_rate_interval_that_shortens_nothing_is_reported() -> None:
+    for key_int in (10, 11):
+        assert (
+            low_rate_summary(LowRateInterval(key_int, 300), 10)
+            == f"no effect, low_rate_key_int {key_int} is not below key_int_max 10"
+        )
+
+
+def test_low_rate_interval_is_reported_as_ignored_with_intra_refresh() -> None:
+    summary = low_rate_summary(LowRateInterval(3, 300), 10, intra_refresh=True)
+    assert summary == "ignored, intra_refresh is on"
+    assert low_rate_summary(LowRateInterval(0, 0), 10, intra_refresh=True) == "off"
+
+
+def test_intra_refresh_is_for_h264_only() -> None:
+    assert intra_refresh_for("h264", True) is True
+    assert intra_refresh_for("h265", True) is False
+    assert intra_refresh_for("h264", False) is False
+
+
+def test_small_picture_is_reported_with_its_size_and_threshold() -> None:
+    assert small_picture_summary(SmallPicture()) == "off"
+    assert (
+        small_picture_summary(SmallPicture(300, 320, 240))
+        == "320x240 while the target is <= 300 kbit/s"
+    )
+
+
+def test_shards_carry_the_frame_and_what_is_needed_to_rebuild_it() -> None:
+    unit = replace(UNIT, data=bytes(range(256)) * 12)
+    fields = split_frame(unit.data, 0.5)
+    k, m = fields[0]["k"], fields[0]["m"]
+    assert (k, m) == (3, 2)
+    shards = build_video_shards(unit, 7, "h264", 500, fields, 123)
+    assert [shard.shard_index for shard in shards] == list(range(k + m))
+    assert {(s.frame_seq, s.k, s.m, s.codec, s.bitrate_kbps, s.t_sent_ns) for s in shards} == {
+        (7, k, m, "h264", 500, 123)
+    }
+    assert {(s.keyframe, s.frame_bytes) for s in shards} == {(unit.keyframe, len(unit.data))}
+    arrived = {s.shard_index: bytes(s.data) for s in shards[m:]}
+    assert fec.decode(arrived, k, m, len(unit.data)) == unit.data
+
+
+def test_tx_record_names_the_shards_only_when_there_are_any() -> None:
+    plain = video_tx_record(UNIT, 7, "h264", 500, 123)
+    assert "fec_k" not in plain and "fec_m" not in plain
+    sharded = video_tx_record(UNIT, 7, "h264", 500, 123, shards=[{"k": 3, "m": 1}] * 4)
+    assert sharded == plain | {"fec_k": 3, "fec_m": 1}
+
+
+@pytest.mark.parametrize("profile", ["baseline", "tuned"])
+def test_the_shard_queue_holds_two_whole_frames(profile: str) -> None:
+    qos = shard_qos(profile)
+    assert qos.depth >= QUEUE_DEPTH
+    assert qos.reliability == profile_for(TopicClass.VIDEO, profile).reliability
+
+
+def test_parity_follows_the_radio_that_carries_the_video() -> None:
+    assert loss_source("tuned") == (LinkQuality, "/rl/link/quality/rover")
+    assert video_loss_pct(LinkQuality(probe_loss_pct=12.5)) == 12.5
+    # With two radios the link quality is that of the control radio.
+    assert loss_source("tuned-dual") == (RadioHealth, "/rl/link/radio_health")
+    assert video_loss_pct(RadioHealth(radio="radio24", loss_pct=25.0)) == 25.0
+    assert video_loss_pct(RadioHealth(radio="radio900", loss_pct=1.0)) is None

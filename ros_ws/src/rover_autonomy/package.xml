@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>rover_autonomy</name>
+  <version>0.1.0</version>
+  <description>Link-state machine and breadcrumbs: drives the rover back when the link is lost.</description>
+  <maintainer email="moksh.siruvani@gmail.com">Moksh Siruvani</maintainer>
+  <license>Apache-2.0</license>
+
+  <!-- Nav2 is optional: only one image has it, and only the launch file needs it. -->
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>rover_link_bringup</exec_depend>
+  <exec_depend>rover_link_common</exec_depend>
+  <exec_depend>rover_link_msgs</exec_depend>
+
+  <test_depend>python3-pytest</test_depend>
+  <test_depend>python3-yaml</test_depend>
+  <test_depend>link_monitor</test_depend>
+  <test_depend>rover_sim</test_depend>
+  <test_depend>rover_teleop</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

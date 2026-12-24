@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from rover_link_harness.compose import Compose
 from rover_link_harness.impair.netem import (
     BURST_BYTES,
     DELAY_LINE_PKTS,
@@ -76,6 +77,7 @@ class FakePlayers:
         assert env["RL_SCHEDULE_DIR"], "compose refuses every command without it"
         if args[:2] == ["up", "-d"]:
             self.up = True
+            self.run_dir = env["RL_RUN_DIR"]
             self.folders.append(Path(env["RL_SCHEDULE_DIR"]))
             assert [path.name for path in self.folders[-1].iterdir()] == ["schedule.jsonl"]
         if self.up:
@@ -90,6 +92,8 @@ class FakePlayers:
             return self.done(cmd)
         if args[0] == "logs":
             return self.done(cmd, stdout="rl-trace-player: bad schedule\n")
+        if args[:2] == ["exec", "-T"] and args[3:] == ["printenv", "RL_RUN_DIR"]:
+            return self.done(cmd, stdout=f"{self.run_dir}\n")
         if args[:5] == ["exec", "-d", "-T", "base", "bash"]:
             t_zero_ns, out = int(args[-2]), args[-1]
             compile(args[-3], "release", "exec")
@@ -101,8 +105,9 @@ class FakePlayers:
             return self.done(cmd)
         if args[:2] == ["exec", "-T"] and args[3:5] == ["ros2", "param"]:
             path = self.factory.repo / env["RL_PARAMS_OVERRIDE"].removeprefix("/")
-            tree = yaml.safe_load(path.read_text())["driver_node"]
-            return self.done(cmd, stdout=yaml.safe_dump({"/driver_node": tree}))
+            node = args[-1]
+            tree = yaml.safe_load(path.read_text())[node.strip("/")]
+            return self.done(cmd, stdout=yaml.safe_dump({node: tree}))
         if args[:2] == ["exec", "-T"] and args[3] == "getent":
             return self.done(cmd, stdout=f"172.24.0.2 {args[5]}\n")
         if args[:2] == ["exec", "-T"] and args[3] == "ip":
@@ -259,11 +264,74 @@ def test_a_scenario_starts_its_drive_with_the_schedule(rig):
     scenario = load_scenario(SCENARIO_DIR / "crater_descent.yaml")
     assert measured.seed == 7
     assert measured.t_end_ns - measured.t_warm_ns == int(scenario.duration_s(7) * 1e9)
-    assert measured.params_override == {
-        "driver_node": {"teleop_profile": "crater_descent", "hold_drive": True}
+    assert measured.params_override["driver_node"] == {
+        "teleop_profile": "crater_descent",
+        "hold_drive": True,
     }
     assert rig.players.released_ns == [measured.t_warm_ns + 20_000_000]
     assert (cell / "drive_release.json").is_file()
+
+
+@pytest.mark.parametrize("profile", ["baseline", "tuned"])
+def test_the_signal_strength_of_a_scenario_follows_its_channel_model(profile):
+    matrix = realism.RealismMatrix(kind="realism", profiles=[profile], scenarios=["crater_descent"])
+    [subject] = realism.subjects(matrix, seed=7)
+    asked = realism.cell_spec(subject, profile, 1).params_override
+    signal = asked["link_monitor_rover"]
+    assert signal == asked["link_monitor_base"]
+    channel = load_scenario(SCENARIO_DIR / "crater_descent.yaml").channel
+    assert signal == {
+        "rssi_source": "channel-model",
+        "rssi_d0_dbm": channel.rssi_d0_dbm,
+        "path_loss_exponent": channel.path_loss_exponent,
+        "shadowing_sigma_db": channel.shadowing_sigma_db,
+        "shadowing_d_corr_m": channel.shadowing_d_corr_m,
+        "rician_k": channel.rician_k,
+    }
+    # The node takes no whole number where it declares a decimal one.
+    assert all(isinstance(value, float) for name, value in signal.items() if name != "rssi_source")
+    # Both nodes know each of these settings, or the cell would fail.
+    known = yaml.safe_load((REPO_ROOT / "ros_ws/src/link_monitor/config/params.yaml").read_text())
+    assert set(signal) < set(known["/**"]["ros__parameters"])
+
+
+def test_the_rover_is_told_nothing_about_where_the_link_gets_worse():
+    """Neither the seed of the fades nor the terrain or the outages (they are in its file)."""
+    for name in ("crater_descent", "ridge_occlusion", "out_and_back_600m"):
+        [subject] = realism.subjects(
+            realism.RealismMatrix(kind="realism", profiles=["tuned"], scenarios=[name]), seed=7
+        )
+        text = json.dumps(realism.cell_spec(subject, "tuned", 1).params_override)
+        secret = load_scenario(SCENARIO_DIR / f"{name}.yaml").channel.seed
+        assert str(secret) not in text
+        for word in ("seed", "noise", "terrain", "outage", "extra_loss", "x_m"):
+            assert word not in text, word
+
+
+def test_the_drive_starts_in_whatever_folder_the_sweep_runs_the_cell(rig, monkeypatch):
+    up = Compose.up
+
+    def elsewhere(self, *, profile, run_dir):
+        up(self, profile=profile, run_dir="/runs/cell001")
+
+    monkeypatch.setattr(Compose, "up", elsewhere)
+    (rig.factory.repo / "runs" / "cell001").mkdir(parents=True)
+    assert rig({"traces": [], "scenarios": ["crater_descent"]}) == 0
+    assert (rig.factory.repo / "runs/cell001/drive_release.json").is_file()
+
+
+@pytest.mark.parametrize("run_dir", ["", "/somewhere/else"])
+def test_a_base_without_a_usable_run_folder_fails_the_cell(rig, monkeypatch, capsys, run_dir):
+    up = Compose.up
+
+    def nowhere(self, **options):
+        up(self, **options)
+        rig.players.run_dir = run_dir
+
+    monkeypatch.setattr(Compose, "up", nowhere)
+    assert rig({"traces": [], "scenarios": ["crater_descent"]}) == 1
+    assert "no usable run folder" in capsys.readouterr().err
+    assert rig.players.released_ns == []
 
 
 def test_a_trace_cell_keeps_the_usual_drive(rig):
@@ -431,6 +499,64 @@ def test_order_and_count(rig, capsys):
     assert len(done) == 8
     assert done[0] == "DONE: raca-car-1 baseline rep01"
     assert done[-1] == "DONE: synthetic-outages tuned rep02"
+
+
+def test_a_cell_is_finished_only_with_its_schedule(rig, monkeypatch, capsys):
+    cell = rig.factory.out_root / "raca-car-1" / "tuned" / "rep01"
+    keep = realism.keep_schedule
+
+    def full_disk(*args):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(realism, "keep_schedule", full_disk)
+    assert rig() == 1
+    assert "no space left" in capsys.readouterr().err
+    assert (cell / "condition.json").is_file() and not (cell / "done.marker").exists()
+
+    # Ctrl-C during the last `compose down`: the cell has its marker by then.
+    monkeypatch.setattr(realism, "keep_schedule", keep)
+    run_cell = realism.sweep.run_cell
+
+    def interrupted(ctx, spec):
+        run_cell(ctx, spec)
+        assert (cell / "done.marker").is_file()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(realism.sweep, "run_cell", interrupted)
+    rig.factory.clock.run_id = lambda: "run-2"
+    with pytest.raises(KeyboardInterrupt):
+        rig()
+    assert (cell / "condition.json").is_file() and not (cell / "done.marker").exists()
+
+
+def test_the_plan_names_every_run_of_every_sweep_into_a_folder(rig):
+    out = rig.factory.out_root
+    ids = iter(range(100))
+    rig.factory.clock.run_id = lambda: f"run-{next(ids)}"
+    rig.players.ready_after_s = 60  # nothing gets measured
+    assert rig({"profiles": ["baseline", "tuned"]}, reps=2) == 1
+    first = realism.read_plan(out)
+    assert {(run.profile, run.rep) for run in first} == {
+        (profile, rep) for profile in ("baseline", "tuned") for rep in (1, 2)
+    }
+    assert {(r.condition_id, r.mobility_mode, r.min_kbit, r.max_kbit) for r in first} == {
+        ("raca-car-1", "car", 200, 4000)
+    }
+    assert rig({"ranges": [[100, 2000]]}) == 1
+    assert rig() == 1  # planned already
+    more = realism.read_plan(out)
+    assert len(more) == 5 and set(first) < set(more)
+    assert [r.min_kbit for r in more if r.condition_id == "raca-car-1_100-2000"] == [100]
+    with pytest.raises(ValueError, match="realism_plan.json"):
+        realism.read_plan(out.parent)
+
+
+def test_a_trace_that_starts_inside_an_outage_starts_nothing(rig):
+    """Step 0 is in place during the warm-up, so the link would be dead before it begins."""
+    dead = {"id": "raca-train-1", "offset_s": 200}
+    with pytest.raises(ValueError, match="raca-train-1 .* outage .* offset_s"):
+        rig({"traces": [dead]})
+    assert not rig.players.folders
 
 
 def test_resume_skips_only_what_was_measured_the_same_way(rig, capsys):

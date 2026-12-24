@@ -1,4 +1,4 @@
-"""Base-side scripted teleop driver (FR-1.6).
+"""Base-side scripted teleop driver.
 
 Publishes ``TeleopCommand`` at 20 Hz on ``/rl/teleop/cmd`` from a seeded drive
 of ``configs/teleop_profile.yaml`` and appends every sent command to
@@ -13,6 +13,7 @@ to false starts the drive from its beginning.
 from __future__ import annotations
 
 import os
+import time
 
 import rclpy
 from rcl_interfaces.msg import SetParametersResult
@@ -57,14 +58,15 @@ def main() -> None:
         clock = DriveClock(
             segments,
             loop=spec.loop,
-            start_ns=events.now_ns(),
+            start_ns=time.monotonic_ns(),
             held=bool(node.get_parameter("hold_drive").value),
         )
         counters = {"seq": 0}
 
         def publish() -> None:
             stamp_ns = events.now_ns()
-            command = clock.command(stamp_ns)
+            # The drive runs on a clock that is never set, unlike the stamps.
+            command = clock.command(time.monotonic_ns())
             seq = counters["seq"]
             counters["seq"] = seq + 1
             publisher.publish(
@@ -85,7 +87,11 @@ def main() -> None:
                     )
             for parameter in params:
                 if parameter.name == "hold_drive":
-                    clock.set_held(bool(parameter.value), events.now_ns())
+                    clock.set_held(bool(parameter.value), time.monotonic_ns())
+                    # Time zero of the planned path, for whoever lines it up later.
+                    node.get_logger().info(
+                        f"hold_drive={bool(parameter.value)} t_ns={events.now_ns()}"
+                    )
             return SetParametersResult(successful=True)
 
         node.add_on_set_parameters_callback(on_set_parameters)

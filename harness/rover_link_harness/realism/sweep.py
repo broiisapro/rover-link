@@ -29,6 +29,9 @@ there. Once the stack is down, it moves to the cell's results:
     base/player_log.jsonl
     realism.json              which trace or scenario this was
 
+``realism_plan.json`` in the results folder lists every run that was asked for,
+so that ``rover-link gate`` can tell when some are missing.
+
 A cell fails when a step was not applied, or the drive started at the wrong
 time. A player that was late does not fail it: ``player_ok`` in its log says so.
 """
@@ -73,6 +76,8 @@ SCHEDULE_FILE = "schedule.jsonl"
 START_FILE = "start.json"
 SOURCE_FILE = "realism.json"
 PLAYER_LOG = "player_log.jsonl"
+PLAN_FILE = "realism_plan.json"
+MONITORS = ("link_monitor_rover", "link_monitor_base")
 RELEASE_FILE = "drive_release.json"
 PLAYERS = tuple(f"impair-{side}" for side in SIDES)
 
@@ -175,6 +180,41 @@ class Subject:
     duration_s: float
     source: dict[str, Any]
     drive: str | None = None
+    # Settings of the link monitors, which come with a drive.
+    signal: dict[str, str | float] = dataclasses.field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Planned:
+    """One run that a sweep was asked for, whether or not it has results."""
+
+    condition_id: str
+    profile: str
+    rep: int
+    mobility_mode: str
+    min_kbit: int | None = None
+    max_kbit: int | None = None
+
+    def label(self) -> str:
+        return f"{self.condition_id} {self.profile} rep{self.rep:02d}"
+
+
+def read_plan(directory: Path | str) -> list[Planned]:
+    path = Path(directory) / PLAN_FILE
+    if not path.is_file():
+        raise ValueError(f"no {PLAN_FILE} in {directory}: nobody can tell which runs are missing")
+    return [Planned(**run) for run in json.loads(path.read_text(encoding="utf-8"))]
+
+
+def write_plan(directory: Path | str, runs: Sequence[Planned]) -> None:
+    """Add runs to the plan; several sweeps may go into one folder."""
+    directory = Path(directory)
+    known = read_plan(directory) if (directory / PLAN_FILE).is_file() else []
+    lines = [json.dumps(dataclasses.asdict(run)) for run in dict.fromkeys([*known, *runs])]
+    directory.mkdir(parents=True, exist_ok=True)
+    partial = directory / f"{PLAN_FILE}.partial"
+    partial.write_text("[\n" + ",\n".join(lines) + "\n]\n", encoding="utf-8")
+    partial.replace(directory / PLAN_FILE)
 
 
 def load_matrix(path: Path | str) -> RealismMatrix:
@@ -207,7 +247,13 @@ def _trace(
         "offset_s": entry.offset_s,
         "schedule": scaling,
     }
-    return Subject(name, tuple(from_series(series, config)), matrix.duration_s, source)
+    steps = tuple(from_series(series, config))
+    if steps[0].is_outage:
+        raise ValueError(
+            f"{trace.id} is in an outage at {entry.offset_s:g} s, and the link would be dead "
+            "during the whole warm-up; choose another offset_s"
+        )
+    return Subject(name, steps, matrix.duration_s, source)
 
 
 def _scenario(name: str, seed: int) -> Subject:
@@ -224,7 +270,8 @@ def _scenario(name: str, seed: int) -> Subject:
         "seed": seed,
     }
     steps = tuple(scenario_schedule(scenario, seed))
-    return Subject(scenario.name, steps, scenario.duration_s(seed), source, scenario.drive)
+    signal = scenario.channel.signal_settings()
+    return Subject(scenario.name, steps, scenario.duration_s(seed), source, scenario.drive, signal)
 
 
 def subjects(matrix: RealismMatrix, seed: int, data_dir: Path | str = DATA_DIR) -> list[Subject]:
@@ -268,13 +315,16 @@ def first_step(steps: Sequence[Step]) -> ConditionParams:
 
 
 def cell_spec(subject: Subject, profile: str, rep: int) -> CellSpec:
-    held = {"driver_node": {"teleop_profile": subject.drive, "hold_drive": True}}
+    settings = None
+    if subject.drive:
+        settings = {"driver_node": {"teleop_profile": subject.drive, "hold_drive": True}}
+        settings |= {node: dict(subject.signal) for node in MONITORS}
     return CellSpec(
         condition_id=subject.name,
         profile=profile,
         rep=rep,
         params=first_step(subject.steps),
-        params_override=held if subject.drive else None,
+        params_override=settings,
     )
 
 
@@ -295,7 +345,6 @@ class TracePlayers:
         folder: Path,
         steps: int,
         warmup_s: float,
-        run_dir: Path,
         drive: bool,
     ) -> None:
         self._compose = compose
@@ -303,7 +352,7 @@ class TracePlayers:
         self._folder = folder
         self._steps = steps
         self._warmup_ns = int(warmup_s * 1e9)
-        self._run_dir = run_dir
+        self._release_path = Path()
         self._drive = drive
         self._t_zero_ns = 0
 
@@ -345,7 +394,13 @@ class TracePlayers:
             self._clock.sleep(POLL_S)
 
     def _release_drive(self) -> None:
-        out = f"{self._compose.env['RL_RUN_DIR']}/{RELEASE_FILE}"
+        # The sweep names the run folder, and only the containers were told how.
+        asked = self._compose.exec_in("base", ["printenv", "RL_RUN_DIR"])
+        run_dir = asked.stdout.strip()
+        if asked.returncode != 0 or not run_dir.startswith("/runs/"):
+            raise ImpairError(f"the base has no usable run folder: {run_dir or 'none'}")
+        out = f"{run_dir}/{RELEASE_FILE}"
+        self._release_path = self._compose.repo_root / out.removeprefix("/")
         script = 'source /opt/rl/env.sh && exec python3 -c "$0" "$@"'
         command = ["bash", "-c", script, RELEASE_DRIVE, str(self._t_zero_ns), out]
         result = self._compose.compose_output("exec", "-d", "-T", "base", *command)
@@ -379,7 +434,7 @@ class TracePlayers:
 
     def _check_release(self) -> None:
         try:
-            release = json.loads((self._run_dir / RELEASE_FILE).read_text(encoding="utf-8"))
+            release = json.loads(self._release_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise ImpairError(f"the drive was not started: {exc}") from exc
         late_ns = release["done_ns"] - self._t_zero_ns
@@ -421,31 +476,35 @@ def why_not_done(ctx: CellContext, spec: CellSpec, subject: Subject) -> str | No
 
 
 def run_cell(base: CellContext, spec: CellSpec, subject: Subject) -> tuple[bool, str]:
+    """Measure a cell; it counts as finished only once its schedule is in it, too."""
     folder = base.compose.repo_root / "schedules" / base.run_id / "--".join(spec.relpath().parts)
     folder.mkdir(parents=True)
     write_schedule(subject.steps, folder / SCHEDULE_FILE)
-    run_dir = base.runs_root / base.run_id / spec.relpath()
     base.compose.env[SCHEDULE_ENV] = str(folder)
-    base.compose.env["RL_RUN_DIR"] = f"/runs/{base.run_id}/{spec.relpath().as_posix()}"
     players = TracePlayers(
         base.compose,
         base.clock,
         folder=folder,
         steps=len(subject.steps),
         warmup_s=base.warmup_s,
-        run_dir=run_dir,
         drive=subject.drive is not None,
     )
     ctx = dataclasses.replace(base, backend=players, backend_factory=None)
     ctx.duration_s = subject.duration_s
-    ok, reason = sweep.run_cell(ctx, spec)
-    # run_cell has taken the stack down, and the results are not mounted anywhere.
     out_dir = ctx.out_root / spec.relpath()
-    if out_dir.is_dir():
-        try:
-            keep_schedule(folder, out_dir, subject)
-        except OSError as exc:
-            return False, reason or f"could not keep the schedule: {exc}"
+    kept = False
+    try:
+        ok, reason = sweep.run_cell(ctx, spec)
+        # run_cell has taken the stack down, and the results are not mounted anywhere.
+        if out_dir.is_dir():
+            try:
+                keep_schedule(folder, out_dir, subject)
+            except OSError as exc:
+                return False, reason or f"could not keep the schedule: {exc}"
+            kept = True
+    finally:
+        if not kept:
+            (out_dir / sweep.DONE_MARKER).unlink(missing_ok=True)
     return ok, reason
 
 
@@ -497,6 +556,19 @@ def main(
         for profile in plan.profiles
         for rep in range(1, reps + 1)
     ]
+    write_plan(
+        out_root,
+        [
+            Planned(
+                spec.condition_id,
+                spec.profile,
+                spec.rep,
+                subject.source["mobility_mode"],
+                *(subject.source.get("schedule", {}).get(key) for key in ("min_kbit", "max_kbit")),
+            )
+            for spec, subject in todo
+        ],
+    )
     ctx = CellContext(
         compose=compose,
         backend=NetemBackend(compose.exec_in),

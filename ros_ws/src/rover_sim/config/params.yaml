@@ -1,2 +1,18 @@
 /**:
   ros__parameters: {}
+
+sim_node:
+  ros__parameters:
+    # How long an operator command drives the rover, in ms after it was sent.
+    # Then the rover stands still until the next one, even while heartbeats
+    # arrive. 0 means no limit. Read at startup.
+    cmd_timeout_ms: 500
+    # Rover states per second: 10, 5 or 2. The governor lowers it at runtime when
+    # the link gets poor.
+    tier_hz: 10.0
+
+science_node:
+  ros__parameters:
+    # Limit for the science samples in kbit/s, 0 for none. Only used by profiles
+    # with a rate budget, where the governor sets it at runtime.
+    science_rate_kbps: 0.0

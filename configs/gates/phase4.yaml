@@ -7,7 +7,9 @@
 # traces played at `range_kbit` count there; the runs at other ranges are for the
 # report. A trace without results for both profiles counts against the share.
 # `at_least` fails a gate that has nothing to judge: it is the smallest sum of a
-# column over the rows.
+# column over the rows, for each profile by itself.
+# `complete` fails when a run is missing that a sweep into this folder was asked
+# for. The sweep writes that list to realism_plan.json.
 #
 # How well the static sweep predicts these runs is reported, not gated.
 
@@ -32,7 +34,9 @@ gates:
         value: 0
 
   - id: R3
-    title: the failsafe never engages while the link works
+    # A reason is an outage in the second before, or half of the packets or more
+    # lost over that second.
+    title: the failsafe never engages without a reason
     checks:
       - scope: every_row
         column: failsafe_false_trips
@@ -40,7 +44,8 @@ gates:
         value: 0
 
   - id: R4
-    title: every run can be used
+    title: every run is there and can be used
+    complete: true
     checks:
       - scope: every_row
         column: player_ok

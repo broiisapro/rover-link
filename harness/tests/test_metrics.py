@@ -231,6 +231,22 @@ def test_the_time_before_the_first_and_after_the_last_frame_counts(
     assert stats.per_min == 2 * stalls
 
 
+def test_an_encoder_that_starts_again_counts_its_frames_from_one_again() -> None:
+    """10 s of video, 2 s without, 18 s of video: the new frames are no copies."""
+    video_rx = frames_at(*(i / 15 for i in range(150)))
+    again = frames_at(*(12 + i / 15 for i in range(270)))
+    assert again[0]["frame_seq"] == video_rx[0]["frame_seq"]
+    copies = [
+        record | {"t_recv_ns": record["t_recv_ns"] + 40_000_000} for record in video_rx + again
+    ]
+
+    stats = metrics.stall_stats(video_rx + again + copies, 0, 30_000_000_000)
+
+    assert stats.per_min == 2
+    assert stats.pct == pytest.approx(100 * 2 / 30, abs=0.1)
+    assert stats.displayable_fps == pytest.approx(420 / 30)
+
+
 def test_nothing_displayable_is_one_long_stall() -> None:
     stuck = frames_at(1.0, 2.0, displayable=False)
     before = frames_at(-2.0, -1.0)  # good pictures, but only during the warm-up

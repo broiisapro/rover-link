@@ -1,4 +1,4 @@
-"""The dashboard recording of a real stack run (FR-1.21).
+"""The dashboard recording of a real stack run.
 
 A 20 s stack run with ``RL_RERUN_MODE=save`` must leave a footer-complete
 ``.rrd`` under the run directory that the pinned viewer verifies and that

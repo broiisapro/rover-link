@@ -43,10 +43,11 @@ commands zero.
 | `out_and_back_600m` | 300 m out along +x at 2 m/s, a 180° turn on the spot, 300 m back | 316 s |
 | `ridge_occlusion` | 160 m out along +x at 2 m/s; the ridge blocks x = 60 to 100 m, crossed in 20 s | 86 s |
 | `crater_descent` | 40 m at 2 m/s, 46 m at 1 m/s through the crater, 40 m at 2 m/s; the floor is x = 60 to 66 m, crossed in 6 s | 92 s |
+| `out_of_range` | 300 m out along +x at 2 m/s, a 180° turn on the spot, 300 m back, for the handoff scenario, which cuts the link on the way out | 310 s |
 
-The blocked stretch and the crater floor are only described in comments: the
-profile is mounted into the containers, and nothing there may tell the nodes
-what the link is about to do.
+The blocked stretch and the crater floor are described only here. The profile is
+mounted into the containers, and nothing there, comments included, may tell the
+nodes what the link is about to do.
 
 The path can be computed without ROS, in four steps:
 
@@ -61,7 +62,8 @@ The path can be computed without ROS, in four steps:
    its heading, and a turn on the spot adds `angular_z * d` to the heading. For
    a segment that does both, use the closed form in `kinematics.py::step`.
 4. Time zero is the first row of `teleop_tx.jsonl`, or the moment `hold_drive`
-   went from true to false.
+   went from true to false. The driver logs that moment as
+   `hold_drive=False t_ns=…`; `teleop_tx.jsonl` also has the stops sent before it.
 
 `hold_drive` keeps the rover still until a run is ready to measure; releasing it
 starts the drive from its beginning. Without it the drive is already under way
@@ -89,6 +91,11 @@ outage stays behind the plan by the distance it missed.
   the simulator refuses to act on a command older than 300 ms, logging each
   discard. A command exactly at 300 ms is still accepted; the tests pin that
   boundary independently of the module constant.
+- **Commands expire.** An accepted command drives the rover for 500 ms after it
+  was sent (`cmd_timeout_ms`, 0 for no limit); then the rover stands still until
+  the next one. Heartbeats can arrive while commands don't, and until this rule
+  the rover then kept following its last command. It is not a failsafe: nothing
+  is logged as one and nothing has to be re-armed.
 - **The failsafe engages on startup silence.** Silence is measured from
   `start_ns` until the first heartbeat, so a rover whose heartbeat path is dead
   from the start reports `LINK_LOSS` and never acts on teleop commands. A stack
@@ -99,6 +106,37 @@ outage stays behind the plan by the distance it missed.
   state and heartbeats never clear it; leaving it returns to `ARMED` and the
   next tick re-evaluates the link, so a clear during a blackout is immediately
   followed by `failsafe_engaged`.
+- **The operator's stop travels twice.** The e-stop command is reliable, so on
+  a lossy link it can wait behind retransmissions for many seconds, while
+  heartbeats keep arriving and keep the failsafe quiet. Every heartbeat
+  therefore carries the operator's state too, and the rover stops on whichever
+  arrives first. A heartbeat never lifts a stop; that takes the command. Because
+  the two paths overtake each other, `EstopGate` orders messages by the base's
+  send stamp: a heartbeat sent before the last clear can't engage the stop
+  again, and a "not engaged" repeat sent before the stop can't undo it.
+- **The rover stands when it isn't sure.** Five rules in `rover_sim`:
+  - It starts with the failsafe engaged and may drive after one second of
+    heartbeats. That also holds when only `sim_node` was restarted, so every
+    start logs one `failsafe_engaged`.
+  - A restarted `heartbeat_node` says "not engaged" because nobody told it
+    otherwise. That doesn't lift a stop. To lift it, set `estop_engaged` to true
+    and then to false.
+  - A velocity that isn't a number or is above 3 m/s or 3 rad/s is refused and
+    stops the rover, whether the operator or Nav2 sent it. So is an operator
+    command stamped more than 100 ms in the future, except that it leaves the
+    command before it in place.
+  - One simulation step covers at most 0.5 s, and the timers don't depend on the
+    wall clock, so a pause isn't driven in one jump.
+  - An operator stop during a return with Nav2 ends the return. Lifting the stop
+    doesn't start it again; that takes a new mode.
+- **Three limits remain.**
+  - If the base's clock is set back, heartbeats count as older than the last
+    clear, and only the reliable command engages the stop.
+  - A restarted `sim_node` begins at (0, 0) again, wherever the rover was.
+  - It also obeys the operator until it hears a mode, which a mode manager
+    repeats once a second without a guarantee that it arrives. If none arrives
+    within the first second of heartbeats, the operator can drive although the
+    rover should be holding.
 - **Initial latched e-stop.** `heartbeat_node` publishes one `EStop` with
   `reason: initial_state` at startup. Readiness requires one message per
   subscribed topic on a fresh stack, and the command is transient-local, so a
@@ -119,8 +157,8 @@ outage stays behind the plan by the distance it missed.
 
 - `/sim_node` parameter `tier_hz` (float, 10/5/2 only, others rejected with a
   reason) and `/science_node` parameter `science_rate_kbps` (float, 0 =
-  unlimited) are the governor's levers (K30); the governor already writes both
-  at runtime.
+  unlimited) are the governor's levers; the governor already writes both at
+  runtime, through a parameter client.
 - `estop_events.jsonl` events (`failsafe_engaged`, `failsafe_rearmed`,
   `operator_estop`, `operator_clear`) are the failsafe evidence for the sweep
   metrics and the bypass check.
@@ -134,10 +172,10 @@ outage stays behind the plan by the distance it missed.
 
 ## Deviations from the plan
 
-- PRD §4 names `rover_teleop/receiver_node.py`; the foundation's frozen entry
-  point (and K15's `pub_node` table) calls it `teleop_receiver_node`. Same
-  node, same behaviour.
-- `science_rate_kbps` is a `DOUBLE` (K30), so the literal
+- The plan named this node `rover_teleop/receiver_node.py`; the entry point set
+  up in the foundation, which the rover launch file starts, is
+  `teleop_receiver_node`. Same node, same behaviour.
+- `science_rate_kbps` is declared as a `DOUBLE`, so the literal
   `ros2 param set /science_node science_rate_kbps 64` is rejected
   (`Wrong parameter type, expected 'Type.DOUBLE' got 'Type.INTEGER'`); the
   checkpoint was run as `64.0`.
@@ -152,7 +190,7 @@ outage stays behind the plan by the distance it missed.
 
 - Heartbeat delivery is best-effort depth 1 by design. Under a heavily loaded
   host a delivery gap above 500 ms trips the failsafe (one 730 ms gap observed
-  while six agents and CI shared the machine); it re-arms automatically, and
+  while other builds and CI shared the machine); it re-arms automatically, and
   published sweeps run solo.
 - `estop_events.jsonl` can legitimately be empty on a clean start; consumers
   must not require events, only validate those that exist.
@@ -163,3 +201,23 @@ outage stays behind the plan by the distance it missed.
   or low-battery behaviour; nothing consumes it yet.
 - Video, link-monitor and dashboard nodes are other epics; `sim_node` does not
   depend on them.
+
+## Correction note (24 December 2026)
+
+Where this note differs from the text above, the note is right.
+
+- **The e-stop state is repeated every second.** The table says `heartbeat_node` sends one `EStop` at startup and one per change. Since 20 October it also repeats the current state once a second (`REPUBLISH_HZ`). The baseline profile is volatile, so without the repeat a rover that joins late would never learn that a stop is engaged. `EstopGate` drops the repeats, so they produce no event.
+- **One shutdown guard for every node.** The "Guarded shutdown" entry describes the first version, copied into each node. Since 20 October all nodes call `rover_link_common.lifecycle.try_shutdown`, which treats a context that is already down as success and lets no `RuntimeError` from the shutdown call escape.
+- **New settings**, each with a comment in its package's `config/params.yaml` and read at startup:
+
+  | Node | Setting | Default | What it does |
+  |---|---|---|---|
+  | `heartbeat_node` | `heartbeat_hz` | 10.0 | heartbeats per second, 6 to 50 |
+  | `heartbeat_node` | `heartbeat_burst` | false | sends every heartbeat twice, 5 ms apart; the rover counts it once |
+  | `sim_node` | `cmd_timeout_ms` | 500 | how long a command drives the rover after it was sent; 0 means no limit |
+
+  The two heartbeat options are for lossy links. Neither has been measured on a quiet machine yet, so both are off. The 500 ms failsafe is not a setting.
+- **The operator is not the only driver any more.** "While not `ARMED`, commanded velocity is zero" holds for the operator's commands. When the mode manager runs and the link stays lost, Nav2 drives the rover back although the state is `LINK_LOSS`; the operator's e-stop still stops it, but only if it can reach the rover, and in a total blackout it can't. On a rover where no mode manager was ever started nothing changes. [Epic 11](epic-11-autonomy-handoff.md) has the rules.
+- **One more command for the base.** `rover_teleop/resume_node` gives control back to the operator after the rover drove itself back or held its position because the link was lost. It is run by hand and is not part of the launch file.
+- **A clock that is set back no longer hides a lost link.** The failsafe then counts the silence from that moment, so it trips 500 ms later at the latest, and a command whose age comes out negative no longer drives the rover. Before, both counted as fresh until the clock had caught up.
+- **Every heartbeat carries the operator's e-stop state** (`estop_engaged`), as described above under "The operator's stop travels twice".

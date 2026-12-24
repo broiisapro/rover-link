@@ -31,7 +31,7 @@ from rover_link_harness.plots import (  # noqa: E402
     profile_colors,
 )
 from rover_link_harness.realism.analysis import load  # noqa: E402
-from rover_link_harness.realism.gates import at_range  # noqa: E402
+from rover_link_harness.realism.gates import at_range, missing_runs  # noqa: E402
 from rover_link_harness.realism.predictor import (  # noqa: E402
     Metrics,
     Window,
@@ -39,9 +39,8 @@ from rover_link_harness.realism.predictor import (  # noqa: E402
     mean_error,
     median,
     nearest,
-    stall_or_all,
 )
-from rover_link_harness.realism.sweep import Scaling  # noqa: E402
+from rover_link_harness.realism.sweep import PLAN_FILE, Scaling, read_plan  # noqa: E402
 from rover_link_harness.report import EMULATION_NOTE, REPORT_FILE, SEEDING_NOTE  # noqa: E402
 
 HEADING = "## Static sweep vs trace-driven"
@@ -88,7 +87,7 @@ def pair_up(windows: Sequence[dict], compare: Path | str) -> list[Pair]:
         condition = nearest(window, static[profile])
         observed = Metrics(
             teleop_p95_ms=median(row["teleop_p95_ms"] for row in rows),
-            video_stall_pct=median(stall_or_all(row["video_stall_pct"]) for row in rows),
+            video_stall_pct=median(row["video_stall_pct"] for row in rows),
         )
         pairs.append(
             Pair(name, profile, window, condition.condition_id, condition.metrics, observed)
@@ -121,7 +120,7 @@ def _error_table(pairs: Sequence[Pair]) -> list[str]:
                     str(error.windows),
                     f"{_number(error.teleop_p95_mape_pct)} ({error.teleop_p95_scored})",
                     f"{_number(error.video_stall_mape_pct)} ({error.video_stall_scored})",
-                    _number(error.video_stall_mae_points, 1),
+                    f"{_number(error.video_stall_mae_points, 1)} ({error.video_stall_compared})",
                 )
             )
     header = (
@@ -130,7 +129,7 @@ def _error_table(pairs: Sequence[Pair]) -> list[str]:
         "number",
         "teleop p95 MAPE % (of)",
         "video stall MAPE % (of)",
-        "video stall, mean difference in points",
+        "video stall, mean difference in points (of)",
     )
     return _table(header, rows)
 
@@ -216,7 +215,9 @@ def _unusable(rows: Sequence[dict]) -> list[str]:
     return [
         f"{row['condition_id']} {row['profile']} rep{row['rep']:02d}"
         for row in rows
-        if row["contended"] or not (row["player_ok"] and row["readback_ok"])
+        if row["contended"]
+        or not (row["player_ok"] and row["readback_ok"])
+        or math.isnan(row["video_stall_pct"])
     ]
 
 
@@ -281,7 +282,7 @@ def plot(pairs: Sequence[Pair], path: Path) -> None:
     plt.close(fig)
 
 
-def render(rows: Sequence[dict], pairs: Sequence[Pair]) -> str:
+def render(rows: Sequence[dict], pairs: Sequence[Pair], missing: Sequence[str] = ()) -> str:
     main_rows = at_range(rows, MAIN_RANGE)
     names = {row["condition_id"] for row in main_rows}
     main_pairs = [pair for pair in pairs if pair.condition_id in names]
@@ -291,16 +292,20 @@ def render(rows: Sequence[dict], pairs: Sequence[Pair]) -> str:
     if unusable:
         lines += [
             f"**Do not quote these numbers.** {len(unusable)} runs were on a busy machine, off "
-            f"their schedule or without confirmed settings: {', '.join(unusable)}.",
+            f"their schedule, without confirmed settings or without a log of the video: "
+            f"{', '.join(unusable)}.",
             "",
         ]
+    if missing:
+        lines += [f"**{len(missing)} planned runs are missing:** {', '.join(missing)}.", ""]
     lines += [
         HEADING,
         "",
         "Every ten seconds of a run are predicted from the nearest condition of the static "
         "sweep. MAPE is the mean of the error relative to what was measured; in brackets, how "
         "many windows have one. A window has none when under 5 % of the commands arrived, or for "
-        "video when it stalled for under 1 % of it. The difference in points covers every window.",
+        "video when it stalled for under 1 % of it. The difference in points covers every window "
+        "with a log of the video.",
         "",
     ]
     lines += [
@@ -323,7 +328,10 @@ def main(*, dir: str, compare: str) -> int:
     if not names:
         raise ValueError(f"no results at {MAIN_RANGE[0]} to {MAIN_RANGE[1]} kbit/s in {directory}")
     pairs = pair_up(windows, compare)
+    # Published results come without the plan.
+    planned = read_plan(directory) if (directory / PLAN_FILE).is_file() else []
+    missing = missing_runs(planned, rows)
     plot([p for p in pairs if p.condition_id in names], directory / PLOTS_DIR / PLOT_FILE)
-    (directory / REPORT_FILE).write_text(render(rows, pairs), encoding="utf-8")
+    (directory / REPORT_FILE).write_text(render(rows, pairs, missing), encoding="utf-8")
     print(f"report: {directory / REPORT_FILE}")
     return 0

@@ -161,9 +161,19 @@ def test_old_files_that_cannot_be_removed_fail_the_cell(factory, cells, monkeypa
 
 def test_a_run_folder_is_never_used_twice(factory, cells):
     finish_cell(factory.context(), cells[0])
+    runs = factory.repo / "runs/test-run"
+    (runs / "cell001/of_the_first_run").touch()
+
+    out_dir = finish_cell(factory.context(), cells[0])
+    assert sorted(path.name for path in runs.iterdir()) == ["cell001", "cell002"]
+    assert not (out_dir / "of_the_first_run").exists()
+
+    # With a folder missing in between, the next number is taken: no mixing either.
+    (runs / "cell001/of_the_first_run").unlink()
+    shutil.rmtree(runs / "cell001")
     ok, reason = run_cell(factory.context(), cells[0])
     assert not ok
-    assert "already exists" in reason
+    assert "could not make a run folder" in reason
 
 
 def test_old_results_are_gone_while_the_cell_runs_again(factory, cells):
