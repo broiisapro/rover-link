@@ -34,6 +34,48 @@ OVERRIDE_NAME = "params_override.yaml"
 # Frames already encoded when a command arrives still follow the old target.
 SETTLE_FRAMES = 3
 
+# Runs beside the base's receiver and notes the picture size in the headers of
+# every keyframe that arrives. Frame messages do not carry the size.
+SIZE_WATCHER = """
+import json, os
+import gi
+gi.require_version("Gst", "1.0")
+from gi.repository import Gst
+import rclpy
+from rover_link_common.classes import TopicClass
+from rover_link_common.qos import profile_for
+from rover_link_msgs.msg import VideoFrame
+from rover_video.decoder import input_caps
+from rover_video.nal import is_keyframe
+
+out = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "sizes.jsonl"), "a")
+
+def size(data):
+    pipeline = Gst.parse_launch("appsrc name=src format=time ! h264parse name=p ! fakesink")
+    source = pipeline.get_by_name("src")
+    source.set_property("caps", input_caps("h264"))
+    pipeline.set_state(Gst.State.PLAYING)
+    source.emit("push-buffer", Gst.Buffer.new_wrapped(data))
+    source.emit("end-of-stream")
+    pipeline.get_bus().timed_pop_filtered(5 * Gst.SECOND, Gst.MessageType.EOS)
+    caps = pipeline.get_by_name("p").get_static_pad("src").get_current_caps().get_structure(0)
+    pipeline.set_state(Gst.State.NULL)
+    return [caps.get_value("width"), caps.get_value("height")]
+
+def on_frame(msg):
+    data = bytes(msg.data)
+    if is_keyframe("h264", data):
+        record = {"frame_seq": msg.frame_seq, "size": size(data)}
+        out.write(json.dumps(record) + "\\n")
+        out.flush()
+
+rclpy.init()
+node = rclpy.create_node("size_watcher")
+qos = profile_for(TopicClass.VIDEO, os.environ["RL_PROFILE"], "/rl/video/frames")
+subscription = node.create_subscription(VideoFrame, "/rl/video/frames", on_frame, qos)
+rclpy.spin(node)
+"""
+
 
 @dataclass
 class OptionStack:
@@ -53,6 +95,7 @@ class OptionStack:
         return self.compose("exec", "-T", "rover", *cmd, timeout=60.0)
 
     def records(self, side: str, name: str) -> list[dict]:
+        """The records in a side's folder, or in the run folder for ``"."``."""
         path = self.run_dir / side / name
         if not path.is_file():
             return []
@@ -69,7 +112,7 @@ class OptionStack:
             if len(found) >= count:
                 return found
             if time.monotonic() >= deadline:
-                logs = self.compose("logs", side).stdout
+                logs = self.compose("logs", *([] if side == "." else [side])).stdout
                 raise AssertionError(
                     f"{len(found)} of {count} records in {name} after {timeout_s:.0f} s:\n"
                     f"{logs[-3000:]}"
@@ -159,3 +202,38 @@ def test_shorter_keyframe_interval_follows_the_bitrate():
             20.0,
         )
         assert all(record["keyframe"] for record in received)
+
+
+def test_picture_size_follows_the_bitrate():
+    settings = {"low_res_kbps": 300, "low_res_width": 320, "low_res_height": 240}
+    with option_stack(settings) as stack:
+        (stack.run_dir / "size_watcher.py").write_text(SIZE_WATCHER, encoding="utf-8")
+        script = f"{stack.env['RL_RUN_DIR']}/size_watcher.py"
+        started = stack.compose(
+            "exec",
+            "-d",
+            "base",
+            "bash",
+            "-c",
+            f"source /opt/rl/env.sh && exec python3 {script} > /proc/1/fd/1 2>&1",
+        )
+        assert started.returncode == 0, started.stderr
+        stack.wait_for(".", "sizes.jsonl", lambda r: True, 1, 60.0)
+
+        for bitrate_kbps, expected in ((800, [640, 480]), (250, [320, 240]), (800, [640, 480])):
+            sent = stack.frames_at(bitrate_kbps)
+            first, last = sent[0]["frame_seq"], sent[-1]["frame_seq"]
+            # At least three keyframes in 40 frames: the tuned interval is 10.
+            keyframes = stack.wait_for(
+                ".", "sizes.jsonl", lambda r, a=first, b=last: a <= r["frame_seq"] <= b, 3, 30.0
+            )
+            assert [k["size"] for k in keyframes] == [expected] * len(keyframes), bitrate_kbps
+            # The receiver keeps decoding through the change.
+            shown = stack.wait_for(
+                "base",
+                "video_rx.jsonl",
+                lambda r, a=first, b=last: r["displayable"] and a <= r["frame_seq"] <= b,
+                30,
+                20.0,
+            )
+            assert shown

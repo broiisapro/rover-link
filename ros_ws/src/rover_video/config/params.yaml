@@ -20,6 +20,14 @@
     # unless low_rate_key_int is below the keyframe interval above.
     low_rate_key_int: 0
     low_rate_kbps: 0
+    # Smaller picture at a low bitrate: while the current target is at or below
+    # low_res_kbps, the picture is scaled down to this size, so each frame needs
+    # fewer packets and is lost less often, at the cost of detail. The full size
+    # returns once the target is more than 10 % above low_res_kbps. Each change
+    # of size starts with a keyframe. Applies to both profiles; 0 turns it off.
+    low_res_kbps: 0
+    low_res_width: 320
+    low_res_height: 240
     # Adaptive frame duplication: while the current target is
     # at or below this many kbit/s, each access unit is published twice, 33 ms
     # apart. 0 disables it, and the node never duplicates on the baseline

@@ -10,9 +10,10 @@ from rover_video.encoder_node import (
     build_video_frame,
     key_int_max_for,
     low_rate_summary,
+    small_picture_summary,
     video_tx_record,
 )
-from rover_video.low_rate import LowRateInterval
+from rover_video.low_rate import LowRateInterval, SmallPicture
 from rover_video.pipeline import AccessUnit
 
 UNIT = AccessUnit(
@@ -281,3 +282,11 @@ def test_low_rate_interval_that_shortens_nothing_is_reported() -> None:
             low_rate_summary(LowRateInterval(key_int, 300), 10)
             == f"no effect, low_rate_key_int {key_int} is not below key_int_max 10"
         )
+
+
+def test_small_picture_is_reported_with_its_size_and_threshold() -> None:
+    assert small_picture_summary(SmallPicture()) == "off"
+    assert (
+        small_picture_summary(SmallPicture(300, 320, 240))
+        == "320x240 while the target is <= 300 kbit/s"
+    )
