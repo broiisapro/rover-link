@@ -300,3 +300,11 @@ def test_mean_error_of_nothing_is_not_zero():
     assert math.isnan(error.teleop_p95_mape_pct) and math.isnan(error.video_stall_mape_pct)
     assert error.video_stall_mae_points == 0
     assert math.isnan(mean_error([]).video_stall_mae_points)
+
+
+@pytest.mark.parametrize(("observed", "scored"), [(0.0, 0), (3e-9, 0), (0.9, 0), (1.3, 1)])
+def test_the_edge_of_a_stall_has_no_relative_error(observed, scored):
+    error = mean_error([(Metrics(100.0, 10.0), Metrics(100.0, observed))])
+    assert error.video_stall_scored == scored
+    assert math.isnan(error.video_stall_mape_pct) is (scored == 0)
+    assert error.video_stall_mae_points == pytest.approx(10.0 - observed)
