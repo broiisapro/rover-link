@@ -134,8 +134,8 @@ outage stays behind the plan by the distance it missed.
 
 - `/sim_node` parameter `tier_hz` (float, 10/5/2 only, others rejected with a
   reason) and `/science_node` parameter `science_rate_kbps` (float, 0 =
-  unlimited) are the governor's levers (K30); the governor already writes both
-  at runtime.
+  unlimited) are the governor's levers; the governor already writes both at
+  runtime, through a parameter client.
 - `estop_events.jsonl` events (`failsafe_engaged`, `failsafe_rearmed`,
   `operator_estop`, `operator_clear`) are the failsafe evidence for the sweep
   metrics and the bypass check.
@@ -149,10 +149,10 @@ outage stays behind the plan by the distance it missed.
 
 ## Deviations from the plan
 
-- PRD §4 names `rover_teleop/receiver_node.py`; the foundation's frozen entry
-  point (and K15's `pub_node` table) calls it `teleop_receiver_node`. Same
-  node, same behaviour.
-- `science_rate_kbps` is a `DOUBLE` (K30), so the literal
+- The plan named this node `rover_teleop/receiver_node.py`; the entry point set
+  up in the foundation, which the rover launch file starts, is
+  `teleop_receiver_node`. Same node, same behaviour.
+- `science_rate_kbps` is declared as a `DOUBLE`, so the literal
   `ros2 param set /science_node science_rate_kbps 64` is rejected
   (`Wrong parameter type, expected 'Type.DOUBLE' got 'Type.INTEGER'`); the
   checkpoint was run as `64.0`.
@@ -167,7 +167,7 @@ outage stays behind the plan by the distance it missed.
 
 - Heartbeat delivery is best-effort depth 1 by design. Under a heavily loaded
   host a delivery gap above 500 ms trips the failsafe (one 730 ms gap observed
-  while six agents and CI shared the machine); it re-arms automatically, and
+  while other builds and CI shared the machine); it re-arms automatically, and
   published sweeps run solo.
 - `estop_events.jsonl` can legitimately be empty on a clean start; consumers
   must not require events, only validate those that exist.
@@ -178,3 +178,20 @@ outage stays behind the plan by the distance it missed.
   or low-battery behaviour; nothing consumes it yet.
 - Video, link-monitor and dashboard nodes are other epics; `sim_node` does not
   depend on them.
+
+## Correction note (24 December 2026)
+
+Where this note differs from the text above, the note is right.
+
+- **The e-stop state is repeated every second.** The table says `heartbeat_node` sends one `EStop` at startup and one per change. Since 20 October it also repeats the current state once a second (`REPUBLISH_HZ`). The baseline profile is volatile, so without the repeat a rover that joins late would never learn that a stop is engaged. `EstopGate` drops the repeats, so they produce no event.
+- **One shutdown guard for every node.** The "Guarded shutdown" entry describes the first version, copied into each node. Since 20 October all nodes call `rover_link_common.lifecycle.try_shutdown`, which treats a context that is already down as success and lets no `RuntimeError` from the shutdown call escape.
+- **New settings**, each with a comment in its package's `config/params.yaml` and read at startup:
+
+  | Node | Setting | Default | What it does |
+  |---|---|---|---|
+  | `heartbeat_node` | `heartbeat_hz` | 10.0 | heartbeats per second, 6 to 50 |
+  | `heartbeat_node` | `heartbeat_burst` | false | sends every heartbeat twice, 5 ms apart; the rover counts it once |
+  | `sim_node` | `cmd_timeout_ms` | 500 | how long a command drives the rover after it was sent; 0 means no limit |
+
+  The two heartbeat options are for lossy links. Neither has been measured on a quiet machine yet, so both are off. The 500 ms failsafe is not a setting.
+- **Every heartbeat carries the operator's e-stop state** (`estop_engaged`), as described above under "The operator's stop travels twice".
