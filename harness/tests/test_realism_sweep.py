@@ -1,0 +1,423 @@
+"""The runner for trace and scenario cells, with a fake stack and fake players."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+from rover_link_harness.impair.netem import (
+    BURST_BYTES,
+    DELAY_LINE_PKTS,
+    queue_bytes,
+    readback_matches,
+)
+from rover_link_harness.realism import sweep as realism
+from rover_link_harness.realism.scenario import SCENARIO_DIR, load_scenario
+from rover_link_harness.schemas import ConditionJson
+from rover_link_harness.traces import fetch
+from rover_link_harness.traces.manifest import REPO_ROOT
+from rover_link_harness.traces.schedule import read_schedule
+from test_sweep import ContextFactory
+
+MATRIX = {
+    "kind": "realism",
+    "duration_s": 20,
+    "profiles": ["tuned"],
+    "traces": [{"id": "raca-car-1", "offset_s": 100}],
+}
+
+
+@pytest.fixture(scope="session")
+def data_dir(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("traces")
+    assert fetch.main(offline=True, data_dir=folder) == 0
+    return folder
+
+
+class FakePlayers:
+    """The players of one stack, and everything else the runner asks Docker for."""
+
+    def __init__(self, factory: ContextFactory) -> None:
+        self.factory, self.clock = factory, factory.clock
+        self.inner = factory.runner
+        self.overlays: list[list[str]] = []
+        self.folders: list[Path] = []
+        self.seen_in_runs: list[str] = []
+        self.up = False
+        self.ready_after_s = 1.0
+        self.release_ms = 20
+        self.rate_error = self.queue_error = 0
+        self.change_log = lambda side, lines: lines
+        self.started_ns = 0
+        self.released_ns: list[int] = []
+        self.stopped_ns: list[int] = []
+
+    def done(self, cmd, stdout="", code=0, stderr=""):
+        return subprocess.CompletedProcess(cmd, code, stdout=stdout, stderr=stderr)
+
+    def start(self) -> dict | None:
+        path = self.folders[-1] / "start.json"
+        return json.loads(path.read_text()) if path.is_file() else None
+
+    def __call__(self, cmd, env=None):
+        cmd = list(cmd)
+        if cmd[:2] != ["docker", "compose"]:
+            return self.inner(cmd, env)
+        files = []
+        while cmd[4] == "-f":
+            files.append(Path(cmd[5]).name)
+            del cmd[4:6]
+        self.overlays.append(files[1:])
+        args = cmd[4:]
+        assert env["RL_SCHEDULE_DIR"], "compose refuses every command without it"
+        if args[:2] == ["up", "-d"]:
+            self.up = True
+            self.folders.append(Path(env["RL_SCHEDULE_DIR"]))
+            assert [path.name for path in self.folders[-1].iterdir()] == ["schedule.jsonl"]
+        if self.up:
+            runs = self.factory.repo / "runs"
+            self.seen_in_runs += [str(p) for p in runs.rglob("*") if "schedule" in p.name]
+        if args[0] == "down":
+            self.up = False
+        if args[:2] == ["stop", "impair-rover"]:
+            assert args[2:] == ["impair-base"]
+            self.stopped_ns.append(self.clock.now)
+            self.write_logs()
+            return self.done(cmd)
+        if args[0] == "logs":
+            return self.done(cmd, stdout="rl-trace-player: bad schedule\n")
+        if args[:5] == ["exec", "-d", "-T", "base", "bash"]:
+            t_zero_ns, out = int(args[-2]), args[-1]
+            compile(args[-3], "release", "exec")
+            released = t_zero_ns + self.release_ms * 1_000_000
+            path = self.factory.repo / out.removeprefix("/")
+            line = {"t_zero_ns": t_zero_ns, "asked_ns": t_zero_ns, "done_ns": released, "ok": True}
+            path.write_text(json.dumps(line))
+            self.released_ns.append(released)
+            return self.done(cmd)
+        if args[:2] == ["exec", "-T"] and args[3:5] == ["ros2", "param"]:
+            path = self.factory.repo / env["RL_PARAMS_OVERRIDE"].removeprefix("/")
+            tree = yaml.safe_load(path.read_text())["driver_node"]
+            return self.done(cmd, stdout=yaml.safe_dump({"/driver_node": tree}))
+        if args[:2] == ["exec", "-T"] and args[3] == "getent":
+            return self.done(cmd, stdout=f"172.24.0.2 {args[5]}\n")
+        if args[:2] == ["exec", "-T"] and args[3] == "ip":
+            return self.done(cmd, stdout="172.24.0.2 dev eth1 src 172.24.0.3\n")
+        if args[:2] == ["exec", "-T"] and args[3] == "tc":
+            if args[3:] == ["tc", "class", "show", "dev", "eth1"]:
+                return self.done(cmd, stdout=self.link()[1])
+            assert args[3:] == ["tc", "-j", "qdisc", "show", "dev", "eth1"]
+            return self.done(cmd, stdout=json.dumps(self.link()[0]))
+        return self.inner([*cmd[:4], "-f", "compose.yaml", *args], env)
+
+    def link(self) -> tuple[list, str]:
+        """What tc shows: the qdiscs, and the classes as text."""
+        nothing = [{"kind": "noqueue"}], ""
+        start = self.start()
+        if start is None:
+            return nothing
+        self.started_ns = self.started_ns or self.clock.now
+        if self.clock.now < self.started_ns + self.ready_after_s * 1e9:
+            return nothing
+        step = read_schedule(self.folders[-1] / "schedule.jsonl")[0]
+        netem = {
+            "limit": 10_000,
+            "delay": {"delay": step.delay_ms / 1000, "jitter": 0},
+            "loss-random": {"loss": step.loss_pct / 100},
+        }
+        rate = f"{step.rate_kbit + self.rate_error}Kbit"
+        queue = {"limit": queue_bytes(step.rate_kbit) + self.queue_error}
+        return (
+            [
+                {"kind": "netem", "root": True, "options": netem},
+                {"kind": "htb", "options": {}},
+                {"kind": "bfifo", "options": queue},
+            ],
+            "class netem 1:1 parent 1: leaf 10: \n"
+            f"class htb 10:1 root prio 0 rate {rate} ceil {rate}\n",
+        )
+
+    def write_logs(self) -> None:
+        steps = read_schedule(self.folders[-1] / "schedule.jsonl")
+        zero_ns = self.start()["t_zero_ns"]
+        for side in ("rover", "base"):
+            lines = [
+                {"step": n, "due_ns": zero_ns + step.t_ms * 1_000_000}
+                for n, step in enumerate(steps)
+            ]
+            lines.append({"summary": True, "steps_applied": len(steps), "failed": 0})
+            lines = self.change_log(side, lines)
+            text = "".join(json.dumps(line) + "\n" for line in lines)
+            (self.folders[-1] / f"player_log_{side}.jsonl").write_text(text)
+        self.started_ns = 0
+
+
+@pytest.fixture
+def rig(tmp_path, data_dir):
+    factory = ContextFactory(tmp_path)
+    (factory.repo / "docker" / "compose.trace.yaml").write_text("services: {}\n")
+    players = FakePlayers(factory)
+
+    def run(matrix=None, **options):
+        path = tmp_path / "realism.yaml"
+        path.write_text(yaml.safe_dump(MATRIX | (matrix or {})))
+        return realism.main(
+            action="sweep",
+            matrix=str(path),
+            out=options.pop("out", str(factory.out_root)),
+            run=players,
+            repo_root=factory.repo,
+            env=factory.compose.env,
+            clock=factory.clock,
+            collector_factory=factory.collector_factory,
+            git_sha="deadbeef",
+            image_id="sha256:image",
+            data_dir=data_dir,
+            **options,
+        )
+
+    run.players, run.factory = players, factory
+    return run
+
+
+def condition(folder: Path) -> ConditionJson:
+    return ConditionJson.model_validate_json((folder / "condition.json").read_bytes())
+
+
+def test_a_trace_cell_is_measured_like_a_static_one(rig, capsys):
+    assert rig() == 0
+    assert "SWEEP COMPLETE: 1/1 cells" in capsys.readouterr().out
+
+    cell = rig.factory.out_root / "raca-car-1" / "tuned" / "rep01"
+    measured = condition(cell)
+    assert (measured.backend, measured.profile) == ("trace-player", "tuned")
+    assert measured.t_end_ns - measured.t_warm_ns == 20 * 10**9
+    # Step 0 is when measuring starts, and the players stay until it is over.
+    log = [json.loads(line) for line in (cell / "rover/player_log.jsonl").read_text().splitlines()]
+    assert log[0]["due_ns"] == measured.t_warm_ns
+    assert rig.players.stopped_ns[0] >= measured.t_end_ns + 2 * 10**9
+    assert (cell / "done.marker").is_file()
+
+    steps = read_schedule(cell / "schedule.jsonl")
+    assert len(steps) == 20
+    assert measured.params.rate_kbit == steps[0].rate_kbit
+    assert measured.params.loss_pct == steps[0].loss_pct
+    source = json.loads((cell / "realism.json").read_text())
+    assert (source["kind"], source["trace_id"], source["mobility_mode"], source["offset_s"]) == (
+        "trace",
+        "raca-car-1",
+        "car",
+        100,
+    )
+
+
+def test_offset_and_scaling_reach_the_schedule(rig):
+    cell = rig.factory.out_root / "raca-car-1" / "tuned" / "rep01"
+
+    def played(offset_s, **scaling):
+        ids.append(len(ids))
+        assert (
+            rig({"traces": [{"id": "raca-car-1", "offset_s": offset_s}], "schedule": scaling}) == 0
+        )
+        return read_schedule(cell / "schedule.jsonl")
+
+    ids: list[int] = []
+    rig.factory.clock.run_id = lambda: f"run-{len(ids)}"
+    early, late = played(100), played(105)
+    assert [step.rate_kbit for step in late[:15]] == [step.rate_kbit for step in early[5:]]
+    assert early != late
+    assert {step.delay_ms for step in played(100, delay_ms=30)} == {30}
+
+
+def test_the_schedule_is_never_where_the_nodes_can_read_it(rig):
+    assert rig({"scenarios": ["crater_descent"]}) == 0
+    schedules = rig.factory.repo / "schedules"
+    assert len(rig.players.folders) == 2
+    assert all(schedules in folder.parents for folder in rig.players.folders)
+    assert rig.players.seen_in_runs == []
+    assert not any(path.is_file() for path in schedules.rglob("*")), "moved, not copied"
+    assert not list((rig.factory.repo / "runs").rglob("schedule*"))
+
+
+@pytest.mark.parametrize("folder", ["runs", "runs/results", "configs/results"])
+def test_results_the_nodes_could_read_are_refused(rig, folder):
+    with pytest.raises(ValueError, match="rover and base can read"):
+        rig(out=str(rig.factory.repo / folder))
+    assert rig.players.folders == []
+
+
+def test_a_scenario_starts_its_drive_with_the_schedule(rig):
+    matrix = {"traces": [], "scenarios": ["crater_descent"]}
+    assert rig(matrix) == 0
+    cell = rig.factory.out_root / "crater_descent" / "tuned" / "rep01"
+    measured = condition(cell)
+    # The seed of the stack is 7, and the plan has to be made with the same one.
+    scenario = load_scenario(SCENARIO_DIR / "crater_descent.yaml")
+    assert measured.seed == 7
+    assert measured.t_end_ns - measured.t_warm_ns == int(scenario.duration_s(7) * 1e9)
+    assert measured.params_override == {
+        "driver_node": {"teleop_profile": "crater_descent", "hold_drive": True}
+    }
+    assert rig.players.released_ns == [measured.t_warm_ns + 20_000_000]
+    assert (cell / "drive_release.json").is_file()
+
+
+def test_a_trace_cell_keeps_the_usual_drive(rig):
+    assert rig() == 0
+    assert rig.players.released_ns == []
+    cell = rig.factory.out_root / "raca-car-1" / "tuned" / "rep01"
+    assert condition(cell).params_override is None
+
+
+@pytest.mark.parametrize("release_ms", [-5, 251])
+def test_a_drive_that_starts_at_the_wrong_time_fails_the_cell(rig, capsys, release_ms):
+    rig.players.release_ms = release_ms
+    assert rig({"traces": [], "scenarios": ["crater_descent"]}) == 1
+    assert "the drive did not start with the schedule" in capsys.readouterr().err
+
+
+def drop_last_step(side, lines):
+    return [*lines[:-2], {**lines[-1], "steps_applied": len(lines) - 2}]
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda side, lines: lines[:-1] if side == "base" else lines, "of base did not finish"),
+        (
+            lambda side, lines: drop_last_step(side, lines) if side == "rover" else lines,
+            "of rover applied 19 of 20 steps",
+        ),
+        (lambda side, lines: [*lines[:-1], {**lines[-1], "failed": 1}], "1 failed"),
+        (lambda side, lines: [{**lines[0], "due_ns": 5}, *lines[1:]], "another time"),
+        (lambda side, lines: [], "did not finish"),
+    ],
+)
+def test_a_player_that_failed_fails_the_cell(rig, capsys, change, message):
+    rig.players.change_log = change
+    assert rig() == 1
+    captured = capsys.readouterr()
+    assert message in captured.err
+    assert "SWEEP COMPLETE: 0/1 cells" in captured.out
+    cell = rig.factory.out_root / "raca-car-1" / "tuned" / "rep01"
+    assert not (cell / "done.marker").exists()
+    # What the player wrote is what explains the failure.
+    assert (cell / "rover" / "player_log.jsonl").is_file()
+
+
+def test_a_late_player_is_kept_and_marked(rig):
+    """Lateness is for the gate to judge; the cell was measured."""
+    rig.players.change_log = lambda side, lines: [*lines[:-1], {**lines[-1], "player_ok": False}]
+    assert rig() == 0
+
+
+def test_a_player_that_never_starts_fails_the_cell(rig, capsys):
+    rig.players.ready_after_s = 60
+    assert rig() == 1
+    assert "did not set step 0: rl-trace-player: bad schedule" in capsys.readouterr().err
+    assert not rig.players.up
+
+
+@pytest.mark.parametrize("wrong", ["rate_error", "queue_error"])
+def test_a_link_with_another_rate_or_queue_fails_the_cell(rig, capsys, wrong):
+    setattr(rig.players, wrong, 100)
+    assert rig() == 1
+    assert "did not set step 0" in capsys.readouterr().err
+
+
+def test_the_readback_in_the_results_passes_the_analysis(rig):
+    """The analysis compares it again, with the code for fixed conditions."""
+    assert rig() == 0
+    measured = condition(rig.factory.out_root / "raca-car-1" / "tuned" / "rep01")
+    for shown in (measured.readback["rover"], measured.readback["base"]):
+        assert readback_matches(measured.params, shown)
+        assert shown["queue_bytes"] == queue_bytes(measured.params.rate_kbit)
+
+
+def test_the_player_and_fixed_conditions_have_the_same_queue():
+    source = REPO_ROOT / "docker" / "trace_player" / "rl_trace_player.py"
+    spec = importlib.util.spec_from_file_location("rl_trace_player_for_sweeps", source)
+    player = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(player)
+    assert player.BURST_BYTES == BURST_BYTES
+    assert player.DELAY_LINE_PKTS == DELAY_LINE_PKTS
+    for rate in [*range(1, 5000, 13), 1200, 1201, 50_000]:
+        assert player.queue_bytes(rate) == queue_bytes(rate)
+
+
+def test_every_command_has_the_overlay_and_extra_files_follow(rig):
+    (rig.factory.repo / "docker" / "more.yaml").write_text("services: {}\n")
+    assert rig(compose_files=["docker/more.yaml"]) == 0
+    assert {tuple(files) for files in rig.players.overlays} == {("compose.trace.yaml", "more.yaml")}
+
+
+def test_order_and_count(rig, capsys):
+    matrix = {"profiles": ["baseline", "tuned"], "traces": ["raca-car-1", "synthetic-outages"]}
+    assert rig(matrix, reps=2) == 0
+    done = [line for line in capsys.readouterr().out.splitlines() if line.startswith("DONE")]
+    assert len(done) == 8
+    assert done[0] == "DONE: raca-car-1 baseline rep01"
+    assert done[-1] == "DONE: synthetic-outages tuned rep02"
+
+
+def test_resume_skips_only_what_was_measured_the_same_way(rig, capsys):
+    def again(matrix=None):
+        capsys.readouterr()
+        assert rig(matrix, resume=True) == 0
+        return capsys.readouterr().out
+
+    # Each sweep starts a second later, so it has a run folder of its own.
+    ids = iter(range(100))
+    rig.factory.clock.run_id = lambda: f"run-{next(ids)}"
+    assert rig() == 0
+    assert "SKIP (done): raca-car-1 tuned rep01" in again()
+    assert "different settings" in again({"schedule": {"max_kbit": 3000}})
+    assert "REDO" in again()
+    cell = rig.factory.out_root / "raca-car-1" / "tuned" / "rep01"
+    first, *others = (cell / "schedule.jsonl").read_text().splitlines()
+    (cell / "schedule.jsonl").write_text("\n".join([first, *reversed(others)]))
+    assert "another schedule" in again()
+    (cell / "base" / "player_log.jsonl").unlink()
+    assert "the player's files are missing" in again()
+    (cell / "schedule.jsonl").write_text("{")
+    assert "missing or damaged" in again()
+    assert "SKIP (done)" in again()
+
+
+@pytest.mark.parametrize(
+    ("matrix", "message"),
+    [
+        ({"traces": []}, "traces, scenarios or both"),
+        ({"traces": ["raca-car-1", "raca-car-1"]}, "listed twice"),
+        ({"profiles": ["tuned", "tuned"]}, "listed twice"),
+        ({"profiles": []}, "profiles"),
+        ({"conditions": []}, "conditions"),
+        ({"schedule": {"speed": 1}}, "speed"),
+        ({"schedule": {"min_kbit": 5000}}, "min_kbit"),
+        ({"scenarios": ["nowhere"]}, "unknown scenario 'nowhere'"),
+        ({"kind": "static"}, "realism"),
+    ],
+)
+def test_a_matrix_that_makes_no_sense_starts_nothing(rig, matrix, message):
+    with pytest.raises(ValueError, match=message):
+        rig(matrix)
+    assert rig.players.folders == []
+
+
+def test_an_unknown_or_missing_trace_starts_nothing(rig):
+    with pytest.raises(KeyError, match="no trace 'nothing'"):
+        rig({"traces": ["nothing"]})
+    with pytest.raises(FileNotFoundError, match="traces fetch"):
+        rig({"traces": ["raca-car-1", "att-lte-driving-down"]})
+    assert rig.players.folders == []
+
+
+def test_only_sweeps_and_whole_repetitions(rig):
+    with pytest.raises(ValueError, match="reps"):
+        rig(reps=-1)
+    with pytest.raises(ValueError, match="can only be swept"):
+        realism.main(action="run-condition", matrix="m", out="o")
