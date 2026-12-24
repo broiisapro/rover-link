@@ -71,6 +71,25 @@ def test_pipeline_description_h264_matches_spec() -> None:
     assert ("timeoverlay" in description) == timeoverlay_available()
 
 
+def test_pipeline_description_changes_only_with_intra_refresh_on() -> None:
+    normal = build_pipeline_description("h264", 500, key_int_max=10, overlay=False)
+    assert normal == (
+        "videotestsrc pattern=smpte is-live=true horizontal-speed=16 ! "
+        "video/x-raw,width=640,height=480,framerate=15/1 ! videoconvert ! "
+        "x264enc name=enc tune=zerolatency speed-preset=ultrafast "
+        "key-int-max=10 bitrate=500 vbv-buf-capacity=500 ! "
+        "video/x-h264,stream-format=byte-stream,alignment=au ! "
+        "appsink name=sink emit-signals=true sync=false max-buffers=100 drop=false"
+    )
+    refreshing = build_pipeline_description(
+        "h264", 500, key_int_max=10, overlay=False, intra_refresh=True
+    )
+    added = 'intra-refresh=true option-string="fast-pskip=0" '
+    assert refreshing.replace(added, "") == normal != refreshing
+    with pytest.raises(ValueError, match="needs h264"):
+        build_pipeline_description("h265", 500, intra_refresh=True)
+
+
 def test_production_source_is_moving_smpte() -> None:
     """The locked source is the scrolling SMPTE pattern at 16 px per frame."""
     assert DEFAULT_PATTERN == "smpte"

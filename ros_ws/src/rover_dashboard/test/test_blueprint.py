@@ -16,7 +16,7 @@ EXPECTED_NAMES = [
     "Class rates",
     "Video bitrate",
     "Decoded video",
-    "Stall and e-stop",
+    "States and modes",
 ]
 
 
@@ -35,10 +35,26 @@ def test_views_cover_the_six_panels() -> None:
     assert [str(view.name) for view in views] == EXPECTED_NAMES
 
 
-def test_trajectory_view_pins_trajectory_and_pose() -> None:
+def test_trajectory_view_pins_its_entities() -> None:
     view = dashboard_blueprint.grid().contents[0]
 
-    assert list(view.contents) == ["/rover/trajectory", "/rover/pose"]
+    assert list(view.contents) == [
+        "/rover/trajectory",
+        "/rover/pose",
+        "/rover/breadcrumbs",
+        "/rover/nav_goal",
+    ]
+
+
+def test_text_view_shows_every_state_that_changes() -> None:
+    view = dashboard_blueprint.grid().contents[5]
+
+    assert list(view.contents) == [
+        "/video/stall",
+        "/rover/estop_state",
+        "/video/mode",
+        "/rover/mode",
+    ]
 
 
 def test_blueprint_wraps_the_grid() -> None:

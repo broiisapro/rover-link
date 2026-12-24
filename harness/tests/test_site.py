@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -274,6 +275,38 @@ def test_cli_prints_the_site_summary(
     assert "SITE: " in captured.out
     assert f"viewer {site.sdk_version()}" in captured.out
     assert "repo broiisapro/rover-link" in captured.out
+
+
+def edited_copy(published: Path, out: Path, **changes: object) -> Path:
+    """Copy a published folder with some meta.json keys changed (None removes one)."""
+    shutil.copytree(published, out)
+    meta = json.loads((out / "meta.json").read_text()) | changes
+    kept = {key: value for key, value in meta.items() if value is not None}
+    (out / "meta.json").write_text(json.dumps(kept))
+    return out
+
+
+def test_cli_run_count_comes_from_meta(
+    published: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copy = edited_copy(published, tmp_path / "published", run_count=34)
+
+    code = site.main([str(copy), "--out", str(tmp_path / "_site"), "--base-url", BASE_URL])
+
+    assert code == 0
+    assert "(34 runs, " in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("key", ["run_count", "reps"])
+def test_page_needs_the_counts_from_meta(
+    published: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str
+) -> None:
+    copy = edited_copy(published, tmp_path / "published", **{key: None})
+
+    code = site.main([str(copy), "--out", str(tmp_path / "_site"), "--base-url", BASE_URL])
+
+    assert code == 1
+    assert f"meta.json has no {key}" in capsys.readouterr().err
 
 
 def test_workflow_is_manual_and_deploys_pages() -> None:

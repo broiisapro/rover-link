@@ -18,6 +18,7 @@ from rover_link_harness.sweep import (
     CellContext,
     CellSpec,
     HostStatsCollector,
+    QuietWait,
     bag_regex,
     expand_cells,
     load_matrix,
@@ -476,6 +477,45 @@ def test_resume_skips_done_cells(tmp_path):
     assert done == 4
     assert factory.backend.applied == []
     assert not factory.collectors
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("image_id", "sha256:rebuilt", "another image"),
+        ("git_sha", "f00d", "another commit"),
+        ("seed", 8, "another seed"),
+        ("warmup_s", 9.0, "different settings"),
+        ("duration_s", 9.0, "different settings"),
+    ],
+)
+def test_resume_never_mixes_two_versions(tmp_path, capsys, field, value, reason):
+    """Else a rebuild with a changed default leaves old and new cells in one table."""
+    factory = ContextFactory(tmp_path)
+    ctx = factory.context()
+    cell = expand_cells(load_matrix(QUICK), reps=1)[0]
+    finish_cell(ctx, cell)
+    ctx.run_id = "second-run"
+    setattr(ctx, field, value)
+    assert run_cells(ctx, [cell], resume=True) == 1
+    assert f"it was measured with {reason}" in capsys.readouterr().out
+    assert run_cells(ctx, [cell], resume=True) == 1
+    assert "SKIP (done)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("waits", [True, False])
+def test_resume_repairs_contended_cells_when_it_waits_for_quiet(tmp_path, capsys, waits):
+    factory = ContextFactory(tmp_path)
+    ctx = factory.context()
+    cell = expand_cells(load_matrix(QUICK), reps=1)[0]
+    stats_path = finish_cell(ctx, cell) / "host_stats.json"
+    stats = json.loads(stats_path.read_text())
+    stats_path.write_text(json.dumps(stats | {"load_avg_max": 9.0}))
+    ctx.run_id = "second-run"
+    # Without the wait it would only measure the same busy machine again.
+    ctx.quiet = QuietWait(max_load=5.0, max_wait_s=0.0) if waits else None
+    assert run_cells(ctx, [cell], resume=True) == 1
+    assert ("the machine was busy" in capsys.readouterr().out) == waits
 
 
 def test_failing_cell_is_recorded_and_sweep_continues(tmp_path, capsys):
