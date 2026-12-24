@@ -45,7 +45,7 @@ uv run rover-link gate results/weekly/results/regression --gates configs/gates/r
 - `tc netem` works on `ubuntu-24.04-arm` without loading a module. All stack tests run there.
 - The Docker version there is older than 28.1, so network interfaces cannot be given fixed names. The harness finds a radio by its address.
 - The smoke job with all stack tests and three conditions took 16 min 13 s. The weekly run took 30 min 36 s.
-- Video on the slow link (800 kbit/s) varies a lot between runs with the same code. Over 34 runs the share of time without a fresh picture was 25 to 48 %, and two further runs had 57 and 59 %. The limit is 50 %, so a single measurement would fail now and then for no reason. The delay of driving commands is steady: about 102 ms on the tuned profile at 20 % loss in both weekly runs, against 2.1 and 4.2 s with the stock settings.
+- Video on the slow link (800 kbit/s) varies a lot between runs with the same code. Over 33 runs the share of time without a fresh picture was 25 to 48 %, and two further runs had 57 and 59 %. The limit is 50 %, so a single measurement would fail now and then for no reason. The delay of driving commands is steady: about 102 ms on the tuned profile at 20 % loss in both weekly runs, against 2.1 and 4.2 s with the stock settings.
 
 ## Interfaces for future epics
 
