@@ -170,6 +170,53 @@ def test_check_publication_refuses_a_meta_file_without_a_count(key: str) -> None
     assert problems == [f"meta.json has no {key}"]
 
 
+def variant_rows(matrix, *, reps: int = 3, contended: bool = False) -> list[dict]:
+    """Rows of a variant of the tuned profile that ran on one matrix condition."""
+    return [
+        {
+            "condition_id": matrix.conditions[0].id,
+            "profile": "tuned:no-fec",
+            "rep": rep,
+            "contended": contended,
+        }
+        for rep in range(1, reps + 1)
+    ]
+
+
+def test_check_publication_accepts_variants_of_a_matrix_profile() -> None:
+    matrix = load_matrix(QUICK_MATRIX)
+    rows = matrix_rows(matrix) + variant_rows(matrix)
+
+    problems = publish.check_publication(rows, full_meta(matrix) | {"run_count": len(rows)}, matrix)
+
+    assert problems == []
+
+
+def test_check_publication_holds_variants_to_the_same_rules() -> None:
+    matrix = load_matrix(QUICK_MATRIX)
+    rows = matrix_rows(matrix) + variant_rows(matrix, reps=2, contended=True)
+
+    problems = publish.check_publication(rows, full_meta(matrix) | {"run_count": len(rows)}, matrix)
+
+    assert len(problems) == 2
+    assert "2 contended cells" in problems[0]
+    assert "c00_clean_d50/tuned:no-fec=2" in problems[1]
+
+
+def test_a_variant_does_not_stand_in_for_a_missing_tuned_cell() -> None:
+    matrix = load_matrix(QUICK_MATRIX)
+    first = matrix.conditions[0].id
+    rows = [
+        row
+        for row in matrix_rows(matrix)
+        if (row["condition_id"], row["profile"]) != (first, "tuned")
+    ] + variant_rows(matrix)
+
+    problems = publish.check_publication(rows, full_meta(matrix), matrix)
+
+    assert problems == [f"1 matrix cells are missing: {first}/tuned"]
+
+
 def test_allow_partial_skips_every_check() -> None:
     matrix = load_matrix(FULL_MATRIX)
     rows = matrix_rows(matrix, reps=1, contended=4)

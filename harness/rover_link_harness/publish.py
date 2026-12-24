@@ -13,6 +13,8 @@ resume line: any row marked ``contended``, a sweep that does not cover the
 whole matrix in ``configs/sweeps/full.yaml`` (same conditions, profiles and
 repetitions for every cell), fewer than ``MIN_REPS`` repetitions per cell, or
 run counts in ``meta.json`` that are missing or disagree with ``summary.csv``.
+Variants of a matrix profile (``tuned:<name>``) may be in the set and follow the
+same rules, but the resume line and both tables show only the stock profiles.
 ``--allow-partial`` publishes anyway; it exists for tests and for a clearly
 labelled work-in-progress set.
 
@@ -98,6 +100,11 @@ def _label(row: dict) -> str:
     return f"{row.get('condition_id')}/{row.get('profile')}#{row.get('rep')}"
 
 
+def base_profile(profile: str) -> str:
+    """The profile a variant such as ``tuned:<name>`` is derived from."""
+    return profile.split(":", 1)[0]
+
+
 def check_publication(
     rows: list[dict],
     meta: dict[str, Any],
@@ -123,7 +130,7 @@ def check_publication(
     }
     counts = Counter((str(row.get("condition_id")), str(row.get("profile"))) for row in rows)
     missing = sorted(expected - set(counts))
-    extra = sorted(set(counts) - expected)
+    extra = sorted(cell for cell in counts if (cell[0], base_profile(cell[1])) not in expected)
     if missing:
         problems.append(
             f"{len(missing)} matrix cells are missing: "
