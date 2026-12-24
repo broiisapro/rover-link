@@ -51,7 +51,7 @@ The rover and base must not be able to read what is about to happen to their lin
 
 ### A cell
 
-A matrix with `kind: realism` runs each trace and scenario with the same code as a fixed condition, so warm-up, recording and stored files are the same. Step 0 is in place during the warm-up. In a scenario the drive starts when measuring starts. A step that wasn't applied, or a drive that started more than 250 ms off, fails the cell. A late player doesn't fail it, but its log says so, and a gate judges that. A cell counts as finished only when its schedule is stored with it.
+A matrix with `kind: realism` runs each trace and scenario with the same code as a fixed condition, so warm-up, recording and stored files are the same. Step 0 is in place during the warm-up. In a scenario the drive starts when measuring starts, and with both profiles the link monitors take the signal strength they report from the channel model ([Epic 12](epic-12-traces-and-channel-models.md), limits). A step that wasn't applied, or a drive that started more than 250 ms off, fails the cell. A late player doesn't fail it, but its log says so, and a gate judges that. A cell counts as finished only when its schedule is stored with it.
 
 A trace that begins inside an outage is refused, because the link would be dead during the whole warm-up. Two of the twelve do, so they start 1 s and 3 s later.
 

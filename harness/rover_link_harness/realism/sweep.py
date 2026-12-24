@@ -77,6 +77,7 @@ START_FILE = "start.json"
 SOURCE_FILE = "realism.json"
 PLAYER_LOG = "player_log.jsonl"
 PLAN_FILE = "realism_plan.json"
+MONITORS = ("link_monitor_rover", "link_monitor_base")
 RELEASE_FILE = "drive_release.json"
 PLAYERS = tuple(f"impair-{side}" for side in SIDES)
 
@@ -179,6 +180,8 @@ class Subject:
     duration_s: float
     source: dict[str, Any]
     drive: str | None = None
+    # Settings of the link monitors, which come with a drive.
+    signal: dict[str, str | float] = dataclasses.field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -267,7 +270,8 @@ def _scenario(name: str, seed: int) -> Subject:
         "seed": seed,
     }
     steps = tuple(scenario_schedule(scenario, seed))
-    return Subject(scenario.name, steps, scenario.duration_s(seed), source, scenario.drive)
+    signal = scenario.channel.signal_settings()
+    return Subject(scenario.name, steps, scenario.duration_s(seed), source, scenario.drive, signal)
 
 
 def subjects(matrix: RealismMatrix, seed: int, data_dir: Path | str = DATA_DIR) -> list[Subject]:
@@ -311,13 +315,16 @@ def first_step(steps: Sequence[Step]) -> ConditionParams:
 
 
 def cell_spec(subject: Subject, profile: str, rep: int) -> CellSpec:
-    held = {"driver_node": {"teleop_profile": subject.drive, "hold_drive": True}}
+    settings = None
+    if subject.drive:
+        settings = {"driver_node": {"teleop_profile": subject.drive, "hold_drive": True}}
+        settings |= {node: dict(subject.signal) for node in MONITORS}
     return CellSpec(
         condition_id=subject.name,
         profile=profile,
         rep=rep,
         params=first_step(subject.steps),
-        params_override=held if subject.drive else None,
+        params_override=settings,
     )
 
 
@@ -338,7 +345,6 @@ class TracePlayers:
         folder: Path,
         steps: int,
         warmup_s: float,
-        run_dir: Path,
         drive: bool,
     ) -> None:
         self._compose = compose
@@ -346,7 +352,7 @@ class TracePlayers:
         self._folder = folder
         self._steps = steps
         self._warmup_ns = int(warmup_s * 1e9)
-        self._run_dir = run_dir
+        self._release_path = Path()
         self._drive = drive
         self._t_zero_ns = 0
 
@@ -388,7 +394,13 @@ class TracePlayers:
             self._clock.sleep(POLL_S)
 
     def _release_drive(self) -> None:
-        out = f"{self._compose.env['RL_RUN_DIR']}/{RELEASE_FILE}"
+        # The sweep names the run folder, and only the containers were told how.
+        asked = self._compose.exec_in("base", ["printenv", "RL_RUN_DIR"])
+        run_dir = asked.stdout.strip()
+        if asked.returncode != 0 or not run_dir.startswith("/runs/"):
+            raise ImpairError(f"the base has no usable run folder: {run_dir or 'none'}")
+        out = f"{run_dir}/{RELEASE_FILE}"
+        self._release_path = self._compose.repo_root / out.removeprefix("/")
         script = 'source /opt/rl/env.sh && exec python3 -c "$0" "$@"'
         command = ["bash", "-c", script, RELEASE_DRIVE, str(self._t_zero_ns), out]
         result = self._compose.compose_output("exec", "-d", "-T", "base", *command)
@@ -422,7 +434,7 @@ class TracePlayers:
 
     def _check_release(self) -> None:
         try:
-            release = json.loads((self._run_dir / RELEASE_FILE).read_text(encoding="utf-8"))
+            release = json.loads(self._release_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise ImpairError(f"the drive was not started: {exc}") from exc
         late_ns = release["done_ns"] - self._t_zero_ns
@@ -468,16 +480,13 @@ def run_cell(base: CellContext, spec: CellSpec, subject: Subject) -> tuple[bool,
     folder = base.compose.repo_root / "schedules" / base.run_id / "--".join(spec.relpath().parts)
     folder.mkdir(parents=True)
     write_schedule(subject.steps, folder / SCHEDULE_FILE)
-    run_dir = base.runs_root / base.run_id / spec.relpath()
     base.compose.env[SCHEDULE_ENV] = str(folder)
-    base.compose.env["RL_RUN_DIR"] = f"/runs/{base.run_id}/{spec.relpath().as_posix()}"
     players = TracePlayers(
         base.compose,
         base.clock,
         folder=folder,
         steps=len(subject.steps),
         warmup_s=base.warmup_s,
-        run_dir=run_dir,
         drive=subject.drive is not None,
     )
     ctx = dataclasses.replace(base, backend=players, backend_factory=None)
