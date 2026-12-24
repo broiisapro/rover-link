@@ -23,6 +23,10 @@ classes:
   telemetry:
     reserve_kbps: 15.0
     max_kbps: 100.0
+  # Small pictures for a second radio. Nothing is set aside for them here.
+  video_thumb:
+    reserve_kbps: 0.0
+    max_kbps: 60.0
   science:
     reserve_kbps: 275.0
     max_kbps: 600.0
@@ -75,6 +79,9 @@ capacity:
   decrease_factor: 0.8
   loss_threshold_pct: 5.0
   rtt_inflation_ratio: 1.5
+  # The RTT must also rise by this much. Without an impairment the RTT is a few
+  # milliseconds, and on a busy machine scheduling alone moves it by half.
+  rtt_inflation_min_ms: 20.0
   rtt_window_s: 10.0
   delivered_window_s: 5.0
   staleness_s: 2.0
