@@ -22,12 +22,32 @@ Rover Link is a ROS 2 Jazzy communications layer for a planetary-style rover on 
 | teleop | `/rl/teleop/cmd` | best_effort, keep_last 1 | interactive_high | drop | UDP |
 | telemetry | `/rl/rover/state` | best_effort, keep_last 1 | data_high | drop | UDP |
 | science | `/rl/science/sample` | reliable, keep_last 10 | data | block | TCP |
-| video | `/rl/video/frames` | best_effort, keep_last 2 | data_low | drop | UDP |
-| link | probes, echoes, quality, receiver reports, local control topics | best_effort, keep_last 5 | interactive_low | drop | UDP |
+| video_thumb | `/rl/video/thumb_stream` | best_effort, keep_last 1 | data | drop | UDP |
+| video | `/rl/video/frames`, `/rl/video/shard` | best_effort, keep_last 2 | data_low | drop | UDP |
+| link | probes, echoes, quality, receiver reports, radio health, video mode, local control topics | best_effort, keep_last 5 | interactive_low | drop | UDP |
 
-Baseline: every class reliable, keep_last 10, no priority overrides, stock rmw_zenoh router/session configs except the connect endpoint (TCP only), fixed 2000 kbit/s video, no budget, no ABR.
+Baseline: every class except `video_thumb` (the same in every profile) reliable, keep_last 10, no priority overrides, stock rmw_zenoh router/session configs except the connect endpoint (TCP only), fixed 2000 kbit/s video, no budget, no ABR.
 
 One source of truth: `configs/profiles/<profile>/qos_profiles.yaml`. The ROS fields feed `rover_link_common.qos.profile_for(cls, profile)`, the only place a `QoSProfile` is constructed. The Zenoh fields are rendered into `zenoh_session.json5` `qos/publication` entries by `make configs`.
+
+The e-stop state travels twice. `/rl/estop/cmd` is reliable, so on the tuned profile it uses the TCP link, and at high loss that link can stall for many seconds. Heartbeats use UDP and keep arriving meanwhile, so the 500 ms watchdog does not engage either. `Heartbeat` therefore has a field for the same state, `estop_engaged`. The reliable topic stays: it reaches a rover that connects late, and it carries the clear. Until the base sets the field and the rover acts on it, only the reliable topic stops the rover.
+
+### Topics for two radios, thumbnails and error correction
+
+These are defined but nothing publishes them yet.
+
+| Topic | Message | Class | From → to |
+|---|---|---|---|
+| `/rl/video/shard` | `VideoShard`: one data or parity piece of a frame | video | rover → base |
+| `/rl/video/thumb_stream` | `VideoFrame`: the small stream sent while the video radio is down | video_thumb | rover → base |
+| `/rl/link/radio_health` | `RadioHealth`: up or down, loss, round trip and rate of one radio | link | rover → rover, base |
+| `/rl/video/mode` | `VideoMode`: `full` or `thumbnail`, and why | link | rover → rover, base |
+| `/rl/link/probe_radio900`, `/rl/link/probe_radio24` | `LinkProbe` | link | rover ↔ base |
+
+- `/rl/video/thumb_stream` is not `/rl/video/thumb`, which carries decoded pictures from the base receiver to the dashboard.
+- The rover sends a radio probe with `origin` `rover`; the base answers on the same topic with `origin` `base`, so the answer crosses the radio under test too. Each side answers only the other side's probes.
+- `configs/topics.yaml` has two optional fields. `radio` (`radio900` or `radio24`) pins a topic to one radio on a two-radio profile, whatever its class says; single-radio profiles ignore it. `wait_ready: false` marks a topic a healthy stack may stay silent on, so `ready.sh` does not wait for it; every topic in this table has it, and so does `/rl/video/keyframe_request`.
+- `schemas.py` lists the logs every cell has in `STREAMS`, and those a cell has only when the feature that writes them ran in `OPTIONAL_STREAMS`: `radio_health.jsonl` and `video_mode.jsonl`. `video_tx` and `video_rx` records may carry `stream` (`full`, the default, or `thumbnail`) and error-correction counts; `condition.json` may carry `variant`, `params_override`, `networks` and `events`.
 
 ## Zenoh configuration facts (verified at kickoff against the rmw_zenoh 0.2.11 default configs)
 

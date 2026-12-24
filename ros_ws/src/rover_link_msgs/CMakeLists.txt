@@ -18,6 +18,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/LinkProbe.msg"
   "msg/LinkQuality.msg"
   "msg/BudgetAllocation.msg"
+  "msg/VideoShard.msg"
+  "msg/RadioHealth.msg"
+  "msg/VideoMode.msg"
 )
 
 ament_export_dependencies(rosidl_default_runtime)
