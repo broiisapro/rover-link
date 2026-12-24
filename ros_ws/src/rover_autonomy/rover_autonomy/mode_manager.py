@@ -10,6 +10,8 @@
   has answered none of the rover's probes for 2.5 s. The second catches a link
   that fails on the way back only: the rover still hears the base, but the
   operator sees nothing.
+- Breadcrumbs dropped after the last answered probe was sent are taken back:
+  nothing proves that the link still worked there.
 - A link that answers again within 2 s goes back to the operator by itself.
   After 2 s of blackout the rover drives to its newest breadcrumb, or holds
   if it has none.
@@ -74,6 +76,7 @@ class ModeManager:
         self._started = False
         self._estop_state = LINK_LOSS
         self._answer_ns: int | None = None
+        self._proven_ns = 0  # when the newest answered probe was sent
         self._healthy_since_ns: int | None = None
         self._was_healthy = False
         self._quality: tuple[int, float, float] | None = None
@@ -104,6 +107,7 @@ class ModeManager:
         if not self._answered(now_ns):
             self._healthy_since_ns = None
         self._answer_ns = now_ns
+        self._proven_ns = max(self._proven_ns, t_sent_ns)
         self.update(now_ns)
 
     def on_quality(self, now_ns: int, rssi_dbm: float, probe_loss_pct: float) -> None:
@@ -150,12 +154,15 @@ class ModeManager:
         if not self._started:
             self._started = True
             self._enter(now_ns, TELEOP, "start")
+        # The clock may be set back; nothing can have happened in the future.
+        self._since_ns = min(self._since_ns, now_ns)
+        self._proven_ns = min(self._proven_ns, now_ns)
         self._track_health(now_ns)
         if self._mode == TELEOP and self._was_healthy:
             if self._estop_state == LINK_LOSS:
-                self._enter(now_ns, DEGRADED, "no heartbeat")
+                self._lose_the_link(now_ns, "no heartbeat")
             elif not self._answered(now_ns, SILENCE_NS):
-                self._enter(now_ns, DEGRADED, "no answer from the base")
+                self._lose_the_link(now_ns, "no answer from the base")
         elif self._mode == DEGRADED:
             if self._healthy_since_ns is not None:
                 self._enter(now_ns, TELEOP, "link back")
@@ -163,6 +170,10 @@ class ModeManager:
                 self._leave_the_operator(now_ns)
         elif self._mode == RETURN and self._estop_state == OPERATOR:
             self._enter(now_ns, HOLD, "operator stop")
+
+    def _lose_the_link(self, now_ns: int, reason: str) -> None:
+        self._trail.forget_after(self._proven_ns)
+        self._enter(now_ns, DEGRADED, reason)
 
     def _leave_the_operator(self, now_ns: int) -> None:
         crumb = self._trail.latest()
@@ -174,7 +185,8 @@ class ModeManager:
             self._enter(now_ns, RETURN, "link lost", (crumb.x, crumb.y))
 
     def _answered(self, now_ns: int, within_ns: int = ANSWER_GAP_NS) -> bool:
-        return self._answer_ns is not None and now_ns - self._answer_ns <= within_ns
+        # A negative age means the clock was set back: the real age is unknown.
+        return self._answer_ns is not None and 0 <= now_ns - self._answer_ns <= within_ns
 
     def _track_health(self, now_ns: int) -> None:
         if self._estop_state == LINK_LOSS or not self._answered(now_ns):

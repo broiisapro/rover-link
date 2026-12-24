@@ -24,6 +24,7 @@ class World:
         self.manager = ModeManager()
         self.ms = 0
         self.x = 0.0
+        self.speed = 1.0
         self.heartbeats = True
         self.answers = True
         self.stopped = False
@@ -56,7 +57,7 @@ class World:
         for _ in range(int(seconds * 10)):
             self.ms += 100
             if self.mode == TELEOP:
-                self.x += 0.1
+                self.x += self.speed / 10
             if self.answers:
                 self.manager.on_echo(self.ns, self.ns - 40 * MS)
             if self.ms % 500 == 0:
@@ -344,3 +345,55 @@ def test_a_second_blackout_works_like_the_first(world: World) -> None:
         world.run(5)
 
     assert world.modes() == [TELEOP] + [DEGRADED, RETURN, TELEOP] * 2
+
+
+@pytest.mark.parametrize("way_back_only", [False, True])
+def test_the_return_never_ends_where_the_link_was_already_dead(
+    world: World, way_back_only: bool
+) -> None:
+    """Loss is measured 2 s late, so here it stays at 0 % after the link died."""
+    world.speed = 5.0
+    world.run(4)
+    died_at = world.x
+    world.answers = False
+    world.heartbeats = way_back_only
+    world.run(10)
+
+    assert world.mode == RETURN
+    assert max(crumb.x for crumb in world.crumbs) > died_at, "no crumb to take back"
+    assert died_at - 2.6 <= world.manager.target[0] <= died_at
+
+
+def test_a_crumb_taken_back_stays_forgotten_in_the_next_blackout(world: World) -> None:
+    world.speed = 5.0
+    died_at = world.x
+    world.link(up=False)
+    world.run(1.5)
+    assert max(crumb.x for crumb in world.crumbs) > died_at, "no crumb to take back"
+    world.rssi = -90.0  # the link answers again, but too weakly for a new crumb
+    world.link(up=True)
+    world.run(5)
+    assert world.mode == TELEOP
+    world.link(up=False)
+    world.run(5)
+
+    assert world.mode == RETURN
+    assert world.manager.target[0] <= died_at
+
+
+def test_a_clock_set_back_does_not_strand_the_machine(world: World) -> None:
+    world.link(up=False)
+    world.run(1)
+    assert world.mode == DEGRADED
+    back = world.ns - 5_000 * MS
+    world.manager.update(back)
+    world.manager.update(back + 1900 * MS)
+    assert world.mode == DEGRADED
+    world.manager.update(back + 2000 * MS)
+    assert world.mode == RETURN
+
+
+def test_an_old_answer_does_not_count_after_the_clock_was_set_back(world: World) -> None:
+    world.manager.update(world.ns - 5_000 * MS)
+    world.collect()
+    assert world.mode == DEGRADED
