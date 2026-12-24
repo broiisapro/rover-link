@@ -1,0 +1,102 @@
+# Gates of the weekly regression run on a GitHub runner
+# (.github/workflows/regression.yml): the whole quick sweep, both profiles.
+#
+# GitHub's runners are shared and noisy, so these gates only ask for the
+# direction: is the tuned profile still better than the baseline where it has to
+# be? How much better is decided by phase1.yaml on the development machine, which
+# stays the gate for published numbers. How gates work is explained there too.
+
+agg: median
+gates:
+  # 20 % loss: the reason the tuned profile sends teleop best effort over UDP.
+  # Without a limit in milliseconds, because those depend on the machine.
+  - id: W1
+    title: tuned teleop is faster than the baseline under loss
+    checks:
+      - condition: c03_l20_d100_r2000
+        profile: tuned
+        column: teleop_p95_ms
+        op: "<"
+        other_profile: baseline
+      # The delay counts only commands that arrive, so losing most of them must
+      # not pass as fast. With 20 % loss and no resending about 80 % arrive.
+      - condition: c03_l20_d100_r2000
+        profile: tuned
+        column: teleop_delivery
+        op: ">="
+        value: 0.6
+
+  # 800 kbit/s: less than the video wants. The tuned profile lowers its bitrate
+  # and has to keep the picture moving more of the time than the baseline.
+  - id: W2
+    title: tuned video stalls less than the baseline under a cap
+    checks:
+      - condition: c04_l5_d100_r800
+        profile: tuned
+        column: video_stall_pct
+        op: "<"
+        other_profile: baseline
+
+  # The next three follow S5 to S7 of ci_smoke.yaml. The first two do not depend on
+  # speed. The limits of the third leave room for a slow runner.
+  - id: W3
+    title: every condition read back
+    checks:
+      - scope: every_row
+        column: readback_ok
+        op: "=="
+        value: true
+
+  - id: W4
+    title: every recording readable and not empty
+    # Except the baseline at 40 % loss (c05). There it can happen that nothing at
+    # all arrives, and then an empty recording is the result.
+    checks:
+      - scope: every_row
+        profile: tuned
+        column: bag_ok
+        op: "=="
+        value: true
+      - scope: every_row
+        condition: c00_clean_d50
+        profile: baseline
+        column: bag_ok
+        op: "=="
+        value: true
+      - scope: every_row
+        condition: c01_l5_d100
+        profile: baseline
+        column: bag_ok
+        op: "=="
+        value: true
+      - scope: every_row
+        condition: c02_l10_d100_r2000
+        profile: baseline
+        column: bag_ok
+        op: "=="
+        value: true
+      - scope: every_row
+        condition: c03_l20_d100_r2000
+        profile: baseline
+        column: bag_ok
+        op: "=="
+        value: true
+      - scope: every_row
+        condition: c04_l5_d100_r800
+        profile: baseline
+        column: bag_ok
+        op: "=="
+        value: true
+
+  - id: W5
+    title: bypass and failsafe check
+    bypass:
+      blackout_delivered:
+        op: "=="
+        value: 0
+      failsafe_ms:
+        op: "<="
+        value: 800
+      rearm_ms:
+        op: "<="
+        value: 5000
