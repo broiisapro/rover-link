@@ -1,2 +1,9 @@
 /**:
   ros__parameters: {}
+
+sim_node:
+  ros__parameters:
+    # How long an operator command drives the rover, in ms after it was sent.
+    # Then the rover stands still until the next one, even while heartbeats
+    # arrive. 0 means no limit. Read at startup.
+    cmd_timeout_ms: 500

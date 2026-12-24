@@ -4,6 +4,9 @@ Pure, clock-injected and ROS-free so the rule is unit-testable. The receiver
 records ``stale`` on every command; this filter is what the simulator uses to
 decide acting on it: a command whose ``t_sent_ns`` is more than the threshold
 in the past is discarded and counted, anything else becomes the new command.
+
+An accepted command drives the rover for a limited time only. Heartbeats can keep
+arriving while commands don't, and a rover that nobody steers must stand still.
 """
 
 from __future__ import annotations
@@ -11,6 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 STALE_THRESHOLD_NS = 300_000_000
+DEFAULT_TIMEOUT_NS = 500_000_000
 
 
 @dataclass
@@ -18,6 +22,9 @@ class CommandFilter:
     """The latest accepted command plus acceptance statistics."""
 
     threshold_ns: int = STALE_THRESHOLD_NS
+    #: How long after its sending a command drives; 0 means without limit.
+    timeout_ns: int = DEFAULT_TIMEOUT_NS
+    since_ns: int = 0
     linear_x: float = 0.0
     angular_z: float = 0.0
     last_seq: int = -1
@@ -43,6 +50,14 @@ class CommandFilter:
             return False
         self.linear_x = linear_x
         self.angular_z = angular_z
+        # A sender whose clock runs ahead must not get a longer-lived command.
+        self.since_ns = min(t_sent_ns, now_ns)
         self.last_seq = seq
         self.accepted += 1
         return True
+
+    def velocity(self, now_ns: int) -> tuple[float, float]:
+        """The (linear, angular) velocity asked for now; zero once it expired."""
+        if self.timeout_ns > 0 and now_ns - self.since_ns > self.timeout_ns:
+            return (0.0, 0.0)
+        return (self.linear_x, self.angular_z)
