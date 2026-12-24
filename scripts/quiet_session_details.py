@@ -1,0 +1,104 @@
+"""What the rules of a quiet session need beyond summary.csv.
+
+    uv run python scripts/quiet_session_details.py <results folder>
+
+Reads every sweep in the folder and writes two tables to ``details/`` in it:
+
+- ``cells.csv``: summary.csv of all sweeps, plus the load just before and the
+  highest during the cell, the share of video frames sent at 300 kbit/s or less
+  with the median bitrate, and how many science samples arrived.
+  (``science_delivery`` is a share of what was sent, and some settings change
+  how much is sent.)
+- ``medians.csv``: one line per condition and setting, with the median of its
+  repeats, and the lowest and highest. A median is empty when one of the repeats
+  has no number: leaving it out would hide the worst repeat.
+
+It decides nothing.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pandas as pd
+from rover_link_harness.metrics import profile_label
+
+LOW_RATE_KBPS = 300
+KEY = ["condition_id", "profile", "rep"]
+# Text and yes/no columns, and settings of the condition: no median.
+NOT_MEASURED = {"loss_pct", "loss_model", "delay_ms", "jitter_ms", "rate_kbit", "backend"}
+
+
+def records(path: Path, lo: int, hi: int) -> list[dict]:
+    if not path.exists():
+        return []
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    return [row for row in rows if lo <= row["t_sent_ns"] <= hi]
+
+
+def cell_details(folder: Path) -> dict:
+    condition = json.loads((folder / "condition.json").read_text())
+    stats = json.loads((folder / "host_stats.json").read_text())
+    window = condition["t_warm_ns"], condition["t_end_ns"]
+    rates = pd.Series(
+        [row["bitrate_kbps"] for row in records(folder / "rover" / "video_tx.jsonl", *window)],
+        dtype=float,
+    )
+    science = {row["seq"] for row in records(folder / "base" / "science_rx.jsonl", *window)}
+    samples = stats["load_avg_samples"]
+    return {
+        "condition_id": condition["condition_id"],
+        "profile": profile_label(condition["profile"], condition.get("variant")),
+        "rep": condition["rep"],
+        "load_before": samples[0] if samples else None,
+        "load_max": stats["load_avg_max"],
+        "video_median_kbps": rates.median(),
+        "video_low_rate_pct": round(100 * (rates <= LOW_RATE_KBPS).mean(), 1),
+        "science_arrived": len(science),
+    }
+
+
+def medians(cells: pd.DataFrame) -> pd.DataFrame:
+    rows = []
+    for (block, condition, profile), group in cells.groupby(
+        ["block", "condition_id", "profile"], sort=False
+    ):
+        row = {"block": block, "condition_id": condition, "profile": profile, "reps": len(group)}
+        if "contended" in group:
+            row["contended"] = int(group["contended"].sum())
+        for column in group.columns:
+            values = group[column]
+            if column in {"rep", *NOT_MEASURED} or not pd.api.types.is_numeric_dtype(cells[column]):
+                continue
+            if pd.api.types.is_bool_dtype(cells[column]):
+                continue
+            row[column] = values.median(skipna=False)
+            row[f"{column}_min"], row[f"{column}_max"] = values.min(), values.max()
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def main(argv: list[str]) -> None:
+    root = Path(argv[0])
+    tables = []
+    for summary in sorted(root.glob("*/summary.csv")):
+        extra = [cell_details(path.parent) for path in summary.parent.glob("*/*/*/condition.json")]
+        table = pd.read_csv(summary).merge(
+            pd.DataFrame(extra), on=KEY, how="left", validate="one_to_one"
+        )
+        table.insert(0, "block", summary.parent.name)
+        tables.append(table)
+    if not tables:
+        raise SystemExit(f"no results in {root}")
+    cells = pd.concat(tables, ignore_index=True)
+    out = root / "details"
+    out.mkdir(exist_ok=True)
+    cells.to_csv(out / "cells.csv", index=False)
+    medians(cells).to_csv(out / "medians.csv", index=False)
+    print(f"{len(cells)} cells -> {out / 'cells.csv'} and medians.csv")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

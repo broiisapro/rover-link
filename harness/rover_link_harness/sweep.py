@@ -205,7 +205,12 @@ def load_matrix(path: Path) -> Matrix:
 
 
 def expand_cells(matrix: Matrix, reps: int = 1) -> list[CellSpec]:
-    """Expand conditions x (profiles, then variants) x reps in a deterministic order."""
+    """Every condition, then every repeat, then every profile and variant, in this order.
+
+    The settings of one repeat run right after each other. If all repeats of one
+    setting came first, a machine that slowly gets warmer or busier would look
+    like a difference between settings.
+    """
     subjects: list[tuple[Profile, str | None, dict | None]] = [
         (profile, None, None) for profile in matrix.profiles
     ]
@@ -213,8 +218,8 @@ def expand_cells(matrix: Matrix, reps: int = 1) -> list[CellSpec]:
     specs: list[CellSpec] = []
     for condition in matrix.conditions:
         params = condition.to_params()
-        for profile, variant, override in subjects:
-            for rep in range(1, reps + 1):
+        for rep in range(1, reps + 1):
+            for profile, variant, override in subjects:
                 specs.append(
                     CellSpec(
                         condition_id=condition.id,

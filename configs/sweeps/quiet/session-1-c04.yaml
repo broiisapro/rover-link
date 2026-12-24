@@ -1,0 +1,22 @@
+# Quiet session 1, one condition: every setting that is compared at it, next to
+# plain `tuned`. session-1.yaml runs it.
+duration_s: 60
+warmup_s: 5
+rerun_mode: "off"
+conditions:
+  - {id: c04_l5_d100_r800, loss_pct: 5, delay_ms: 100, rate_kbit: 800}
+profiles: [tuned]
+variants:
+  # Video: keyframes more often, always or only at a low bitrate; a smaller
+  # picture at a low bitrate; gradual refresh instead of keyframes.
+  - {name: key3, profile: tuned, params: {encoder_node: {key_int_max: 3}}}
+  - {name: key1, profile: tuned, params: {encoder_node: {key_int_max: 1}}}
+  - {name: low1, profile: tuned, params: {encoder_node: {low_rate_key_int: 1, low_rate_kbps: 300}}}
+  - name: small3
+    profile: tuned
+    params: {encoder_node: {low_res_kbps: 300, low_res_width: 320, low_res_height: 240, key_int_max: 3}}
+  - {name: refresh, profile: tuned, params: {encoder_node: {intra_refresh: true}}}
+  # Governor: tell steady loss from congestion; keep science's share for science.
+  - {name: loss, profile: tuned, params: {governor_node: {loss_aware: true}}}
+  - {name: floor, profile: tuned, params: {governor_node: {science_floor: true}}}
+  - {name: loss_floor, profile: tuned, params: {governor_node: {loss_aware: true, science_floor: true}}}
