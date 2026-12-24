@@ -219,6 +219,39 @@ def test_details(details, tmp_path, capsys):
     assert "4 cells" in capsys.readouterr().out
 
 
+def test_details_counts_a_frame_that_was_sent_twice_once(details, tmp_path):
+    frames = [
+        # Sent before the measured time; only its copy is in it.
+        frame(1, 99, 300),
+        frame(1, 101, 300, captured=94),
+        frame(2, 110, 300),
+        frame(3, 115, 800),
+        frame(2, 118, 300, captured=105),
+        frame(4, 120, 800),
+        frame(5, 130, 800),
+    ]
+    write_cell(tmp_path, 1, frames)
+    write_summary(tmp_path, [{"contended": False}])
+    details.main([str(tmp_path)])
+    (cell,) = table(tmp_path, "cells.csv")
+    assert cell["video_low_300_pct"] == "25.0"
+    assert cell["video_median_kbps"] == "800.0"
+
+
+def test_details_keeps_the_frames_after_a_restart_of_the_encoder(details, tmp_path):
+    """The numbers start from 1 again, and thumbnails have numbers of their own."""
+    frames = [frame(1, 110, 800), frame(2, 120, 800), frame(3, 130, 800)]
+    frames += [frame(1, 150, 300), frame(2, 160, 300), frame(2, 162, 300, captured=155)]
+    frames += [frame(3, 170, 800) | {"stream": "thumbnail", "bitrate_kbps": 50}]
+    frames += [frame(3, 170, 800), frame(4, 180, 800), frame(5, 190, 800)]
+    write_cell(tmp_path, 1, frames)
+    write_summary(tmp_path, [{"contended": False}])
+    details.main([str(tmp_path)])
+    (cell,) = table(tmp_path, "cells.csv")
+    # 3 of 9 frames: two after the restart, and the thumbnail.
+    assert cell["video_low_300_pct"] == "33.3"
+
+
 @pytest.mark.parametrize(
     "name", ["rover/video_tx.jsonl", "base/science_rx.jsonl", "base/zenoh_events.jsonl"]
 )

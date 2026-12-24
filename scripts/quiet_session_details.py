@@ -6,9 +6,9 @@ Reads every sweep in the folder and writes two tables to ``details/`` in it:
 
 - ``cells.csv``: summary.csv of all sweeps, plus the load just before and the
   highest during the cell, the shares of video frames sent at 300 and at 400
-  kbit/s or less with the median bitrate, how often a router had to be restarted
-  (at any time in the cell: such a cell says little about the setting), and how
-  many science samples arrived.
+  kbit/s or less with the median bitrate (a frame that was sent twice counts
+  once), how often a router had to be restarted (at any time in the cell: such a
+  cell says little about the setting), and how many science samples arrived.
   (``science_delivery`` is a share of what was sent, and some settings change
   how much is sent.)
 - ``medians.csv``: one line per condition and setting, with the median of its
@@ -33,8 +33,21 @@ KEY = ["condition_id", "profile", "rep"]
 NOT_MEASURED = {"loss_pct", "loss_model", "delay_ms", "jitter_ms", "rate_kbit", "backend"}
 
 
-def records(path: Path, lo: int, hi: int) -> list[dict]:
-    return [row for row in _read_jsonl(path) if lo <= row["t_sent_ns"] <= hi]
+def sent_between(rows: list[dict], lo: int, hi: int) -> list[dict]:
+    return [row for row in rows if lo <= row["t_sent_ns"] <= hi]
+
+
+def video_frames(path: Path) -> list[dict]:
+    """Every frame once, as it was first sent: a second copy has a line of its own.
+
+    The number of a frame is not enough to know it by. An encoder that restarts
+    counts from 1 again, and thumbnails have numbers of their own. A copy also has
+    the capture time of the first one.
+    """
+    frames: dict[tuple, dict] = {}
+    for row in _read_jsonl(path):
+        frames.setdefault((row.get("stream"), row["frame_seq"], row["t_capture_ns"]), row)
+    return list(frames.values())
 
 
 def router_restarts(folder: Path) -> int:
@@ -49,17 +62,16 @@ def cell_details(folder: Path) -> dict:
     condition = json.loads((folder / "condition.json").read_text())
     stats = json.loads((folder / "host_stats.json").read_text())
     window = condition["t_warm_ns"], condition["t_end_ns"]
-    rates = pd.Series(
-        [row["bitrate_kbps"] for row in records(folder / "rover" / "video_tx.jsonl", *window)],
-        dtype=float,
-    )
-    science = {row["seq"] for row in records(folder / "base" / "science_rx.jsonl", *window)}
-    samples = stats["load_avg_samples"]
+    frames = sent_between(video_frames(folder / "rover" / "video_tx.jsonl"), *window)
+    rates = pd.Series([row["bitrate_kbps"] for row in frames], dtype=float)
+    samples = sent_between(_read_jsonl(folder / "base" / "science_rx.jsonl"), *window)
+    science = {row["seq"] for row in samples}
+    loads = stats["load_avg_samples"]
     return {
         "condition_id": condition["condition_id"],
         "profile": profile_label(condition["profile"], condition.get("variant")),
         "rep": condition["rep"],
-        "load_before": samples[0] if samples else None,
+        "load_before": loads[0] if loads else None,
         "load_max": stats["load_avg_max"],
         "video_median_kbps": rates.median(),
         **{
