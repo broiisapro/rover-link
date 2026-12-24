@@ -47,7 +47,7 @@ case "$1 $2 $3" in
     rm "$FAKE/stacks/$COMPOSE_PROJECT_NAME"
     mkdir -p results/failover; say failover-sweep "SWEEP COMPLETE: 6/6 cells" ;;
   "rover-link sweep configs/sweeps/fec.yaml")
-    mkdir -p results/fec; say fec-sweep "SWEEP COMPLETE: 18/18 cells" ;;
+    mkdir -p results/fec; say fec-sweep "SWEEP COMPLETE: 27/27 cells" ;;
   "rover-link analyze results/quick")
     table results/quick 12
     for plot in teleop_p95_vs_loss video_stall_vs_rate telemetry_delivery_vs_loss; do
@@ -56,7 +56,7 @@ case "$1 $2 $3" in
   "rover-link analyze results/failover")
     table results/failover 6
     cd results/failover && { [ -e "$FAKE/one-table" ] || cp summary.csv summary_phase2.csv; } ;;
-  "rover-link analyze results/fec") table results/fec 18 ;;
+  "rover-link analyze results/fec") table results/fec 27 ;;
   "rover-link gate results/quick") say gate "GATES: 9/9 PASSED" ;;
   "rover-link gate results/failover") say failover-gate "GATES: 6/6 PASSED" ;;
   "rover-link gate results/fec") say fec-gate "GATES: 4/4 PASSED" ;;
@@ -118,7 +118,7 @@ def test_everything_passes(check):
         ("gate", "GATES: 8/9 PASSED", "gate"),
         ("failover-sweep", "SWEEP COMPLETE: 5/6 cells", "failover_sweep"),
         ("failover-gate", "GATES: 5/6 PASSED", "failover_gate"),
-        ("fec-sweep", "SWEEP COMPLETE: 17/18 cells", "fec_sweep"),
+        ("fec-sweep", "SWEEP COMPLETE: 26/27 cells", "fec_sweep"),
         ("fec-gate", "GATES: 3/4 PASSED", "fec_gate"),
         ("foxglove", "2 skipped, 60 deselected in 0.10s", "foxglove"),
         ("foxglove", "1 passed, 1 skipped, 60 deselected in 0.10s", "foxglove"),
