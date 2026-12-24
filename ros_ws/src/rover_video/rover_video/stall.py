@@ -17,6 +17,8 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 
+from rover_video.clock import was_set_back
+
 FPS = 15.0
 STALL_FACTOR = 3.0
 DEFAULT_WINDOW_S = 10.0
@@ -66,6 +68,7 @@ class StallTracker:
     def add_frame(self, t_ns: int, displayable: bool) -> None:
         """Feed one received frame; only displayable frames affect the state."""
         t_ns = int(t_ns)
+        self._check_clock(t_ns)
         if self._first_frame_ns is None or t_ns < self._first_frame_ns:
             self._first_frame_ns = t_ns
         if not displayable:
@@ -74,6 +77,13 @@ class StallTracker:
         self._last_displayable_ns = t_ns
         self._displayable_total += 1
         self._prune(t_ns)
+
+    def _check_clock(self, now_ns: int) -> None:
+        """Start again after the clock was set back; old stamps mean nothing then."""
+        if was_set_back(now_ns, self._last_displayable_ns):
+            self._displayable.clear()
+            self._last_displayable_ns = None
+            self._first_frame_ns = now_ns
 
     def _prune(self, now_ns: int) -> None:
         """Keep at most one displayable stamp older than the window."""
@@ -84,6 +94,7 @@ class StallTracker:
     def stats(self, now_ns: int) -> StallStats:
         """The running stats at ``now_ns`` (wall clock)."""
         now_ns = int(now_ns)
+        self._check_clock(now_ns)
         if self._first_frame_ns is None:
             return StallStats(fps_displayable=0.0, stall_active=False, stall_pct_10s=0.0)
 

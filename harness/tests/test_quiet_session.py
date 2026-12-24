@@ -431,6 +431,50 @@ def test_a_command_that_ended_is_not_repeated_after_a_stop(session):
     assert (session.out / "results/check/block.json").exists()
 
 
+def test_a_command_is_repeated_when_a_sweep_it_reads_was_measured_again(session):
+    tables = """\
+echo tables >> "$FAKE/calls"
+if [ -e "$FAKE/hold-tables" ]; then touch "$FAKE/holding"; sleep 30; fi
+cp "$RESULTS_DIR/one/summary.csv" "$RESULTS_DIR/tables/cells.csv"
+"""
+    block = {"name": "tables", "command": tables, "minutes": 1, "reads": ["one"]}
+    session.planned(sweep_block("one"), block)
+
+    def rows() -> int:
+        return (session.out / "results/tables/cells.csv").read_text().count("c,False,x")
+
+    (session.fake / "fail-one-1").touch()
+    assert session.run().returncode == 1
+    assert rows() == 1
+
+    # Stopped after the sweep has its missing cell, but before the tables were made again.
+    (session.fake / "fail-one-1").unlink()
+    (session.fake / "hold-tables").touch()
+    process = start_and_hold(session, "--resume")
+    process.send_signal(signal.SIGTERM)
+    output = process.communicate(timeout=20)[0]
+    assert process.returncode == 143, output
+    # Until then the summary says that the tables lack a cell.
+    assert "- tables: its results are older than those of a sweep it reads" in session.summary()
+    (session.fake / "hold-tables").unlink()
+
+    result = session.run("--resume")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert rows() == 2
+    assert "are older than" not in session.summary()
+    assert session.results()[2:] == [("one", "ok"), ("tables", "interrupted"), ("tables", "ok")]
+
+    # Nothing has changed since, so nothing is repeated.
+    assert session.run("--resume").returncode == 0
+    assert session.calls("tables") == ["tables"] * 3
+
+    # A table of the sweep that was made again by hand is a change too.
+    with open(session.work / "results/one/summary.csv", "a") as handle:
+        handle.write("c,False,x\n")
+    session.run("--resume")
+    assert rows() == 3
+
+
 def test_a_stack_that_stays_is_a_failure(session):
     session.planned({"name": "a", "command": 'touch "$FAKE/fail-down"', "minutes": 1})
     result = session.run()
@@ -531,6 +575,10 @@ def test_a_bad_list_is_refused_before_anything_runs(session):
         ({"name": "two", "sweep": "configs/sweeps/two.yaml"}, "reps: Field required"),
         ({"name": "two", "command": "true"}, "minutes: Field required"),
         ({"name": "one", "command": "true", "minutes": 1}, "two blocks are called one"),
+        (
+            {"name": "two", "command": "true", "minutes": 1, "reads": ["one", "tow"]},
+            "block 2: reads: no sweep before it is called tow",
+        ),
     ],
 )
 def test_list_problems(session, repo, checker, monkeypatch, capsys, block, reason):

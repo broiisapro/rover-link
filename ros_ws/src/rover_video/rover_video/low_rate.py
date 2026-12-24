@@ -2,10 +2,10 @@
 
 A lost frame freezes the picture until the next keyframe. At a low target the
 stream usually crosses a bad link, so losses are frequent and the normal
-interval keeps the picture frozen for long. A shorter interval helps, and so
-does a smaller picture, whose frames need fewer packets and are lost less
-often. This module decides when either applies and which input frames have to
-be keyframes.
+interval keeps the picture frozen for long. A shorter interval helps. A smaller
+picture gives each pixel more bits and makes keyframes smaller; the other
+frames stay as large, because the encoder fills the target at any size. This
+module decides when either applies and which input frames have to be keyframes.
 
 It is free of ROS and GStreamer, so it can be tested without either. The
 pipeline carries the decisions out.
@@ -13,8 +13,9 @@ pipeline carries the decisions out.
 
 from __future__ import annotations
 
-# The normal settings return only above the threshold by more than this, so a
-# target that hovers around the threshold does not switch back and forth.
+# The normal settings return only above the threshold by more than this, so small
+# changes around it don't switch. The governor's own steps are larger (up 200
+# kbit/s, down 15 %): near the threshold those still switch back and forth.
 HYSTERESIS_PERCENT = 10
 
 

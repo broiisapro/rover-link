@@ -7,6 +7,9 @@ blackout (after a 50 ms application allowance) reaches the rover, the
 link-loss failsafe engages within 600 ms, and teleop resumes with the failsafe
 re-armed within 3 s of clearing.
 
+With ``RL_PARAMS_OVERRIDE`` the check runs with other node settings. They are read
+back from the nodes first: a misspelt one would check the defaults, and pass.
+
 Every step goes through the injectable :class:`BypassIO` protocol so the
 orchestration and the pure :func:`evaluate` can be tested without Docker. The
 result is written as ``bypass.json``, which gate G9 reads, and the CLI prints the exact PASSED line.
@@ -21,10 +24,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+import yaml
+
 from rover_link_harness.compose import Compose, ComposeError
 from rover_link_harness.impair.netem import NetemBackend, build_netem_args
 from rover_link_harness.schemas import ConditionParams
-from rover_link_harness.sweep import load_matrix
+from rover_link_harness.sweep import PARAMS_ENV, RealClock, check_params, load_matrix
 
 BYPASS_MATRIX = Path("configs") / "sweeps" / "bypass.yaml"
 EXCLUSION_NS = 50_000_000
@@ -217,8 +222,25 @@ class ComposeBypassIO:
             # apply path after the final freshness check is only tc calls.
             for side in ("rover", "base"):
                 self.backend.interface(side)
+            path = self.compose.env.get(PARAMS_ENV)
+            if path:
+                check_params(self.compose, RealClock(), self._changed_settings(path))
         except ComposeError as exc:
             raise BypassError(str(exc)) from exc
+
+    def _changed_settings(self, path: str) -> dict[str, dict]:
+        """The settings file by node, read where the nodes read it."""
+        shown = self.compose.exec_in("base", ["cat", path])
+        if shown.returncode != 0:
+            raise BypassError(f"could not read the settings: {one_line(shown.stderr)}")
+        nodes = yaml.safe_load(shown.stdout)
+        try:
+            settings = {node: dict(tree["ros__parameters"]) for node, tree in nodes.items()}
+        except (AttributeError, KeyError, TypeError, ValueError):
+            settings = {}
+        if not settings or any("*" in node for node in settings):
+            raise BypassError(f"{path} is not a file with settings for named nodes")
+        return settings
 
     def _streams(self) -> tuple[list[dict], list[dict], list[dict]]:
         return (
