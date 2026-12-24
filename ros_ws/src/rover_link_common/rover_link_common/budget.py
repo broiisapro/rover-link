@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 
 import yaml
 
 from rover_link_common.classes import TopicClass
 from rover_link_common.paths import config_dir
+from rover_link_common.topics import RADIOS
 
 
 @dataclass
@@ -25,14 +27,40 @@ class ClassBudget:
 
 
 @dataclass
+class RadioBudget:
+    """The classes one radio carries, in the order their reserves are met.
+
+    ``limit_kbps`` is the radio's fixed rate, or None for the radio whose
+    capacity is measured. That is the radio that carries video.
+    """
+
+    limit_kbps: float | None
+    classes: tuple[TopicClass, ...]
+
+
+@dataclass
 class BudgetConfig:
-    """The parsed budget.yaml for one profile."""
+    """The parsed budget.yaml for one profile.
+
+    ``radios`` is empty on a profile with a single radio, which all classes
+    share.
+    """
 
     enabled: bool
     classes: dict[TopicClass, ClassBudget]
     video_min_kbps: float
     video_max_kbps: float
     telemetry_tiers: list[tuple[float, float]]
+    radios: dict[str, RadioBudget] = field(default_factory=dict)
+
+    def sharing_with(self, cls: TopicClass) -> tuple[TopicClass, ...]:
+        """Every class on the same radio as ``cls``, itself included."""
+        radio = self.radio_of(cls)
+        return tuple(TopicClass) if radio is None else self.radios[radio].classes
+
+    def radio_of(self, cls: TopicClass) -> str | None:
+        """The radio that carries a class, or None on a one-radio profile."""
+        return next((name for name, radio in self.radios.items() if cls in radio.classes), None)
 
 
 def load_budget(profile: str) -> BudgetConfig:
@@ -102,7 +130,52 @@ def load_budget(profile: str) -> BudgetConfig:
         video_min_kbps=float(video_min),
         video_max_kbps=float(video_max),
         telemetry_tiers=tiers,
+        radios=_load_radios(path, data.get("radios"), classes),
     )
+
+
+def _load_radios(
+    path: Path, raw: object, classes: dict[TopicClass, ClassBudget]
+) -> dict[str, RadioBudget]:
+    """Validate the optional ``radios`` mapping of a two-radio profile."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or set(raw) != set(RADIOS):
+        raise ValueError(f"{path}: 'radios' must describe exactly {', '.join(RADIOS)}")
+    radios: dict[str, RadioBudget] = {}
+    carried: list[TopicClass] = []
+    for name, entry in raw.items():
+        if not isinstance(entry, dict) or set(entry) != {"limit_kbps", "classes"}:
+            raise ValueError(f"{path}: radio {name!r} needs exactly limit_kbps and classes")
+        names = entry["classes"]
+        if not isinstance(names, list) or not names:
+            raise ValueError(f"{path}: radio {name!r} needs a list of classes")
+        order = []
+        for item in names:
+            if item not in [cls.value for cls in classes]:
+                raise ValueError(f"{path}: radio {name!r} carries {item!r}, which has no budget")
+            order.append(TopicClass(item))
+        limit = entry["limit_kbps"]
+        if TopicClass.VIDEO in order:
+            if limit is not None:
+                raise ValueError(
+                    f"{path}: radio {name!r} carries video, so its capacity is measured: "
+                    "limit_kbps must be null"
+                )
+        elif isinstance(limit, bool) or not isinstance(limit, (int, float)) or not limit > 0:
+            raise ValueError(f"{path}: radio {name!r} needs a limit_kbps above 0")
+        else:
+            limit = float(limit)
+            reserved = sum(classes[cls].reserve_kbps for cls in order)
+            if reserved > limit:
+                raise ValueError(
+                    f"{path}: radio {name!r} reserves {reserved:g} kbit/s of its {limit:g}"
+                )
+        radios[name] = RadioBudget(limit, tuple(order))
+        carried += order
+    if sorted(carried) != sorted(classes):
+        raise ValueError(f"{path}: every class must be on exactly one radio")
+    return radios
 
 
 _RESERVE_PRIORITY = (
@@ -110,6 +183,7 @@ _RESERVE_PRIORITY = (
     TopicClass.TELEOP,
     TopicClass.LINK,
     TopicClass.TELEMETRY,
+    TopicClass.VIDEO_THUMB,
     TopicClass.SCIENCE,
 )
 
@@ -118,17 +192,42 @@ def allocate(capacity_kbps: float, cfg: BudgetConfig) -> dict[TopicClass, float]
     """Split a measured capacity among the classes (FR-1.9).
 
     Satisfies the class reserves in priority order (estop, teleop, link,
-    telemetry, science), caps each class at its max_kbps, and gives video the
-    remainder clamped to [video_min_kbps, video_max_kbps]. If capacity is
-    below the sum of reserves, lower classes are cut to zero in reverse
+    telemetry, video_thumb, science), caps each class at its max_kbps, and gives
+    video the remainder clamped to [video_min_kbps, video_max_kbps]. If capacity
+    is below the sum of reserves, lower classes are cut to zero in reverse
     priority order; estop and teleop are never cut.
-    """
-    capacity = max(0.0, float(capacity_kbps))
-    allocation: dict[TopicClass, float] = {cls: 0.0 for cls in TopicClass}
 
-    remaining = capacity
+    On a two-radio profile each radio is split like this on its own, in the
+    order its classes are listed. ``capacity_kbps`` is then the capacity of the
+    radio that carries video; the other one has a fixed limit, so what happens
+    on the video radio cannot take anything from the control classes.
+    """
+    allocation: dict[TopicClass, float] = {cls: 0.0 for cls in TopicClass}
+    capacity = max(0.0, float(capacity_kbps))
+    if not cfg.radios:
+        _split(capacity, cfg, _RESERVE_PRIORITY, True, allocation)
+    for radio in cfg.radios.values():
+        _split(
+            capacity if radio.limit_kbps is None else radio.limit_kbps,
+            cfg,
+            tuple(cls for cls in radio.classes if cls is not TopicClass.VIDEO),
+            TopicClass.VIDEO in radio.classes,
+            allocation,
+        )
+    return allocation
+
+
+def _split(
+    capacity_kbps: float,
+    cfg: BudgetConfig,
+    reserves: tuple[TopicClass, ...],
+    carries_video: bool,
+    allocation: dict[TopicClass, float],
+) -> None:
+    """Fill ``allocation`` for the classes that share one capacity."""
+    remaining = capacity_kbps
     reserves_met = True
-    for cls in _RESERVE_PRIORITY:
+    for cls in reserves:
         entry = cfg.classes.get(cls)
         if entry is None:
             continue
@@ -143,13 +242,12 @@ def allocate(capacity_kbps: float, cfg: BudgetConfig) -> dict[TopicClass, float]
     # entirely while reserves are still being starved, and when the leftover
     # cannot cover its minimum: a sub-minimum stream is not worth the bytes.
     video = cfg.classes.get(TopicClass.VIDEO)
-    if video is not None and reserves_met and remaining >= cfg.video_min_kbps:
+    if carries_video and video is not None and reserves_met and remaining >= cfg.video_min_kbps:
         allocation[TopicClass.VIDEO] = min(
             remaining,
             float(cfg.video_max_kbps),
             float(video.max_kbps),
         )
-    return allocation
 
 
 class ClassRateLimiter:
