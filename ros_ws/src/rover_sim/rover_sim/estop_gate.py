@@ -13,11 +13,18 @@ they are sent, and that order decides:
 - a clear sent before the stop doesn't undo it. The stalled path holds such
   clears: the "not engaged" repeats from before the operator pressed stop.
 
+A restarted base starts with "not engaged" and repeats it, because nobody has
+told it otherwise. That is not the operator lifting the stop, so it is refused
+while one is engaged: to lift it, the operator engages it again and clears it.
+
 An engaging command always counts, whatever its stamp. Repeats of the current
 state are dropped, so they never produce a second event.
 """
 
 from __future__ import annotations
+
+#: ``EStop.reason`` of the state that heartbeat_node starts with.
+INITIAL_REASON = "initial_state"
 
 
 class EstopGate:
@@ -28,8 +35,13 @@ class EstopGate:
         self._engaged_sent_ns: int | None = None
         self._cleared_sent_ns: int | None = None
 
-    def accept(self, engaged: bool, t_sent_ns: int = 0) -> bool:
-        """An ``EStop`` command; True when it is the first value or a change."""
+    def accept(self, engaged: bool, t_sent_ns: int = 0, *, initial: bool = False) -> bool:
+        """An ``EStop`` command; True when it is the first value or a change.
+
+        ``initial`` marks the state a base starts with, before any operator input.
+        """
+        if initial and not engaged and self._last:
+            return False
         if engaged:
             self._engaged_sent_ns = _newest(self._engaged_sent_ns, t_sent_ns)
         elif self._engaged_sent_ns is not None and t_sent_ns < self._engaged_sent_ns:

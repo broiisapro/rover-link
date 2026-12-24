@@ -16,11 +16,14 @@ Every transition appends ``(event, t_ns)`` to an internal list that
 :meth:`drain_events` returns and clears, ready to be written to
 ``estop_events.jsonl``.
 
-Silence is measured from ``start_ns`` until the first heartbeat arrives, so
-a rover that never hears a heartbeat engages the failsafe after the timeout:
-it must never apply commands while the heartbeat path is dead. A stack start
-can therefore log a brief ``failsafe_engaged`` before the first heartbeat;
-it re-arms one second later and the measurement warm-up window excludes it.
+The rover starts with :meth:`Watchdog.starting`, in ``LINK_LOSS``: nothing has
+proven the link yet, and a node that was restarted in the middle of an outage
+must not drive for the first 500 ms. Every start therefore logs one
+``failsafe_engaged``. It re-arms after one second of heartbeats, and the
+measurement warm-up window excludes it.
+
+A machine made without it starts ``ARMED`` and measures silence from
+``start_ns`` until the first heartbeat arrives.
 """
 
 from __future__ import annotations
@@ -50,6 +53,13 @@ class Watchdog:
     healthy_since_ns: int | None = None
     seen_heartbeat: bool = False
     _events: list[tuple[str, int]] = field(default_factory=list)
+
+    @classmethod
+    def starting(cls, now_ns: int) -> Watchdog:
+        """A rover that was just switched on and has heard nothing yet."""
+        watchdog = cls(start_ns=now_ns, state=LINK_LOSS)
+        watchdog._events.append((FAILSAFE_ENGAGED, now_ns))
+        return watchdog
 
     def drain_events(self) -> list[tuple[str, int]]:
         """Return the pending events and clear the queue."""

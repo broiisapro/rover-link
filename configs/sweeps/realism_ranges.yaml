@@ -1,0 +1,18 @@
+# Does the answer depend on the range the traces are rescaled to? Four traces of
+# realism.yaml again, at half and at twice its 200 to 4000 kbit/s. 16 runs a
+# repetition. Goes into the same folder, so the report can put them side by side:
+#
+#   rover-link sweep configs/sweeps/realism_ranges.yaml --reps 3 --out results/realism
+kind: realism
+duration_s: 120
+warmup_s: 5
+rerun_mode: off
+profiles: [baseline, tuned]
+traces:
+  - tmobile-lte-driving-down
+  - verizon-lte-driving-down
+  - raca-car-1
+  - {id: raca-train-1, offset_s: 190}   # has two outages of 2 s here
+ranges:
+  - [100, 2000]
+  - [400, 8000]
