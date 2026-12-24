@@ -15,7 +15,7 @@ from collections.abc import Callable
 from typing import Any
 
 from rover_video import fec
-from rover_video.receiver import RESTART_FRAMES
+from rover_video.receiver import is_restart
 
 # A shard this long still fits one 1500-byte packet with its headers. More and
 # smaller shards would cost packets, and a queue that counts packets, as many
@@ -198,6 +198,7 @@ class ShardedFrame:
     def __init__(self, shard: Any, t_ns: int) -> None:
         self.header = _header(shard)
         self.frame_seq = int(shard.frame_seq)
+        self.t_sent_ns = int(shard.t_sent_ns)
         self.codec, self.k, self.m, self.frame_bytes = self.header
         self.data: bytes | None = None
         self.released = False
@@ -234,13 +235,16 @@ class ShardAssembler:
 
     def __init__(self) -> None:
         self._frames: dict[int, ShardedFrame] = {}
-        self._last_seq: int | None = None  # the newest frame handed out or given up
+        # The newest frame handed out or given up.
+        self._last_seq: int | None = None
+        self._last_sent_ns = 0
 
     def on_shard(self, shard: Any, t_ns: int) -> list[ShardedFrame]:
         """Take one received shard; return the frames that are ready now."""
         frame_seq = int(shard.frame_seq)
-        if self._last_seq is not None and self._last_seq - frame_seq > RESTART_FRAMES:
-            # The encoder restarted and counts from 1 again.
+        if self._last_seq is not None and is_restart(
+            self._last_seq, self._last_sent_ns, frame_seq, int(shard.t_sent_ns)
+        ):
             self._frames.clear()
             self._last_seq = None
         # First, so that a shard after the deadline cannot complete its frame.
@@ -263,7 +267,7 @@ class ShardAssembler:
             if not frame.released:
                 if frame.data is None and not frame.expired(now_ns):
                     break
-                self._last_seq = frame_seq
+                self._last_seq, self._last_sent_ns = frame_seq, frame.t_sent_ns
                 if frame.data is not None:
                     frame.released = True
                     ready.append(frame)

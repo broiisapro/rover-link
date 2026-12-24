@@ -175,3 +175,12 @@ def test_a_stream_joined_without_an_idr_waits_for_a_whole_cycle() -> None:
 def test_a_copy_of_a_cycle_start_changes_nothing() -> None:
     tracker = _refreshing_tracker()
     assert _feed(tracker, [3, 4, 5, 4, 6, 7, 8], starts=(4,)) == [7, 8]
+
+
+def test_a_keyframe_repairs_a_failure_from_before_the_first_cycle() -> None:
+    """The cycle that starts later must not bring the old failure back."""
+    tracker = DisplayableTracker()
+    assert tracker.update(1, keyframe=True, decode_ok=True) is True
+    assert tracker.update(2, keyframe=False, decode_ok=False) is False
+    assert tracker.update(3, keyframe=True, decode_ok=True) is True
+    assert tracker.update(4, keyframe=False, decode_ok=True, recovery_frame_cnt=3) is True

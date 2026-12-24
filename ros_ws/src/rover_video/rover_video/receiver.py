@@ -16,10 +16,25 @@ from rover_video.displayable import DisplayableTracker
 from rover_video.stall import StallStats, StallTracker
 
 DEFAULT_REPORT_WINDOW_S = 2.0
+# Right after the first frame the rate would be one frame over a few
+# milliseconds, and the governor takes the rate for proof of capacity.
+MIN_REPORT_WINDOW_S = 0.5
 
-# A second copy arrives a frame or two late. A frame number further back than
-# this (2 s of video) means the encoder restarted and counts from 1 again.
+# An encoder that restarts counts from 1 again. A second copy has an old number
+# too, but was sent within half a frame interval of the original. The numbers
+# alone decide when the rover's clock was set back.
+RESTART_GAP_NS = 500_000_000
 RESTART_FRAMES = 30
+
+
+def is_restart(last_seq: int, last_sent_ns: int, frame_seq: int, t_sent_ns: int) -> bool:
+    """Whether a frame after ``last_seq`` comes from an encoder that started again.
+
+    Not noticed when the first frame that arrives has a higher number than the
+    last one before the restart; that looks like a gap or the next frame.
+    """
+    back = last_seq - frame_seq
+    return back > RESTART_FRAMES or (back >= 0 and t_sent_ns - last_sent_ns > RESTART_GAP_NS)
 
 
 @dataclass(frozen=True)
@@ -108,13 +123,15 @@ class ReceiverStats:
         while len(self._frames) > 1 and self._frames[1][0] < cutoff:
             self._frames.popleft()
 
-    def report(self, now_ns: int) -> ReceiverReportValues:
+    def report(self, now_ns: int, paused: bool = False) -> ReceiverReportValues:
+        """The numbers for now; without a frame, a paused stream has lost nothing."""
         now_ns = int(now_ns)
         if self._first_t_ns is None or now_ns <= self._first_t_ns:
             return ReceiverReportValues(0.0, 0.0, 0.0, 0.0, 0.0)
 
         window_start = now_ns - self._window_ns
-        window_s = min(self._window_s, (now_ns - self._first_t_ns) / 1e9)
+        running_s = (now_ns - self._first_t_ns) / 1e9
+        window_s = min(self._window_s, max(MIN_REPORT_WINDOW_S, running_s))
 
         # First receipt wins for duplicates (loss percent and gap timing).
         seen: dict[int, tuple[int, int]] = {}
@@ -138,7 +155,7 @@ class ReceiverStats:
             expected = max(seqs) - min(seqs) + 1
             loss_pct = 100.0 * max(0, expected - len(seqs)) / expected
         else:
-            loss_pct = 100.0
+            loss_pct = 0.0 if paused else 100.0
 
         receipts = sorted(t for t, _ in seen.values())
         if anchor_t_ns is not None:
@@ -170,23 +187,27 @@ class DuplicateFilter:
 
     def __init__(self) -> None:
         self._highest: int | None = None
+        self._highest_sent_ns = 0
         self.duplicates = 0
 
     @property
     def highest(self) -> int | None:
         return self._highest
 
-    def is_new(self, frame_seq: int) -> bool:
+    def is_new(self, frame_seq: int, t_sent_ns: int) -> bool:
         seq = int(frame_seq)
         if self._highest is not None and seq <= self._highest:
             self.duplicates += 1
             return False
         self._highest = seq
+        self._highest_sent_ns = int(t_sent_ns)
         return True
 
-    def is_restart(self, frame_seq: int) -> bool:
-        """True when the numbers jumped back too far for a late copy."""
-        return self._highest is not None and self._highest - int(frame_seq) > RESTART_FRAMES
+    def is_restart(self, frame_seq: int, t_sent_ns: int) -> bool:
+        """True when an old number can't be a copy."""
+        return self._highest is not None and is_restart(
+            self._highest, self._highest_sent_ns, int(frame_seq), int(t_sent_ns)
+        )
 
 
 class ReceiverCore:

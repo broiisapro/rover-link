@@ -10,7 +10,8 @@ comes back with a keyframe: frames before one could not be displayed anyway.
 With intra refresh there is none to come, so it comes back at the start of a
 refresh cycle and leaves out one number. The first frames of the cycle still
 refer to pictures that were never sent, and the gap makes the base wait until
-the cycle is complete.
+the cycle is complete. The base also reports the number left out as one lost
+frame.
 
 No ROS or GStreamer here; the encoder node passes in the encoders and the
 function that publishes a frame.
