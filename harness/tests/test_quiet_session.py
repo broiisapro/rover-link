@@ -557,7 +557,7 @@ def test_a_failed_analysis_leaves_no_old_table(session):
     (session.fake / "fail-one-2").touch()
     assert session.run().returncode == 1
     assert (session.out / "results/one/summary.csv").exists()
-    (session.out / "results/one/summary_phase2.csv").write_text("condition_id\n")
+    (session.work / "results/one/summary_phase2.csv").write_text("condition_id\n")
     (session.fake / "fail-one-2").unlink()
     (session.fake / "fail-analysis").touch()
     result = session.run("--resume")
