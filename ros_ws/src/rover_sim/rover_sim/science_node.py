@@ -1,4 +1,4 @@
-"""Science sample generator node (FR-1.8, FR-1.9 science gate).
+"""Science sample generator node.
 
 Publishes ``ScienceSample`` at 1 Hz: a 32768-byte payload derived from
 ``RL_SEED`` and the sample sequence, with a CRC-32 over it. When the

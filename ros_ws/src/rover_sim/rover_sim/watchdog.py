@@ -1,4 +1,4 @@
-"""Link-loss failsafe watchdog (FR-1.7, rover side).
+"""Link-loss failsafe watchdog.
 
 A pure state machine driven by ``(now_ns, event)`` calls so unit tests use a
 fake clock. States match the ``RoverState`` constants:
