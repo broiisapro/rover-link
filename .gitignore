@@ -1,7 +1,8 @@
 .orchestration/
 .worktrees/
 .env
-runs/
+runs/*
+!runs/.gitkeep
 .DS_Store
 results/*
 !results/published/
