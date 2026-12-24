@@ -79,3 +79,13 @@ Until this change a rate-capped condition also dropped packets that it did not a
 - At half its rate a capped condition now loses nothing. Above the rate, packets first wait for about 100 ms and then drop. `tests/integration/test_netem_apply.py` checks both for every capped condition with the real `tc`.
 - An explicit `limit_pkts` still means netem's own rate and limit.
 - **Numbers measured before this change don't compare with later ones** at any condition with a rate cap, the October audits above included. Both profiles were affected. `readback_ok` is false for such cells when they are analysed again.
+
+## Sweep note (24 December 2026)
+
+What changed in the sweep since this epic closed. The text above describes the harness as it was.
+
+- **Variants.** A matrix can list variants: a profile with some node settings changed, measured beside the profiles in every condition. `profile` in `summary.csv` then says `tuned:<name>`, and the folder is `tuned--<name>`. The sweep reads every setting back from the running nodes before it measures, because a misspelt one would measure the defaults and look like "no effect". Gates, plots and the resume line keep comparing the profiles themselves.
+- **Waiting for a quiet machine.** With `RL_WAIT_QUIET=<load>` each cell waits until the 1-minute load average is below that value. After `RL_WAIT_QUIET_MAX_S` seconds (1800 by default) it runs anyway. Whether a cell is `contended` is decided as before, by the highest load during the cell.
+- **Resuming.** A cell is copied under a temporary name and renamed when it is whole, so an interrupted cell never counts as finished. `--resume` keeps a cell only when it was measured with the same settings, image, commit and seed; anything else runs again. When the sweep also waits for a quiet machine, contended cells run again too.
+- **Recording.** Each side records the topics it publishes or subscribes to, no longer everything under `/rl/`. A recorder is a subscriber, so the rover's recorder pulled the base's decoded pictures back across the link being measured. Sweeps from before this change carried that extra load, the October audits included, and can't be compared with later ones.
+- **Relay.** The userspace relay backend mentioned above was never built, and the plan for it is dropped: without netem the harness can't measure. `rover-link probe` says whether netem is there.
