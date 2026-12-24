@@ -53,6 +53,8 @@
     # 35.5 %. The 10-packet netem
     # queue at the 800 kbit/s cap cannot absorb a second copy without pushing
     # out the reliable class. A second copy has to lower the c04 stall without
-    # costing science delivery to be worth sending, so it stays off until the
-    # budget path is revisited.
+    # costing science delivery to be worth sending, so it stays off.
+    # These figures need measuring again: during that sweep the recording also
+    # pulled the dashboard's pictures from base to rover over the same link,
+    # which can delay keyframe requests and receiver reports.
     duplicate_max_kbps: 0
