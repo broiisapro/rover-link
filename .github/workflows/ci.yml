@@ -10,12 +10,13 @@ permissions:
 jobs:
   window:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 50
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        setting: [asis, rx8, close5]
-        variant: [both, rover]
+        setting: [asis, rx8]
+        variant: [rover]
+        copy: [1, 2, 3]
     env:
       RL_IMAGE: rover-link:ci
     steps:
@@ -32,12 +33,12 @@ jobs:
       - run: make image
       - run: |
           printf 'FROM rover-link:ci\nUSER root\nRUN apt-get update -qq && apt-get install -y -qq gdb >/dev/null\n' | docker build -q -t gdb -
-      - run: uv run python window.py ${{ matrix.variant }} 8 ${{ matrix.setting }}
+      - run: uv run python window.py ${{ matrix.variant }} 10 ${{ matrix.setting }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: window-${{ matrix.setting }}-${{ matrix.variant }}
+          name: window-${{ matrix.setting }}-${{ matrix.copy }}
           path: |
             runs/**/zenohd.log
-            runs/**/threads.txt
+            threads/*.txt
             runs/**/zenoh_events.jsonl

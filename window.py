@@ -26,6 +26,7 @@ FILES = {
     "rover": ("heartbeat_rx.jsonl", "teleop_rx.jsonl"),
 }
 bad = 0
+(ROOT / "threads").mkdir(exist_ok=True)
 
 
 def events(run, side, since):
@@ -103,7 +104,7 @@ def one(number):
                     ["docker", "run", "--rm", f"--pid=container:{box}", "--cap-add", "SYS_PTRACE", "--entrypoint", "bash", "gdb",
                      "-c", "gdb -batch -p $(grep -lx rmw_zenohd /proc/[0-9]*/comm | head -1 | cut -d/ -f3) -ex 'thread apply all bt 45' 2>&1"],
                     capture_output=True, text=True)
-                (run / side / "threads.txt").write_text(done.stdout + done.stderr)
+                (ROOT / "threads" / f"{name}-{side}.txt").write_text(done.stdout + done.stderr)
             waited = time.monotonic()
             while time.monotonic() - waited < 150:
                 now = sizes()
