@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
-from rover_link_harness.impair.netem import default_limit
+from rover_link_harness.impair.netem import (
+    BURST_BYTES,
+    DELAY_LINE_PKTS,
+    queue_bytes,
+    readback_matches,
+)
 from rover_link_harness.realism import sweep as realism
 from rover_link_harness.realism.scenario import SCENARIO_DIR, load_scenario
 from rover_link_harness.schemas import ConditionJson
 from rover_link_harness.traces import fetch
+from rover_link_harness.traces.manifest import REPO_ROOT
 from rover_link_harness.traces.schedule import read_schedule
 from test_sweep import ContextFactory
 
@@ -43,6 +50,7 @@ class FakePlayers:
         self.up = False
         self.ready_after_s = 1.0
         self.release_ms = 20
+        self.rate_error = self.queue_error = 0
         self.change_log = lambda side, lines: lines
         self.started_ns = 0
         self.released_ns: list[int] = []
@@ -100,25 +108,38 @@ class FakePlayers:
         if args[:2] == ["exec", "-T"] and args[3] == "ip":
             return self.done(cmd, stdout="172.24.0.2 dev eth1 src 172.24.0.3\n")
         if args[:2] == ["exec", "-T"] and args[3] == "tc":
+            if args[3:] == ["tc", "class", "show", "dev", "eth1"]:
+                return self.done(cmd, stdout=self.link()[1])
             assert args[3:] == ["tc", "-j", "qdisc", "show", "dev", "eth1"]
-            return self.done(cmd, stdout=json.dumps(self.queue()))
+            return self.done(cmd, stdout=json.dumps(self.link()[0]))
         return self.inner([*cmd[:4], "-f", "compose.yaml", *args], env)
 
-    def queue(self) -> list:
+    def link(self) -> tuple[list, str]:
+        """What tc shows: the qdiscs, and the classes as text."""
+        nothing = [{"kind": "noqueue"}], ""
         start = self.start()
         if start is None:
-            return [{"kind": "noqueue"}]
+            return nothing
         self.started_ns = self.started_ns or self.clock.now
         if self.clock.now < self.started_ns + self.ready_after_s * 1e9:
-            return [{"kind": "noqueue"}]
+            return nothing
         step = read_schedule(self.folders[-1] / "schedule.jsonl")[0]
-        options = {
-            "limit": default_limit(step.rate_kbit),
+        netem = {
+            "limit": 10_000,
             "delay": {"delay": step.delay_ms / 1000, "jitter": 0},
             "loss-random": {"loss": step.loss_pct / 100},
-            "rate": {"rate": step.rate_kbit * 125},
         }
-        return [{"kind": "netem", "root": True, "options": options}]
+        rate = f"{step.rate_kbit + self.rate_error}Kbit"
+        queue = {"limit": queue_bytes(step.rate_kbit) + self.queue_error}
+        return (
+            [
+                {"kind": "netem", "root": True, "options": netem},
+                {"kind": "htb", "options": {}},
+                {"kind": "bfifo", "options": queue},
+            ],
+            "class netem 1:1 parent 1: leaf 10: \n"
+            f"class htb 10:1 root prio 0 rate {rate} ceil {rate}\n",
+        )
 
     def write_logs(self) -> None:
         steps = read_schedule(self.folders[-1] / "schedule.jsonl")
@@ -299,6 +320,33 @@ def test_a_player_that_never_starts_fails_the_cell(rig, capsys):
     assert rig() == 1
     assert "did not set step 0: rl-trace-player: bad schedule" in capsys.readouterr().err
     assert not rig.players.up
+
+
+@pytest.mark.parametrize("wrong", ["rate_error", "queue_error"])
+def test_a_link_with_another_rate_or_queue_fails_the_cell(rig, capsys, wrong):
+    setattr(rig.players, wrong, 100)
+    assert rig() == 1
+    assert "did not set step 0" in capsys.readouterr().err
+
+
+def test_the_readback_in_the_results_passes_the_analysis(rig):
+    """The analysis compares it again, with the code for fixed conditions."""
+    assert rig() == 0
+    measured = condition(rig.factory.out_root / "raca-car-1" / "tuned" / "rep01")
+    for shown in (measured.readback["rover"], measured.readback["base"]):
+        assert readback_matches(measured.params, shown)
+        assert shown["queue_bytes"] == queue_bytes(measured.params.rate_kbit)
+
+
+def test_the_player_and_fixed_conditions_have_the_same_queue():
+    source = REPO_ROOT / "docker" / "trace_player" / "rl_trace_player.py"
+    spec = importlib.util.spec_from_file_location("rl_trace_player_for_sweeps", source)
+    player = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(player)
+    assert player.BURST_BYTES == BURST_BYTES
+    assert player.DELAY_LINE_PKTS == DELAY_LINE_PKTS
+    for rate in [*range(1, 5000, 13), 1200, 1201, 50_000]:
+        assert player.queue_bytes(rate) == queue_bytes(rate)
 
 
 def test_every_command_has_the_overlay_and_extra_files_follow(rig):

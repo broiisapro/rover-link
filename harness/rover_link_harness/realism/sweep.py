@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import shutil
 import sys
 from collections.abc import Callable, Sequence
@@ -49,7 +50,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from rover_link_harness import sweep
 from rover_link_harness.compose import SIDES, Compose, ComposeError, Run, one_line, run_command
 from rover_link_harness.impair.base import ImpairError
-from rover_link_harness.impair.netem import NetemBackend, readback_matches
+from rover_link_harness.impair.netem import NetemBackend, parse_readback, readback_matches
 from rover_link_harness.realism.scenario import SCENARIO_DIR, Scenario, load_scenario
 from rover_link_harness.realism.scenario import schedule as scenario_schedule
 from rover_link_harness.schemas import ConditionParams, ProbeResult, Readback
@@ -220,6 +221,23 @@ def subjects(matrix: RealismMatrix, seed: int, data_dir: Path | str = DATA_DIR) 
     ]
 
 
+def link_in_place(qdiscs: str, classes: str) -> dict:
+    """What tc shows of a player's link, in the units ``readback_matches`` takes.
+
+    The player's rate is an htb class, because the tbf of a fixed condition
+    can't be changed while it runs. tc prints classes as text only.
+    """
+    shown = json.loads(qdiscs)
+    link = parse_readback(shown)
+    rate = re.search(r"^class htb 10:1 .*?\brate (\d+)([KMG]?)bit\b", classes, re.MULTILINE)
+    if rate:
+        link["rate_kbit"] = int(rate[1]) * 1000 ** " KMG".index(rate[2] or " ") / 1000
+    for entry in shown:
+        if entry.get("kind") == "bfifo":
+            link["queue_bytes"] = entry["options"]["limit"]
+    return link
+
+
 def first_step(steps: Sequence[Step]) -> ConditionParams:
     """What ``condition.json`` calls the condition: the link during the warm-up."""
     step = steps[0]
@@ -296,14 +314,15 @@ class TracePlayers:
 
     def _wait_for(
         self, side: str, interfaces: NetemBackend, cond: ConditionParams, until_ns: int
-    ) -> list:
-        command = ["tc", "-j", "qdisc", "show", "dev", interfaces.interface(side)]
+    ) -> dict:
+        shown = ["show", "dev", interfaces.interface(side)]
         while True:
-            result = self._compose.exec_in(side, command)
-            if result.returncode == 0:
-                shown = json.loads(result.stdout)
-                if readback_matches(cond, shown):
-                    return shown
+            qdiscs = self._compose.exec_in(side, ["tc", "-j", "qdisc", *shown])
+            classes = self._compose.exec_in(side, ["tc", "class", *shown])
+            if qdiscs.returncode == 0 and classes.returncode == 0:
+                link = link_in_place(qdiscs.stdout, classes.stdout)
+                if readback_matches(cond, link):
+                    return link
             if self._clock.now_ns() >= until_ns:
                 logs = self._compose.compose_output("logs", "--tail", "5", f"impair-{side}")
                 reason = one_line(logs.stdout + logs.stderr) or "it said nothing"
