@@ -169,3 +169,31 @@ def test_a_codec_change_rebuilds_the_decoder_and_starts_a_clean_count() -> None:
     assert harness.decoders[0].stopped
     assert [decoder.codec for decoder in harness.decoders] == ["h264", "h265"]
     assert harness.displayable() == {1: True, 2: False, 3: True}
+
+
+def test_an_encoder_restart_is_a_new_stream_not_a_run_of_old_copies() -> None:
+    harness = Harness()
+    frames = load("h264", 3)
+    harness.receive(500, frames[0].data, "h264", True)
+    harness.receive(501, frames[1].data, "h264", False)
+
+    # The restarted encoder counts from 1 again. Its first frame was lost, so
+    # nothing may be shown until its next keyframe.
+    t_ns = START_NS + 502 * T_NS
+    for seq, frame in ((2, frames[1]), (3, frames[2]), (4, frames[3]), (5, frames[4])):
+        msg = SimpleNamespace(frame_seq=seq, codec="h264", data=frame.data)
+        harness.receiver.on_frame(msg, t_ns + seq * T_NS)
+        harness.receiver.drain(t_ns + seq * T_NS)
+
+    assert harness.displayable() == {500: True, 501: True, 2: False, 3: False, 4: True, 5: True}
+    assert [request.reason for request in harness.requests] == ["startup", "startup"]
+    assert harness.receiver.report(t_ns + 6 * T_NS).frame_loss_pct == 0.0
+
+
+def test_a_late_old_frame_is_not_taken_for_a_restart() -> None:
+    harness = Harness()
+    frames = load("h264", 1)
+    harness.receive(40, frames[0].data, "h264", True)
+    harness.receive(10, frames[1].data, "h264", True)
+    harness.receive(41, frames[2].data, "h264", True)
+    assert harness.displayable() == {40: True, 41: True}

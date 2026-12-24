@@ -17,6 +17,10 @@ from rover_video.stall import StallStats, StallTracker
 
 DEFAULT_REPORT_WINDOW_S = 2.0
 
+# A second copy arrives a frame or two late. A frame number further back than
+# this (2 s of video) means the encoder restarted and counts from 1 again.
+RESTART_FRAMES = 30
+
 
 @dataclass(frozen=True)
 class FrameRecord:
@@ -166,6 +170,10 @@ class DuplicateFilter:
         self._highest = seq
         return True
 
+    def is_restart(self, frame_seq: int) -> bool:
+        """True when the numbers jumped back too far for a late copy."""
+        return self._highest is not None and self._highest - int(frame_seq) > RESTART_FRAMES
+
 
 class ReceiverCore:
     """Displayability and stall accounting over completed frames.
@@ -199,6 +207,10 @@ class ReceiverCore:
             displayable=bool(displayable),
             keyframe=bool(keyframe),
         )
+
+    def restart(self) -> None:
+        """Expect new frame numbers; the stall clock keeps running."""
+        self._displayable = DisplayableTracker()
 
     def stats(self, now_ns: int) -> StallStats:
         return self._stall.stats(now_ns)
