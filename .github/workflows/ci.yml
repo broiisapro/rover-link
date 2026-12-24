@@ -14,8 +14,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        script: [old, new]
-        variant: [both, rover, base, long]
+        setting: [asis, rx8, close5]
+        variant: [both, rover]
     env:
       RL_IMAGE: rover-link:ci
     steps:
@@ -24,14 +24,20 @@ jobs:
         with:
           version: "0.13.1"
       - run: uv sync --frozen
-      - if: matrix.script == 'old'
-        run: cat old-entrypoint.sh > docker/entrypoint.sh
+      - run: cat old-entrypoint.sh > docker/entrypoint.sh
+      - if: matrix.setting == 'close5'
+        run: |
+          sed -i 's/wait_before_close: 60000000/wait_before_close: 5000000/' configs/profiles/tuned/zenoh_router.json5
+          git diff --stat -- configs
       - run: make image
-      - run: uv run python window.py ${{ matrix.variant }} 6
+      - run: |
+          printf 'FROM rover-link:ci\nUSER root\nRUN apt-get update -qq && apt-get install -y -qq gdb >/dev/null\n' | docker build -q -t gdb -
+      - run: uv run python window.py ${{ matrix.variant }} 8 ${{ matrix.setting }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: window-${{ matrix.script }}-${{ matrix.variant }}
+          name: window-${{ matrix.setting }}-${{ matrix.variant }}
           path: |
             runs/**/zenohd.log
+            runs/**/threads.txt
             runs/**/zenoh_events.jsonl
