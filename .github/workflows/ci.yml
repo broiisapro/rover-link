@@ -161,17 +161,11 @@ jobs:
         id: some_tests
         if: steps.netem.outputs.available == 'false'
         run: |
-          uv run pytest tests/integration -m docker -q \
-            --ignore=tests/integration/test_netem_apply.py \
-            --ignore=tests/integration/test_bypass.py \
-            --ignore=tests/integration/test_sweep_smoke.py \
-            --ignore=tests/integration/test_link_monitor.py \
-            --ignore=tests/integration/test_heartbeat_estop.py \
-            --ignore=tests/integration/test_radio_health.py \
-            --ignore=tests/integration/test_abr_closed_loop.py \
-            --ignore=tests/integration/test_session_stability.py \
-            --ignore=tests/integration/test_video_resilience.py \
-            --ignore=tests/integration/test_zenoh_priority.py
+          # Every file that shapes the link says so in one of these words.
+          mapfile -t shaping < <(grep -lE 'netem|"apply"|import bypass|bypass-check' \
+            tests/integration/test_*.py)
+          printf 'left out: %s\n' "${shaping[@]}"
+          uv run pytest tests/integration -m docker -q "${shaping[@]/#/--ignore=}"
       - name: smoke gate
         id: gate
         if: needs.changes.outputs.stack != 'false' && steps.netem.outputs.available != 'false'
@@ -188,15 +182,19 @@ jobs:
           uv run rover-link analyze results/ci_smoke
           uv run rover-link gate results/ci_smoke --gates configs/gates/ci_smoke.yaml \
             | tee gate.txt
-      - name: keep the measurements of a failed gate
-        if: failure() && steps.gate.outcome == 'failure'
+      # The router logs too: without them a stack that did not start, or lost its
+      # link, cannot be explained afterwards.
+      - name: keep the logs of a failed run
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: smoke-measurements
+          name: failed-run
           path: |
             results/ci_smoke
-            runs/quick-*/**/*.jsonl
+            runs/**/*.jsonl
+            runs/**/*.log
           if-no-files-found: ignore
+          retention-days: 14
       # Written last, so that it says what happened and not what was planned.
       - name: summary
         if: always() && needs.changes.outputs.stack != 'false'
