@@ -76,8 +76,8 @@ restarts that window. While not `ARMED`, commanded velocity is zero.
 
 - `/sim_node` parameter `tier_hz` (float, 10/5/2 only, others rejected with a
   reason) and `/science_node` parameter `science_rate_kbps` (float, 0 =
-  unlimited) are the governor's levers (K30); the governor already writes both
-  at runtime.
+  unlimited) are the governor's levers; the governor already writes both at
+  runtime, through a parameter client.
 - `estop_events.jsonl` events (`failsafe_engaged`, `failsafe_rearmed`,
   `operator_estop`, `operator_clear`) are the failsafe evidence for the sweep
   metrics and the bypass check.
@@ -91,10 +91,10 @@ restarts that window. While not `ARMED`, commanded velocity is zero.
 
 ## Deviations from the plan
 
-- PRD §4 names `rover_teleop/receiver_node.py`; the foundation's frozen entry
-  point (and K15's `pub_node` table) calls it `teleop_receiver_node`. Same
-  node, same behaviour.
-- `science_rate_kbps` is a `DOUBLE` (K30), so the literal
+- The plan named this node `rover_teleop/receiver_node.py`; the entry point set
+  up in the foundation, which the rover launch file starts, is
+  `teleop_receiver_node`. Same node, same behaviour.
+- `science_rate_kbps` is declared as a `DOUBLE`, so the literal
   `ros2 param set /science_node science_rate_kbps 64` is rejected
   (`Wrong parameter type, expected 'Type.DOUBLE' got 'Type.INTEGER'`); the
   checkpoint was run as `64.0`.
@@ -109,7 +109,7 @@ restarts that window. While not `ARMED`, commanded velocity is zero.
 
 - Heartbeat delivery is best-effort depth 1 by design. Under a heavily loaded
   host a delivery gap above 500 ms trips the failsafe (one 730 ms gap observed
-  while six agents and CI shared the machine); it re-arms automatically, and
+  while other builds and CI shared the machine); it re-arms automatically, and
   published sweeps run solo.
 - `estop_events.jsonl` can legitimately be empty on a clean start; consumers
   must not require events, only validate those that exist.
