@@ -18,7 +18,9 @@ The estimator is instead congestion-window shaped:
   Congestion means either the report's frame loss is above
   ``loss_threshold_pct`` or the link monitor's RTT p50 is
   above ``rtt_inflation_ratio`` times its minimum over the last
-  ``rtt_window_s`` seconds (a queue building on the path).
+  ``rtt_window_s`` seconds and has risen by at least ``rtt_inflation_min_ms``
+  (a queue building on the path). The ratio alone would call 2 ms of
+  scheduling noise on a 3 ms link a queue.
 * On a congestion signal it backs off multiplicatively by
   ``decrease_factor`` per second.
 * The estimate never falls below the largest delivered throughput seen in
@@ -76,6 +78,7 @@ DEFAULT_SLOW_START_FACTOR = 2.0
 DEFAULT_DECREASE_FACTOR = 0.8
 DEFAULT_LOSS_THRESHOLD_PCT = 5.0
 DEFAULT_RTT_INFLATION_RATIO = 1.5
+DEFAULT_RTT_INFLATION_MIN_MS = 0.0
 DEFAULT_RTT_WINDOW_S = 10.0
 DEFAULT_STALENESS_S = 2.0
 
@@ -109,6 +112,7 @@ class CapacityConfig:
     decrease_factor: float = DEFAULT_DECREASE_FACTOR
     loss_threshold_pct: float = DEFAULT_LOSS_THRESHOLD_PCT
     rtt_inflation_ratio: float = DEFAULT_RTT_INFLATION_RATIO
+    rtt_inflation_min_ms: float = DEFAULT_RTT_INFLATION_MIN_MS
     rtt_window_s: float = DEFAULT_RTT_WINDOW_S
     delivered_window_s: float = DEFAULT_WINDOW_S
     staleness_s: float = DEFAULT_STALENESS_S
@@ -145,6 +149,7 @@ def load_capacity_config(profile: str) -> CapacityConfig:
         "decrease_factor",
         "loss_threshold_pct",
         "rtt_inflation_ratio",
+        "rtt_inflation_min_ms",
         "rtt_window_s",
         "delivered_window_s",
         "staleness_s",
@@ -162,6 +167,7 @@ def load_capacity_config(profile: str) -> CapacityConfig:
         decrease_factor=_number(raw, "decrease_factor", DEFAULT_DECREASE_FACTOR),
         loss_threshold_pct=_number(raw, "loss_threshold_pct", DEFAULT_LOSS_THRESHOLD_PCT),
         rtt_inflation_ratio=_number(raw, "rtt_inflation_ratio", DEFAULT_RTT_INFLATION_RATIO),
+        rtt_inflation_min_ms=_number(raw, "rtt_inflation_min_ms", DEFAULT_RTT_INFLATION_MIN_MS),
         rtt_window_s=_number(raw, "rtt_window_s", DEFAULT_RTT_WINDOW_S),
         delivered_window_s=_number(raw, "delivered_window_s", DEFAULT_WINDOW_S),
         staleness_s=_number(raw, "staleness_s", DEFAULT_STALENESS_S),
@@ -176,6 +182,8 @@ def load_capacity_config(profile: str) -> CapacityConfig:
         raise ValueError(f"{path}: capacity.slow_start_factor must be above 1")
     if cfg.rtt_inflation_ratio <= 1.0:
         raise ValueError(f"{path}: capacity.rtt_inflation_ratio must be above 1")
+    if cfg.rtt_inflation_min_ms < 0:
+        raise ValueError(f"{path}: capacity.rtt_inflation_min_ms must not be negative")
     if cfg.rtt_window_s <= 0 or cfg.delivered_window_s <= 0:
         raise ValueError(f"{path}: capacity windows must be positive")
     if cfg.staleness_s <= 0:
@@ -203,6 +211,7 @@ class CapacityEstimator:
         rtt_inflation_ratio: float = DEFAULT_RTT_INFLATION_RATIO,
         rtt_window_s: float = DEFAULT_RTT_WINDOW_S,
         staleness_s: float = DEFAULT_STALENESS_S,
+        rtt_inflation_min_ms: float = DEFAULT_RTT_INFLATION_MIN_MS,
     ) -> None:
         if window_s <= 0:
             raise ValueError("window_s must be positive")
@@ -218,6 +227,8 @@ class CapacityEstimator:
             raise ValueError("increase_kbps_per_s must be positive")
         if slow_start_factor <= 1.0:
             raise ValueError("slow_start_factor must be above 1")
+        if rtt_inflation_min_ms < 0:
+            raise ValueError("rtt_inflation_min_ms must not be negative")
         self.window_s = float(window_s)
         self.min_kbps = float(min_kbps)
         self.max_kbps = float(max_kbps)
@@ -229,6 +240,7 @@ class CapacityEstimator:
         self.decrease_factor = float(decrease_factor)
         self.loss_threshold_pct = float(loss_threshold_pct)
         self.rtt_inflation_ratio = float(rtt_inflation_ratio)
+        self.rtt_inflation_min_ms = float(rtt_inflation_min_ms)
         self.rtt_window_s = float(rtt_window_s)
         self.staleness_s = float(staleness_s)
         self.capacity_kbps = self._clamp(self.initial_kbps)
@@ -249,6 +261,7 @@ class CapacityEstimator:
             decrease_factor=cfg.decrease_factor,
             loss_threshold_pct=cfg.loss_threshold_pct,
             rtt_inflation_ratio=cfg.rtt_inflation_ratio,
+            rtt_inflation_min_ms=cfg.rtt_inflation_min_ms,
             rtt_window_s=cfg.rtt_window_s,
             staleness_s=cfg.staleness_s,
         )
@@ -317,6 +330,7 @@ class CapacityEstimator:
             rtt_min is not None
             and not math.isnan(rtt_ms)
             and rtt_ms > self.rtt_inflation_ratio * rtt_min
+            and rtt_ms - rtt_min >= self.rtt_inflation_min_ms
         )
 
         reported = [
