@@ -128,9 +128,14 @@ outage stays behind the plan by the distance it missed.
     wall clock, so a pause isn't driven in one jump.
   - An operator stop during a return with Nav2 ends the return. Lifting the stop
     doesn't start it again; that takes a new mode.
-- **Two limits remain.** If the base's clock is set back, heartbeats count as
-  older than the last clear, and only the reliable command engages the stop.
-  And a restarted `sim_node` begins at (0, 0) again, wherever the rover was.
+- **Three limits remain.**
+  - If the base's clock is set back, heartbeats count as older than the last
+    clear, and only the reliable command engages the stop.
+  - A restarted `sim_node` begins at (0, 0) again, wherever the rover was.
+  - It also obeys the operator until it hears a mode, which a mode manager
+    repeats once a second without a guarantee that it arrives. If none arrives
+    within the first second of heartbeats, the operator can drive although the
+    rover should be holding.
 - **Initial latched e-stop.** `heartbeat_node` publishes one `EStop` with
   `reason: initial_state` at startup. Readiness requires one message per
   subscribed topic on a fresh stack, and the command is transient-local, so a
