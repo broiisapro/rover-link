@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Readiness check: wait until every topic this side subscribes to has
 delivered at least one message, except those marked `wait_ready: false` in the
-topic table, which a healthy stack may stay silent on. On a profile whose
-routers also use UDP, wait for that link too. Prints READY: n/n topics or
-NOT READY: missing: <topics> and exits 0 or 1.
+topic table, which a healthy stack may stay silent on. Video may arrive as whole
+frames or, with error correction, as shards. On a profile whose routers also use
+UDP, wait for that link too. Prints READY: n/n topics or NOT READY: missing:
+<topics> and exits 0 or 1.
 """
 
 from __future__ import annotations
@@ -22,6 +23,9 @@ from rover_link_common import topics
 from rover_link_common.paths import config_dir
 from rover_link_common.qos import profile_for
 
+# Topics whose messages can come on another topic instead, depending on a setting.
+INSTEAD = {"/rl/video/frames": "/rl/video/shard"}
+
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # How the router logs, at debug level, that a link opens and that it ends.
 LINK_UP = re.compile(
@@ -31,6 +35,11 @@ LINK_UP = re.compile(
 )
 LINK_LOST = re.compile(r"[RT]X task failed: (?P<src>udp/\S+) => (?P<dst>udp/.+?:\d+):")
 SESSION_LOST = re.compile(r"\[(?P<self>\w+)\] Closing transport with peer: (?P<peer>\w+)")
+
+
+def still_missing(wanted: set[str], seen: set[str]) -> set[str]:
+    """The topics that delivered nothing, neither themselves nor on their stand-in."""
+    return {name for name in wanted if name not in seen and INSTEAD.get(name) not in seen}
 
 
 def udp_links_wanted(profile: str) -> int:
@@ -86,6 +95,13 @@ def main(argv: list[str] | None = None) -> int:
         print("NOT READY: no topics for this side", flush=True)
         return 1
 
+    wanted = {spec.name for spec in specs}
+    stand_ins = [
+        spec
+        for name, spec in topics.by_name().items()
+        if name in {INSTEAD.get(topic) for topic in wanted}
+    ]
+
     # Messages cross without the UDP link too: the routers fall back to TCP. A
     # measurement that starts like that describes a different link, and nothing
     # in its results says so.
@@ -105,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
         return callback
 
     subscriptions = []
-    for spec in specs:
+    for spec in [*specs, *stand_ins]:
         subscriptions.append(
             node.create_subscription(
                 topics.msg_class(spec),
@@ -121,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
         while time.monotonic() < deadline:
             rclpy.spin_once(node, timeout_sec=0.2)
             with lock:
-                all_seen = len(seen) == len(specs)
+                all_seen = not still_missing(wanted, seen)
             if all_seen and udp_links_up(router_log) >= links_wanted:
                 ready = True
                 break
@@ -130,9 +146,9 @@ def main(argv: list[str] | None = None) -> int:
         rclpy.try_shutdown()
 
     if ready:
-        print(f"READY: {len(seen)}/{len(specs)} topics", flush=True)
+        print(f"READY: {len(wanted)}/{len(wanted)} topics", flush=True)
         return 0
-    missing = sorted({spec.name for spec in specs} - seen)
+    missing = sorted(still_missing(wanted, seen))
     links = udp_links_up(router_log)
     if links < links_wanted:
         missing.append(f"UDP router link ({links}/{links_wanted})")
