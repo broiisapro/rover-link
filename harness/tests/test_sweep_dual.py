@@ -60,7 +60,8 @@ class FakeTc:
         argv = list(argv)
         if argv[:4] == ["tc", "-j", "qdisc", "show"]:
             queue = self.queues.get((side, argv[5]))
-            return done(json.dumps([queue["shown"]] if queue else [{"kind": "noqueue"}]))
+            below = [queue["below"]] if queue and queue["below"] else []
+            return done(json.dumps([queue["shown"], *below] if queue else [{"kind": "noqueue"}]))
         assert argv[:2] == ["tc", "qdisc"] and argv[3] == "dev", argv
         action, key, rest = argv[2], (side, argv[4]), argv[5:]
         if action == "del":
@@ -69,17 +70,29 @@ class FakeTc:
             del self.queues[key]
             self.bare.append(key)
             return done()
+        if rest[0] == "parent":
+            if key in self.ignored:
+                return done()
+            assert rest[1] == self.queues[key]["handle"] + "1", "below another qdisc"
+            spec = dict(zip(rest[5::2], rest[6::2], strict=True))
+            rate, burst = int(spec["rate"].removesuffix("kbit")) * 125, int(spec["burst"])
+            lat = round((int(spec["limit"]) - burst) / rate * 1e6)
+            options = {"rate": rate, "burst": burst, "lat": lat}
+            self.queues[key]["below"] = {"kind": "tbf", "parent": rest[1], "options": options}
+            return done()
         assert rest[0] == "root"
         handle = rest[2] if rest[1] == "handle" else "8001:"
         clauses = rest[rest.index("netem") + 1 :]
         old = self.queues.get(key)
         if action == "add" and old:
             return done(code=2, stderr="Error: Exclusivity flag on, cannot modify.")
-        kept = old["shown"]["options"] if old and old["handle"] == handle else {}
+        same = old and old["handle"] == handle
+        kept = old["shown"]["options"] if same else {}
         if key not in self.ignored:
             options = {"limit": 1000} | kept | self.options(clauses)
             self.queues[key] = {
                 "handle": handle,
+                "below": old["below"] if same else None,
                 "shown": {"kind": "netem", "root": True, "options": options},
             }
         return done()
@@ -121,8 +134,9 @@ def test_each_radio_gets_its_own_impairment_on_both_sides(tc, backend):
     for side in ("rover", "base"):
         assert (tc.loss(side, "radio900"), tc.loss(side, "radio24")) == (1, 5)
         assert set(getattr(readback, side)) == {"radio900", "radio24"}
-        shown = getattr(readback, side)["radio900"][0]["options"]
-        assert shown["rate"]["rate"] == 250 * 1000 / 8
+        netem, queue = getattr(readback, side)["radio900"]
+        assert "rate" not in netem["options"]
+        assert queue["options"]["rate"] == 250 * 1000 / 8
     assert readback.ok
 
     backend.clear()
