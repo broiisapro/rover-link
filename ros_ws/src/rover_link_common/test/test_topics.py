@@ -1,5 +1,6 @@
 """The topic table contract."""
 
+import pytest
 from rover_link_common import topics
 from rover_link_common.classes import TopicClass
 
@@ -36,12 +37,30 @@ EXPECTED_NAMES = {
     "/rl/link/quality/rover",
     "/rl/link/quality/base",
     "/rl/budget/allocation",
+    "/rl/video/shard",
+    "/rl/video/thumb_stream",
+    "/rl/link/radio_health",
+    "/rl/video/mode",
+    "/rl/link/probe_radio900",
+    "/rl/link/probe_radio24",
+}
+
+# Topics a healthy stack may stay silent on: they carry a message only when
+# something happens, or only when an optional feature is on.
+NOT_WAITED_FOR = {
+    "/rl/video/keyframe_request",
+    "/rl/video/shard",
+    "/rl/video/thumb_stream",
+    "/rl/link/radio_health",
+    "/rl/video/mode",
+    "/rl/link/probe_radio900",
+    "/rl/link/probe_radio24",
 }
 
 
 def test_topic_table_contract():
     specs = topics.load()
-    assert len(specs) == 18
+    assert len(specs) == len(EXPECTED_NAMES)
     assert {spec.name for spec in specs} == EXPECTED_NAMES
 
     for spec in specs:
@@ -57,3 +76,58 @@ def test_by_name_covers_every_topic():
     assert set(table) == EXPECTED_NAMES
     assert table["/rl/video/thumb"].type == "sensor_msgs/msg/Image"
     assert table["/rl/rover/state"].sub == ("base", "rover")
+
+
+def test_readiness_waits_only_for_topics_that_always_publish():
+    assert {spec.name for spec in topics.load() if not spec.wait_ready} == NOT_WAITED_FOR
+
+
+def test_radio_is_set_only_on_the_per_radio_probes():
+    radios = {spec.name: spec.radio for spec in topics.load() if spec.radio is not None}
+    assert radios == {
+        "/rl/link/probe_radio900": "radio900",
+        "/rl/link/probe_radio24": "radio24",
+    }
+
+
+def test_radio_probes_reach_both_sides():
+    # The base answers on the topic it was probed on, so the reply crosses the
+    # radio under test. Both sides therefore have to receive it.
+    table = topics.by_name()
+    for name in ("/rl/link/probe_radio900", "/rl/link/probe_radio24"):
+        assert set(table[name].sub) == {"rover", "base"}
+
+
+def _write_table(tmp_path, **fields):
+    entry = {
+        "name": "/rl/x",
+        "type": "rover_link_msgs/msg/LinkProbe",
+        "class": "link",
+        "pub": "rover",
+        "pub_node": "link_monitor/monitor_node",
+        "sub": "[base]",
+        **fields,
+    }
+    body = "".join(f"    {key}: {value}\n" for key, value in entry.items())
+    path = tmp_path / "topics.yaml"
+    path.write_text("topics:\n  -\n" + body, encoding="utf-8")
+    return str(path)
+
+
+def test_optional_fields_have_defaults(tmp_path):
+    (spec,) = topics.load(_write_table(tmp_path))
+    assert spec.radio is None
+    assert spec.wait_ready is True
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"radio": "radio5"}, "unknown radio"),
+        ({"wait_ready": '"false"'}, "wait_ready"),
+        ({"surprise": "1"}, "unknown field"),
+    ],
+)
+def test_bad_optional_fields_raise(tmp_path, fields, message):
+    with pytest.raises(ValueError, match=message):
+        topics.load(_write_table(tmp_path, **fields))
