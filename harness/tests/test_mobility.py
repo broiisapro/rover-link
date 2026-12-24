@@ -236,6 +236,28 @@ def test_every_seed_and_model_has_its_own_random_numbers(monkeypatch):
     assert len(used) == len(set(used)) == 2 * len(SEEDS)
 
 
+def test_the_rover_can_not_work_out_the_fades(monkeypatch):
+    """It knows the seed of the run, so that alone must not give the link away.
+
+    The channel's own seed is in the scenario file, which the nodes never see.
+    """
+    drawn = []
+    make = np.random.default_rng
+
+    def recording(seed):
+        if not isinstance(seed, np.random.Generator):
+            drawn.append(list(seed))
+        return make(seed)
+
+    monkeypatch.setattr(np.random, "default_rng", recording)
+    for name, scenario in SCENARIOS.items():
+        other = changed(name, channel=scenario.channel.model_dump() | {"seed": 1})
+        assert loss_of(schedule(scenario, 42)).tolist() != loss_of(schedule(other, 42)).tolist()
+        # Both models need the secret one: neither stream may be the run's seed and a number.
+        assert [numbers[0] for numbers in drawn] == [scenario.channel.seed] * 2 + [1] * 2
+        drawn.clear()
+
+
 def test_a_weak_signal_is_never_an_outage():
     channel = SCENARIOS["ridge_occlusion"].channel.model_dump() | {"noise_floor_dbm": 0.0}
     steps = schedule(changed("ridge_occlusion", channel=channel), 42)

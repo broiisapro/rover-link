@@ -271,18 +271,20 @@ def test_repetition_that_delivered_nothing_counts_as_the_worst(tmp_path):
     a, b = load_static(tmp_path, "tuned")
     assert a.metrics.teleop_p95_ms == 300
     assert math.isnan(b.metrics.teleop_p95_ms)
-    # Not one picture shown: the video stood still the whole time.
-    assert a.metrics.video_stall_pct == 100
+    # The receivers logged nothing, so nobody knows how the video was.
+    assert math.isnan(a.metrics.video_stall_pct)
 
 
 def test_mean_error():
     pairs = [
         (Metrics(120, 10), Metrics(100, 20)),  # 20 % and 50 %, 10 points
         (Metrics(90, 5), Metrics(100, 0)),  # 10 %, no relative stall error, 5 points
-        (Metrics(NAN, 100), Metrics(400, NAN)),  # no latency error, stall exact
+        (Metrics(NAN, 100), Metrics(400, 100)),  # no latency error, stall exact
+        (Metrics(100, 10), Metrics(NAN, NAN)),  # nothing was logged: counts nowhere
     ]
     error = mean_error(pairs)
-    assert error.windows == 3
+    assert error.windows == 4
+    assert error.video_stall_compared == 3
     assert error.teleop_p95_mape_pct == pytest.approx(15)
     assert error.teleop_p95_scored == 2
     assert error.video_stall_mape_pct == pytest.approx(25)
@@ -300,3 +302,11 @@ def test_mean_error_of_nothing_is_not_zero():
     assert math.isnan(error.teleop_p95_mape_pct) and math.isnan(error.video_stall_mape_pct)
     assert error.video_stall_mae_points == 0
     assert math.isnan(mean_error([]).video_stall_mae_points)
+
+
+@pytest.mark.parametrize(("observed", "scored"), [(0.0, 0), (3e-9, 0), (0.9, 0), (1.3, 1)])
+def test_the_edge_of_a_stall_has_no_relative_error(observed, scored):
+    error = mean_error([(Metrics(100.0, 10.0), Metrics(100.0, observed))])
+    assert error.video_stall_scored == scored
+    assert math.isnan(error.video_stall_mape_pct) is (scored == 0)
+    assert error.video_stall_mae_points == pytest.approx(10.0 - observed)
