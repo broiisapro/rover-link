@@ -26,15 +26,25 @@ The measurements are chosen so that host load cannot change the verdict:
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
 
 import pytest
 from rover_link_harness import conditions
-from rover_link_harness.impair.netem import parse_readback, readback_matches
+from rover_link_harness.impair.netem import (
+    NetemBackend,
+    parse_readback,
+    queue_bytes,
+    readback_matches,
+)
 from rover_link_harness.schemas import ConditionParams
+from rover_link_harness.sweep import load_matrix
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -71,7 +81,11 @@ class PingStats(NamedTuple):
 
 
 @pytest.fixture(autouse=True)
-def clean_impairment(stack):
+def clean_impairment(request):
+    if "stack" not in request.fixturenames:
+        yield
+        return
+    stack = request.getfixturevalue("stack")
     clear_condition(stack)
     yield
     clear_condition(stack)
@@ -221,3 +235,111 @@ def test_clear_restores_clean_rtt(stack):
     assert stats.min_ms < 1.0, stats
     for side in ("rover", "base"):
         assert parse_readback(readback(stack, side))["present"] is False
+
+
+# One end of a stream of UDP packets. The receiver prints how long each packet
+# took; both ends run on one machine and share its clock.
+UDP_PEER = """
+import json, socket, sys, time
+role, port = sys.argv[1], int(sys.argv[2])
+udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+if role == "receive":
+    udp.bind(("0.0.0.0", port))
+    udp.settimeout(20)
+    took = []
+    try:
+        while True:
+            sent = int(udp.recv(2048)[:20])
+            took.append((time.time_ns() - sent) / 1e6)
+            udp.settimeout(2)
+    except TimeoutError:
+        print(json.dumps(took))
+else:
+    host, size, rate, count = sys.argv[3], *map(int, sys.argv[4:])
+    start = time.monotonic()
+    for n in range(count):
+        time.sleep(max(0, start + n / rate - time.monotonic()))
+        udp.sendto(b"%020d" % time.time_ns() + bytes(size - 20), (host, port))
+"""
+HEADER_BYTES = 42  # Ethernet, IP and UDP
+
+
+@pytest.fixture(scope="module")
+def pair():
+    """Two containers with nothing in them but the link: no other traffic."""
+    name = f"rl-it-link-{uuid.uuid4().hex[:8]}"
+
+    def docker(*args: str, timeout: float = 60.0) -> subprocess.CompletedProcess:
+        return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
+
+    def exec_in(side, argv):
+        return docker("exec", f"{name}-{side}", *argv)
+
+    try:
+        assert docker("network", "create", name).returncode == 0
+        for side in ("rover", "base"):
+            started = docker(
+                *("run", "-d", "--rm", "--name", f"{name}-{side}", "--network", name),
+                *("--network-alias", side, "--cap-add", "NET_ADMIN", "--entrypoint", "sleep"),
+                *(os.environ.get("RL_IMAGE") or "rover-link:dev", "1200"),
+            )
+            assert started.returncode == 0, started.stderr
+        yield exec_in
+    finally:
+        docker("rm", "-f", f"{name}-rover", f"{name}-base")
+        docker("network", "rm", name)
+
+
+def send(exec_in, port: int, *, kbit: float, size: int, seconds: float) -> tuple[float, list]:
+    """Send from base to rover; return the lost share in % and the delays in ms."""
+    rate = round(kbit * 125 / (size + HEADER_BYTES))
+    count = round(rate * seconds)
+    with ThreadPoolExecutor(1) as pool:
+        receiver = pool.submit(exec_in, "rover", ["python3", "-c", UDP_PEER, "receive", str(port)])
+        time.sleep(0.5)
+        numbers = [str(n) for n in (size, rate, count)]
+        sender = exec_in("base", ["python3", "-c", UDP_PEER, "send", str(port), "rover", *numbers])
+        assert sender.returncode == 0, sender.stderr
+        took = sorted(json.loads(receiver.result().stdout))
+    return 100 * (1 - len(took) / count), took
+
+
+def capped_links() -> list[ConditionParams]:
+    """Every rate-capped link of the sweeps, without the loss they ask for."""
+    links = {}
+    for name in ("quick", "full"):
+        for condition in load_matrix(REPO_ROOT / "configs" / "sweeps" / f"{name}.yaml").conditions:
+            if condition.rate_kbit:
+                link = ConditionParams(
+                    loss_pct=0,
+                    loss_model="bernoulli",
+                    delay_ms=condition.delay_ms,
+                    jitter_ms=condition.jitter_ms,
+                    rate_kbit=condition.rate_kbit,
+                )
+                links[link.rate_kbit, link.delay_ms, link.jitter_ms] = link
+    return [links[key] for key in sorted(links)]
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize("link", capped_links(), ids=lambda p: f"r{p.rate_kbit}_d{p.delay_ms}")
+def test_a_capped_link_drops_only_what_does_not_fit(pair, link):
+    """Nothing is lost at half the rate. Above it, packets queue first, then drop.
+
+    The queue used to count the packets that only wait out their delay as well: a
+    link of 1000 kbit/s with 300 ms passed 33 packets a second of any size.
+    """
+    NetemBackend(pair).apply(link)
+    queue_ms = queue_bytes(link.rate_kbit) * 8 / link.rate_kbit
+    port = 6000 + 2 * capped_links().index(link)
+
+    lost, took = send(pair, port, kbit=link.rate_kbit / 2, size=150, seconds=2)
+    print(f"half the rate: {lost:.1f} % lost, median {took[len(took) // 2]:.0f} ms")
+    assert lost <= 1.0
+    assert took[len(took) // 2] <= link.delay_ms + 30
+
+    lost, took = send(pair, port + 1, kbit=link.rate_kbit * 1.5, size=1200, seconds=3)
+    print(f"1.5 times the rate: {lost:.1f} % lost, median {took[len(took) // 2]:.0f} ms")
+    assert 20.0 <= lost <= 45.0  # a third, less what the queue still holds
+    waited = took[len(took) // 2] - link.delay_ms
+    assert 0.6 * queue_ms <= waited <= queue_ms + 50

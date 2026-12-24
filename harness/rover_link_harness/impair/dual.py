@@ -20,9 +20,9 @@ from rover_link_harness.impair.base import ImpairError
 from rover_link_harness.impair.netem import (
     SIDES,
     ContainerExec,
-    build_netem_args,
     delete_root_qdisc,
     parse_readback,
+    qdisc_commands,
     readback_matches,
 )
 from rover_link_harness.schemas import ConditionParams, Readback
@@ -101,11 +101,12 @@ class DualNetemBackend:
     def _replace(self, link: Link, params: ConditionParams) -> None:
         old = self._handles.get(link)
         handle = HANDLES[1] if old == HANDLES[0] else HANDLES[0]
-        self._run(
-            link,
-            ["tc", "qdisc", "replace", "dev", self.interfaces()[link], "root", "handle", handle]
-            + ["netem", *build_netem_args(params)],
-        )
+        # Another handle makes a new qdisc: under the old one, clauses that the new
+        # condition leaves out, and the queue below it, would stay.
+        for command in qdisc_commands(
+            self.interfaces()[link], params, verb="replace", handle=handle
+        ):
+            self._run(link, command)
         self._handles[link] = handle
 
     def apply(self, networks: Mapping[str, ConditionParams]) -> Readback:
