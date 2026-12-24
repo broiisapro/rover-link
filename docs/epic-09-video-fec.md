@@ -4,7 +4,7 @@
 
 Choose the erasure-coding library that a later change will use to protect video frames, and record what was checked. Epic 02 notes that packet loss turns into a larger share of lost frames (10 % packet loss measured about 24 % frame loss). The plan is to split each frame into `k` data shards plus `m` parity shards, send each shard as its own ROS message, and rebuild the frame from any `k` of them.
 
-This document covers the library and the module that wraps it (`rover_video/fec.py`). Nothing sends shards yet. Nothing here measures video quality, stalls or delivery over a lossy link, and it claims no improvement in any of them.
+This document covers the library, the module that wraps it (`rover_video/fec.py`) and how frames travel as shards. Error correction is off unless `fec_enabled` is set. Nothing here measures video quality, stalls or delivery over a lossy link, and it claims no improvement in any of them.
 
 **Choice: `reed-solomon-leopard==0.2.1`** (MIT; the Rust code compiled into it is permissive, see below).
 
@@ -164,6 +164,17 @@ Rejected, beyond the reasons in the table:
 - **pyeclib** is well maintained and permissively licensed, but its [80-byte header](https://github.com/openstack/liberasurecode/blob/master/include/erasurecode/erasurecode.h) goes on every shard. At 150 kbit/s an average frame is 1250 bytes, and 12 headers add 960. Its `isa_l_rs_vand` backend is also not MDS for every size, though the [ISA-L notes](https://github.com/intel/isa-l/blob/master/include/erasure_code.h) cover `k = 8` with up to 4 parity shards.
 - **reedsolo, pyfinite and galois** use a large part of the frame interval, or several intervals, for a single frame.
 
+## How frames travel as shards
+
+With `fec_enabled: true` on the encoder node, each frame of the full stream is sent as 8 data and 2 parity `VideoShard` messages on `/rl/video/shard`, and nothing is sent on `/rl/video/frames`. The receiver needs no setting: it listens to both topics. Thumbnails are never split.
+
+- **Rebuilding.** A frame goes to the decoder as soon as any 8 of its shards are there. A frame that is not complete 133 ms (two frame intervals) after its first shard is given up and counts as lost, with the usual consequences: a keyframe request, and nothing displayable until the next keyframe. No part of an incomplete frame reaches the decoder.
+- **Order.** The decoder needs frames in order, so a complete frame waits for an older one that can still be completed, at most until that one's deadline. A frame of which nothing arrived holds nothing back.
+- **Bitrate.** The bitrate the governor allows covers the parity too: the encoder gets 8/10 of it. Otherwise turning error correction on would send more than the budget allows. The picture gets fewer bits in return.
+- **Load.** Every shard that arrives counts in the receiver report: parity, copies, and shards of frames that were given up. Message headers do not count, as before, but they matter more now, with 10 messages for each frame instead of one.
+- **Queue.** The video class keeps the newest one or two messages. The shards of one frame arrive together, so this topic keeps 32.
+- **Records.** `video_tx` and `video_rx` carry `fec_k` and `fec_m`, and `video_rx` also `shards_rx`, the number of different shards that arrived before the deadline. A receive record is written once that number is final, up to 133 ms after the frame was decoded.
+
 ## Interfaces for future epics
 
 - `rover_video.fec.encode(frame, k, m)` returns `k` data shards and then `m` parity shards, all of the same even length. With `m = 0`, which the package rejects, it returns the data shards alone.
@@ -172,7 +183,7 @@ Rejected, beyond the reasons in the table:
 
 ## Not yet built, not yet measured
 
-- Not built: sending and receiving shards, and the choice of `m` from measured loss.
+- Not built: the choice of `m` from measured loss. It is always 2 for now.
 - Not checked: speed inside the Linux image or on rover hardware.
 - Not checked: real H.264 frames, keyframes above 25 kB for timing, and `m = 3` for timing (recovery at `m = 3` was tested).
 - Not checked: the added cost of sending 8 to 12 ROS messages per frame, which may well exceed the coding time.

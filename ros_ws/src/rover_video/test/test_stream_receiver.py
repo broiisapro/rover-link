@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from recorded import CODECS, load, load_intra_refresh
+from rover_video.shards import DEADLINE_NS, split_frame
 from rover_video.stream_receiver import PENDING_TIMEOUT_NS, StreamReceiver, newest_picture
 
 T_NS = 1_000_000_000 // 15
@@ -318,3 +319,88 @@ def test_requests_repeat_until_a_cycle_starts_and_then_stop() -> None:
     # A repeat is due after 150 ms, so with every third frame. The cycles that
     # start at 10 and 20 end the asking, although the one from 10 is cut short.
     assert asked == [(0, "startup"), (5, "gap"), (8, "retry"), (16, "gap"), (19, "retry")]
+
+
+def _send_as_shards(
+    harness: Harness, seq: int, data: bytes, lost: set[int] = frozenset(), m: int = 2
+) -> int:
+    """Send one frame as shards; return the bytes that arrived."""
+    t_ns = START_NS + seq * T_NS
+    received = 0
+    for fields in split_frame(data, m):
+        if fields["shard_index"] not in lost:
+            received += len(fields["data"])
+            msg = SimpleNamespace(frame_seq=seq, codec="h264", **fields)
+            harness.receiver.on_shard(msg, t_ns)
+    harness.receiver.drain(t_ns)
+    return received
+
+
+def test_frames_sent_as_shards_are_decoded_exactly_as_sent() -> None:
+    harness = Harness()
+    frames = load("h264", 3)
+    losses = [set(), {0}, {3, 9}, {8, 9}, {6, 7}]
+    for seq, lost in enumerate(losses, start=1):
+        _send_as_shards(harness, seq, frames[seq - 1].data, lost)
+    harness.receiver.drain(START_NS + 5 * T_NS + DEADLINE_NS)
+
+    assert harness.decoders[0].pushed == [frame.data for frame in frames[:5]]
+    assert harness.displayable() == dict.fromkeys(range(1, 6), True)
+    assert [record["shards_rx"] for record in harness.records] == [10, 9, 8, 8, 8]
+    assert {(record["fec_k"], record["fec_m"]) for record in harness.records} == {(8, 2)}
+    assert harness.receiver.report(START_NS + 6 * T_NS).frame_loss_pct == 0.0
+
+
+def test_a_frame_that_cannot_be_rebuilt_is_a_lost_frame() -> None:
+    """Whatever came after it stays hidden until the next keyframe."""
+    harness = Harness()
+    frames = load("h264", 3)
+    for seq in range(1, 9):
+        _send_as_shards(harness, seq, frames[seq - 1].data, {0, 1, 2} if seq == 5 else set())
+    assert len(harness.decoders[0].pushed) == 7, "no part of frame 5 is decoded"
+    assert harness.displayable() == {
+        1: True,
+        2: True,
+        3: True,
+        4: True,
+        6: False,
+        7: True,
+        8: True,
+    }
+    assert [request.reason for request in harness.requests] == ["startup", "gap"]
+    assert harness.receiver.report(START_NS + 9 * T_NS).frame_loss_pct == pytest.approx(12.5)
+
+
+def test_every_received_shard_byte_is_reported() -> None:
+    harness = Harness()
+    frames = load("h264", 1)
+    received = _send_as_shards(harness, 1, frames[0].data)
+    received += _send_as_shards(harness, 1, frames[0].data)  # a copy of each
+    received += _send_as_shards(harness, 2, frames[1].data, lost={0, 1, 2, 3})  # lost
+    report = harness.receiver.report(START_NS + 3 * T_NS)
+    assert received > 2 * len(frames[0].data)
+    assert report.video_rx_kbps == pytest.approx(received * 8 / 1000 / report.window_s)
+    assert report.total_rx_kbps == report.video_rx_kbps
+    assert len(harness.decoders[0].pushed) == 1
+
+
+def test_shards_without_one_whole_frame_are_load_and_loss() -> None:
+    harness = Harness()
+    received = _send_as_shards(harness, 1, load("h264", 1)[0].data, lost={0, 1, 2})
+    report = harness.receiver.report(START_NS + 2 * T_NS)
+    assert report.video_rx_kbps == pytest.approx(received * 8 / 1000 / report.window_s)
+    assert report.frame_loss_pct == 100.0
+
+
+def test_records_wait_for_their_shard_count_but_keep_their_order() -> None:
+    harness = Harness()
+    frames = load("h264", 1)
+    _send_as_shards(harness, 1, frames[0].data, lost={9})
+    assert harness.records == [], "shard 9 may still come"
+    assert harness.receiver.stall_stats(START_NS + 2 * T_NS).stall_active is False
+    harness.receive(2, frames[1].data, "h264", True)
+    assert harness.records == []
+    harness.receiver.stop()
+    assert [record["frame_seq"] for record in harness.records] == [1, 2]
+    assert harness.records[0]["shards_rx"] == 9
+    assert "shards_rx" not in harness.records[1]

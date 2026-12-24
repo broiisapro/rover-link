@@ -33,6 +33,11 @@ the picture is scaled to ``low_res_width`` x ``low_res_height``.
 first with a gradual refresh of the picture. A request then asks for a refresh
 cycle, and the low-bitrate interval is ignored.
 
+With ``fec_enabled`` (off by default) every full-stream frame is sent as data
+and parity shards on ``/rl/video/shard`` instead of on ``/rl/video/frames``, so
+the base can rebuild a frame that lost a few. The bitrate target then covers
+the parity too. Thumbnails are never split.
+
 Message construction and command handling are plain functions/classes so they
 can be unit-tested without a ROS graph.
 """
@@ -48,13 +53,21 @@ from rover_link_common.classes import TopicClass
 from rover_link_common.events import EventWriter, now_ns, stream_path
 from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
-from rover_link_msgs.msg import BitrateCommand, KeyframeRequest, VideoFrame, VideoMode
+from rover_link_msgs.msg import (
+    BitrateCommand,
+    KeyframeRequest,
+    VideoFrame,
+    VideoMode,
+    VideoShard,
+)
 
 from rover_video.duplicate import FrameDuplicator, duplicate_limit_for
 from rover_video.keyframe import ForceKeyframeLimiter
 from rover_video.low_rate import LowRateInterval, SmallPicture
 from rover_video.pipeline import KEY_INT_MAX, AccessUnit, EncoderPipeline
 from rover_video.sender import FULL, THUMBNAIL, VideoSender
+from rover_video.shard_qos import SHARD_TOPIC, shard_qos
+from rover_video.shards import DATA_SHARDS, ProtectedEncoder, split_frame
 
 FRAMES_TOPIC = "/rl/video/frames"
 BITRATE_TOPIC = "/rl/video/bitrate_cmd"
@@ -141,6 +154,22 @@ def build_video_frame(
     return msg
 
 
+def build_video_shards(
+    unit: AccessUnit, frame_seq: int, codec: str, m: int, t_sent_ns: int
+) -> list[VideoShard]:
+    """Build the ``VideoShard`` messages for one access unit."""
+    return [
+        VideoShard(
+            t_sent_ns=int(t_sent_ns),
+            frame_seq=int(frame_seq),
+            keyframe=bool(unit.keyframe),
+            codec=codec,
+            **fields,
+        )
+        for fields in split_frame(unit.data, m)
+    ]
+
+
 def video_tx_record(
     unit: AccessUnit,
     frame_seq: int,
@@ -148,8 +177,14 @@ def video_tx_record(
     bitrate_kbps: int,
     t_sent_ns: int,
     stream: str = FULL,
+    fec_m: int | None = None,
 ) -> dict:
-    """The ``video_tx.jsonl`` record for one access unit."""
+    """The ``video_tx.jsonl`` record for one access unit.
+
+    ``fec_m`` is set when the frame was sent as shards. ``bytes`` is the size
+    of the frame itself either way.
+    """
+    fec = {} if fec_m is None else {"fec_k": DATA_SHARDS, "fec_m": int(fec_m)}
     return {
         "frame_seq": int(frame_seq),
         "t_capture_ns": int(unit.capture_ns),
@@ -159,6 +194,7 @@ def video_tx_record(
         "bitrate_kbps": int(bitrate_kbps),
         "codec": codec,
         "stream": stream,
+        **fec,
     }
 
 
@@ -235,6 +271,7 @@ class EncoderNode(Node):
         self.declare_parameter("low_rate_key_int", 0)
         self.declare_parameter("low_rate_kbps", 0)
         self.declare_parameter("intra_refresh", False)
+        self.declare_parameter("fec_enabled", False)
         self.declare_parameter("low_res_kbps", 0)
         self.declare_parameter("low_res_width", 320)
         self.declare_parameter("low_res_height", 240)
@@ -287,6 +324,7 @@ class EncoderNode(Node):
                 profile_for(TopicClass.VIDEO_THUMB, profile, THUMB_STREAM_TOPIC),
             ),
         }
+        self._shard_publisher = self.create_publisher(VideoShard, SHARD_TOPIC, shard_qos(profile))
         self._command_subscription = self.create_subscription(
             BitrateCommand,
             BITRATE_TOPIC,
@@ -328,11 +366,13 @@ class EncoderNode(Node):
         self._pipeline.start()
         self._thumbnail_pipeline = EncoderPipeline.for_thumbnails(self._on_pipeline_warning)
         self._thumbnail_pipeline.start()
-        self._sender = VideoSender(
-            self._pipeline, self._thumbnail_pipeline, duplicator, self._send_frame
-        )
-        self._commands = BitrateCommandHandler(self._pipeline, self._bitrate_writer)
-        self._keyframes = ForcedKeyframeHandler(self._pipeline, self._bitrate_writer)
+        self._protected: ProtectedEncoder | None = None
+        if bool(self.get_parameter("fec_enabled").value):
+            self._protected = ProtectedEncoder(self._pipeline)
+        encoder = self._protected or self._pipeline
+        self._sender = VideoSender(encoder, self._thumbnail_pipeline, duplicator, self._send_frame)
+        self._commands = BitrateCommandHandler(encoder, self._bitrate_writer)
+        self._keyframes = ForcedKeyframeHandler(encoder, self._bitrate_writer)
         self._bitrate_writer.write(
             {"t_ns": now_ns(), "bitrate_kbps": bitrate_kbps, "reason": "startup"}
         )
@@ -353,17 +393,29 @@ class EncoderNode(Node):
             )
         else:
             self.get_logger().info("video duplication: off")
+        if self._protected is not None:
+            self.get_logger().info(
+                f"error correction: {DATA_SHARDS} data and {self._protected.m} parity shards"
+            )
+        else:
+            self.get_logger().info("error correction: off")
         self._timer = self.create_timer(DRAIN_PERIOD_S, self._drain)
 
     def _send_frame(
         self, stream: str, unit: AccessUnit, frame_seq: int, codec: str, bitrate_kbps: int
     ) -> int:
         t_sent_ns = now_ns()
-        self._frame_publishers[stream].publish(
-            build_video_frame(unit, frame_seq, codec, bitrate_kbps, t_sent_ns)
-        )
+        fec_m = None
+        if stream == FULL and self._protected is not None:
+            fec_m = self._protected.m
+            for shard in build_video_shards(unit, frame_seq, codec, fec_m, t_sent_ns):
+                self._shard_publisher.publish(shard)
+        else:
+            self._frame_publishers[stream].publish(
+                build_video_frame(unit, frame_seq, codec, bitrate_kbps, t_sent_ns)
+            )
         self._video_writer.write(
-            video_tx_record(unit, frame_seq, codec, bitrate_kbps, t_sent_ns, stream)
+            video_tx_record(unit, frame_seq, codec, bitrate_kbps, t_sent_ns, stream, fec_m)
         )
         return t_sent_ns
 

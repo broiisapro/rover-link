@@ -37,6 +37,11 @@
     low_res_kbps: 0
     low_res_width: 320
     low_res_height: 240
+    # Error correction: send every frame as 8 data shards plus parity shards, so
+    # the base can rebuild a frame that lost a few of them. The bitrate target
+    # covers the parity, so the picture itself gets less of it. Applies to both
+    # profiles. Whether it lowers the share of frozen video is not measured yet.
+    fec_enabled: false
     # Adaptive frame duplication: while the current target is
     # at or below this many kbit/s, each access unit is published twice, 33 ms
     # apart. 0 disables it, and the node never duplicates on the baseline

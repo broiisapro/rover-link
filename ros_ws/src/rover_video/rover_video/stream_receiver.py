@@ -9,12 +9,14 @@ decoder.
 
 ``decode_ok`` is decided per access unit: a decoded buffer was produced for it
 and the decoder's bus reported no warning or error since the previous decoded
-frame. An access unit that never produces a buffer is reported as failed as
+frame. A frame can also arrive as shards (:meth:`StreamReceiver.on_shard`); only
+whole frames go to the decoder. An access unit that never produces a buffer is reported as failed as
 soon as a later frame decodes, or after a one-second pending timeout.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -27,6 +29,7 @@ from rover_video.receiver import (
     ReceiverReportValues,
     ReceiverStats,
 )
+from rover_video.shards import ShardAssembler, ShardedFrame
 from rover_video.stall import StallStats
 
 PENDING_TIMEOUT_NS = 1_000_000_000
@@ -38,6 +41,7 @@ class _Pending:
     keyframe: bool
     t_recv_ns: int
     recovery_frame_cnt: int | None
+    shards: ShardedFrame | None
 
 
 class StreamReceiver:
@@ -75,19 +79,41 @@ class StreamReceiver:
         self._decoder_message_count = 0
         self._pending: dict[int, _Pending] = {}
         self._next_index = 0
+        self._assembler = ShardAssembler()
+        self._unwritten: deque[tuple[dict, ShardedFrame | None]] = deque()
         # The newest cleanly decoded picture, for the dashboard.
         self.latest_picture: Any | None = None
 
     def on_frame(self, msg: Any, t_recv_ns: int) -> None:
         """Account for one received ``VideoFrame`` and queue it for decoding."""
-        frame_seq = int(msg.frame_seq)
-        codec = str(msg.codec) or "h264"
         data = bytes(msg.data)
+        codec = str(msg.codec) or "h264"
+        self._receive(int(msg.frame_seq), codec, data, t_recv_ns, len(data))
+
+    def on_shard(self, msg: Any, t_recv_ns: int) -> None:
+        """Account for one received ``VideoShard`` and take the frames it completes."""
+        self._stats.note_bytes(int(t_recv_ns), len(msg.data))
+        for frame in self._assembler.on_shard(msg, int(t_recv_ns)):
+            self._receive_rebuilt(frame, t_recv_ns)
+
+    def _receive_rebuilt(self, frame: ShardedFrame, t_recv_ns: int) -> None:
+        # Its bytes were counted shard by shard.
+        self._receive(frame.frame_seq, frame.codec, frame.data, t_recv_ns, 0, frame)
+
+    def _receive(
+        self,
+        frame_seq: int,
+        codec: str,
+        data: bytes,
+        t_recv_ns: int,
+        nbytes: int,
+        shards: ShardedFrame | None = None,
+    ) -> None:
         keyframe = is_keyframe(codec, data)
         recovery = recovery_frame_cnt(codec, data)
         if self._dedupe.is_restart(frame_seq):
             self._restart(frame_seq)
-        self._stats.note_frame(frame_seq, t_recv_ns, len(data))
+        self._stats.note_frame(frame_seq, t_recv_ns, nbytes)
         # The start of a refresh cycle answers a request just like a keyframe.
         answer = keyframe or recovery is not None
         self._request(self._requester.on_frame(frame_seq, answer, t_recv_ns))
@@ -100,7 +126,7 @@ class StreamReceiver:
                 self._log_info(f"duplicate video frame_seq={frame_seq}; ignoring the copy")
             return
 
-        pending = _Pending(frame_seq, keyframe, int(t_recv_ns), recovery)
+        pending = _Pending(frame_seq, keyframe, int(t_recv_ns), recovery, shards)
         if not self._ensure_decoder(codec):
             self._complete(pending, decode_ok=False, t_decoded_ns=None)
             return
@@ -114,10 +140,13 @@ class StreamReceiver:
 
     def drain(self, now_ns: int) -> None:
         """Complete decoded frames and give up on the ones that timed out."""
+        for frame in self._assembler.poll(now_ns):
+            self._receive_rebuilt(frame, now_ns)
         if self._decoder is not None:
             for picture in self._decoder.drain():
                 self._complete_until(picture)
         self._fail_pending(lambda _, p: p.t_recv_ns + PENDING_TIMEOUT_NS < now_ns)
+        self._write_settled(now_ns)
 
     def poll_keyframe_request(self, now_ns: int) -> None:
         self._request(self._requester.poll(now_ns))
@@ -129,6 +158,10 @@ class StreamReceiver:
         return self._stats.report(now_ns)
 
     def stop(self) -> None:
+        self._stop_decoder()
+        self._write_settled(None)
+
+    def _stop_decoder(self) -> None:
         if self._decoder is not None:
             self._decoder.stop()
             self._decoder = None
@@ -153,7 +186,7 @@ class StreamReceiver:
             return True
         if self._decoder is not None:
             self._log_info(f"codec changed to {codec}; rebuilding the decoder")
-            self.stop()
+            self._stop_decoder()
             self._fail_pending(lambda _index, _pending: True)
         # A new decoder counts its bus messages from zero.
         self._decoder_message_count = 0
@@ -185,7 +218,24 @@ class StreamReceiver:
             t_decoded_ns,
             pending.recovery_frame_cnt,
         )
-        self._write_record(record.to_json())
+        self._unwritten.append((record.to_json(), pending.shards))
+        if pending.shards is None and len(self._unwritten) == 1:
+            self._write_settled(None)
+
+    def _write_settled(self, now_ns: int | None) -> None:
+        """Write the records whose shard count is final, or all without a time.
+
+        A frame is decoded as soon as it can be rebuilt. The count of its
+        shards is only known a little later, so its record waits.
+        """
+        while self._unwritten:
+            record, shards = self._unwritten[0]
+            if shards is not None:
+                if now_ns is not None and not shards.settled(now_ns):
+                    return
+                record |= {"fec_k": shards.k, "fec_m": shards.m, "shards_rx": shards.shards_rx}
+            self._write_record(record)
+            self._unwritten.popleft()
 
 
 def newest_picture(*receivers: StreamReceiver) -> Any | None:

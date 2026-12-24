@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import pytest
+from rover_link_common.classes import TopicClass
+from rover_link_common.qos import profile_for
+from rover_video import fec
 from rover_video.duplicate import DuplicateCopy, FrameDuplicator, duplicate_limit_for
 from rover_video.encoder_node import (
     BitrateCommandHandler,
     ForcedKeyframeHandler,
     build_video_frame,
+    build_video_shards,
     intra_refresh_for,
     key_int_max_for,
     low_rate_summary,
@@ -16,6 +20,7 @@ from rover_video.encoder_node import (
 )
 from rover_video.low_rate import LowRateInterval, SmallPicture
 from rover_video.pipeline import AccessUnit
+from rover_video.shard_qos import shard_qos
 
 UNIT = AccessUnit(
     data=b"\x00\x01\x02\x03",
@@ -303,3 +308,28 @@ def test_small_picture_is_reported_with_its_size_and_threshold() -> None:
         small_picture_summary(SmallPicture(300, 320, 240))
         == "320x240 while the target is <= 300 kbit/s"
     )
+
+
+def test_shards_carry_the_frame_and_what_is_needed_to_rebuild_it() -> None:
+    shards = build_video_shards(UNIT, 7, "h264", 2, 123)
+    assert [shard.shard_index for shard in shards] == list(range(10))
+    assert {(s.frame_seq, s.k, s.m, s.codec, s.t_sent_ns) for s in shards} == {
+        (7, 8, 2, "h264", 123)
+    }
+    assert {(s.keyframe, s.frame_bytes) for s in shards} == {(UNIT.keyframe, len(UNIT.data))}
+    arrived = {s.shard_index: bytes(s.data) for s in shards[2:]}
+    assert fec.decode(arrived, 8, 2, len(UNIT.data)) == UNIT.data
+
+
+def test_tx_record_names_the_shards_only_when_there_are_any() -> None:
+    plain = video_tx_record(UNIT, 7, "h264", 500, 123)
+    assert "fec_k" not in plain and "fec_m" not in plain
+    sharded = video_tx_record(UNIT, 7, "h264", 500, 123, fec_m=2)
+    assert sharded == plain | {"fec_k": 8, "fec_m": 2}
+
+
+@pytest.mark.parametrize("profile", ["baseline", "tuned"])
+def test_the_shard_queue_holds_two_whole_frames(profile: str) -> None:
+    qos = shard_qos(profile)
+    assert qos.depth >= 2 * (8 + 4)
+    assert qos.reliability == profile_for(TopicClass.VIDEO, profile).reliability

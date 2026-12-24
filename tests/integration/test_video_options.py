@@ -255,3 +255,22 @@ def test_picture_size_follows_the_bitrate():
                 20.0,
             )
             assert shown
+
+
+def test_video_sent_as_shards_is_rebuilt_and_decoded():
+    with option_stack({"fec_enabled": True}) as stack:
+        asked_ns = time.time_ns()
+        rebuilt = stack.wait_for(
+            "base",
+            "video_rx.jsonl",
+            lambda r: r["stream"] == "full" and r["t_recv_ns"] > asked_ns and r["displayable"],
+            45,
+            60.0,
+        )
+        assert all((r["fec_k"], r["fec_m"]) == (8, 2) for r in rebuilt)
+        # Without loss, nearly every shard of a frame has to arrive. A queue too
+        # short for a burst would lose most of them.
+        whole = [r for r in rebuilt if r["shards_rx"] == 10]
+        assert len(whole) >= 0.9 * len(rebuilt), [r["shards_rx"] for r in rebuilt]
+        sent = [r for r in stack.records("rover", "video_tx.jsonl") if r["stream"] == "full"]
+        assert all(r["fec_m"] == 2 for r in sent)
