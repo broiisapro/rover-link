@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay a link schedule on one side's egress with ``tc qdisc change``.
+"""Replay a link schedule on one side's egress with ``tc``.
 
     rl-trace-player SCHEDULE --start-file FILE --log FILE (--peer NAME | --interface IF)
 
@@ -12,15 +12,34 @@ increasing), ``delay_ms``, ``rate_kbit`` and either ``loss_pct`` (0 to 100) or
 (delivered while bad) and k (delivered while good).
 
 The player waits for the start file ``{"t_zero_ns": <wall-clock ns>}``, puts a
-netem qdisc with step 0's parameters in place for the warm-up, then applies
-each step at t_zero + t_ms. It holds the last step until SIGTERM or SIGINT,
-writes a summary, removes its qdisc and exits 0. Exit code 1 is a failure
-while running and 2 is bad input.
+link with step 0's parameters in place for the warm-up, then applies each step
+at t_zero + t_ms. It holds the last step until SIGTERM or SIGINT, writes a
+summary and removes its qdiscs.
+
+netem does delay and loss. Its own rate is not used, because its ``limit`` also
+counts packets that only wait out their delay. Below it, an ``htb`` class does
+the rate and its queue counts the bytes that wait, as many as in the harness's
+fixed conditions. Those use ``tbf``, which can't be changed while it runs: each
+change fills its bucket again. Ten changes a second let 57 % too much through at
+200 kbit/s and 9 % at 1000 kbit/s (packets of 150 bytes); with ``htb`` it was
+less than 1 %.
+
+Exit codes: 0 when stopped without a failure, 1 when anything failed while
+running, even a single tc call, and 2 for bad input. Being late is no failure:
+only ``player_ok`` in the summary says whether the run can be used.
 
 The log has one line per step. ``applied`` is what tc reported afterwards, in
 the schedule's units. It is null with ``ok`` false when a call failed, and null
 with ``ok`` true and no ``error`` when the next step was already due, so
-nothing was read back. The last line is the summary.
+nothing was read back. The last line is the summary. Steps that were more than
+50 ms overdue when the player was stopped count as late there (``overdue``).
+
+Every netem change puts its Gilbert-Elliott state back to good, which ends a
+burst. A step with ``ge_params`` whose delay and loss are those of the step before
+therefore leaves netem alone. Any other change still cuts bursts short: sent every
+100 ms, 6.6 % loss became 1.1 % (p 1 %, r 10 %, 50 packets a second). So steps with
+different ``ge_params`` or delay have to be much longer than the bursts, or the link
+loses less than the parameters say; the readback can't show that.
 """
 
 from __future__ import annotations
@@ -28,6 +47,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import signal
 import subprocess
 import sys
@@ -42,9 +62,9 @@ NS_PER_MS = 1_000_000
 START_POLL_S = 0.05
 MAX_SLEEP_S = 0.02
 COMMAND_TIMEOUT_S = 5.0
-# A readback is skipped when the next step is due within this time. One tc call
-# takes a millisecond or two, so the readback itself never makes a step late.
-READBACK_MARGIN_NS = 5 * NS_PER_MS
+# A readback is skipped when the next step is due within this time. It is two tc
+# calls of a few milliseconds each, so it doesn't make a step late by itself.
+READBACK_MARGIN_NS = 10 * NS_PER_MS
 
 LATE_LIMIT_NS = 50 * NS_PER_MS
 MAX_LATE_PERCENT = 2
@@ -53,16 +73,27 @@ DELAY_TOLERANCE_MS = 0.5
 LOSS_TOLERANCE_PCT = 0.1
 GE_TOLERANCE = 0.001
 
-# Same queue as the harness's netem backend: about 100 ms of full-size packets.
+# Same queue as the harness's netem backend: about 100 ms of full-size packets,
+# counted in bytes with their Ethernet header.
 PACKET_BYTES = 1500
+FRAME_BYTES = 1514
 BUFFER_FRACTION = 0.1
-MIN_LIMIT_PKTS = 10
+MIN_QUEUE_PKTS = 10
+# The smallest burst that lets a full packet pass keeps the rate steady.
+BURST_BYTES = 1600
+# Room for every packet under way; netem's default of 1000 is one more limit.
+DELAY_LINE_PKTS = 10_000
+
+NETEM = ("root", "handle", "1:", "netem")
+SHAPER = ("parent", "1:1", "handle", "10:", "htb", "default", "1")
+SHAPER_CLASS = ("parent", "10:", "classid", "10:1", "htb")
+QUEUE = ("parent", "10:1", "handle", "20:", "bfifo")
 
 GE_KEYS = ("p", "r", "h", "k")
 
-# Far above any link worth replaying and well inside what tc accepts.
+# Far above any link worth replaying. tc shows faster rates rounded.
 MAX_DELAY_MS = 60_000
-MAX_RATE_KBIT = 1_000_000_000
+MAX_RATE_KBIT = 1_000_000
 
 Run = Callable[[Sequence[str]], CompletedProcess]
 
@@ -178,16 +209,16 @@ def load_schedule(path: Path) -> list[dict]:
 # --- tc arguments and readback ---------------------------------------------
 
 
-def queue_limit(rate_kbit: int) -> int:
-    """Netem ``limit`` for a rate, equal to the harness's ``default_limit``."""
+def queue_bytes(rate_kbit: int) -> int:
+    """Size of the queue in front of the rate, equal to the harness's."""
     packets = math.ceil(float(rate_kbit) * 1000 * BUFFER_FRACTION / (8 * PACKET_BYTES))
-    return max(MIN_LIMIT_PKTS, packets)
+    return max(MIN_QUEUE_PKTS, packets) * FRAME_BYTES
 
 
 def requested_link(step: dict) -> dict:
-    """The link parameters of a step, including the derived queue limit."""
+    """The link parameters of a step, including the derived queue."""
     link = {key: value for key, value in step.items() if key != "t_ms"}
-    return {**link, "limit_pkts": queue_limit(step["rate_kbit"])}
+    return {**link, "queue_bytes": queue_bytes(step["rate_kbit"])}
 
 
 def _decimal(value: float) -> str:
@@ -196,11 +227,7 @@ def _decimal(value: float) -> str:
 
 
 def netem_args(link: dict) -> list[str]:
-    """Every netem clause, every time.
-
-    ``tc qdisc change`` keeps a rate that is left out but resets a limit that
-    is left out to 1000 packets.
-    """
+    """Every netem clause, every time: a limit that is left out is reset to 1000."""
     if "ge_params" in link:
         ge = link["ge_params"]
         shares = (ge["p"], ge["r"], 1 - ge["h"], 1 - ge["k"])
@@ -210,26 +237,38 @@ def netem_args(link: dict) -> list[str]:
     return [
         *("delay", f"{_decimal(link['delay_ms'])}ms"),
         *("loss", *loss),
-        *("rate", f"{link['rate_kbit']}kbit"),
-        *("limit", str(link["limit_pkts"])),
+        *("limit", str(DELAY_LINE_PKTS)),
     ]
+
+
+def class_args(link: dict) -> list[str]:
+    burst = str(BURST_BYTES)
+    return ["rate", f"{link['rate_kbit']}kbit", "burst", burst, "cburst", burst]
+
+
+def queue_args(link: dict) -> list[str]:
+    return ["limit", str(link["queue_bytes"])]
 
 
 def _tidy(value: float) -> float:
     return round(value, 9)
 
 
-def parse_readback(text: str) -> dict:
-    """Convert ``tc -j qdisc show`` output into the schedule's units.
+def parse_readback(qdiscs: str, classes: str) -> dict:
+    """Convert ``tc -j qdisc show`` and ``tc class show`` into the schedule's units.
 
-    tc reports seconds, bytes per second and fractions, and leaves out the
-    loss when it is zero.
+    tc reports seconds and fractions, and leaves out the loss when it is zero.
+    It prints classes as text only, with -j as well.
     """
-    entries = json.loads(text)
-    options = next((e["options"] for e in entries if e.get("kind") == "netem"), None)
-    if options is None:
+    options = {entry.get("kind"): entry.get("options", {}) for entry in json.loads(qdiscs)}
+    if "netem" not in options:
         raise ValueError("no netem qdisc")
-    rate_bits = options.get("rate", {}).get("rate", 0) * 8
+    rate = re.search(r"^class htb 10:1 .*?\brate (\d+)([KMG]?)bit\b", classes, re.MULTILINE)
+    if rate is None:
+        raise ValueError("no htb class")
+    rate_bits = int(rate[1]) * 1000 ** " KMG".index(rate[2] or " ")
+    queue = options.get("bfifo", {}).get("limit")
+    options = options["netem"]
     link: dict[str, Any] = {
         "delay_ms": _tidy(options.get("delay", {}).get("delay", 0) * 1000),
         "rate_kbit": rate_bits // 1000 if rate_bits % 1000 == 0 else rate_bits / 1000,
@@ -244,7 +283,7 @@ def parse_readback(text: str) -> dict:
         }
     else:
         link["loss_pct"] = _tidy(options.get("loss-random", {}).get("loss", 0) * 100)
-    link["limit_pkts"] = options.get("limit")
+    link["queue_bytes"] = queue
     return link
 
 
@@ -267,8 +306,8 @@ def mismatches(requested: dict, applied: dict) -> list[str]:
         requested["loss_pct"], applied["loss_pct"], LOSS_TOLERANCE_PCT
     ):
         wrong.append("loss_pct")
-    if applied["limit_pkts"] != requested["limit_pkts"]:
-        wrong.append("limit_pkts")
+    if applied["queue_bytes"] != requested["queue_bytes"]:
+        wrong.append("queue_bytes")
     return wrong
 
 
@@ -309,9 +348,12 @@ class Player:
         self._peer = peer
         self._interface = interface
         self._stopped = False
+        self._add_tried = False
         self._qdisc_added = False
         self._late_ns: list[int] = []
         self._failed = 0
+        self._overdue = 0
+        self._in_place: dict | None = None
 
     def stop(self) -> None:
         """Ask the player to stop; safe to call from a signal handler."""
@@ -329,12 +371,12 @@ class Player:
                 code = 1
             self._write(self._summary())
         finally:
-            if self._qdisc_added:
-                result = self._tc("del")
-                if result.returncode != 0:
+            if self._add_tried:
+                result = self._tc("qdisc", "del", "root")
+                if result.returncode != 0 and self._qdisc_added:
                     print(f"rl-trace-player: qdisc not removed: {_reason(result)}", file=sys.stderr)
                     code = 1
-        return code
+        return 1 if self._failed else code
 
     def _play(self) -> None:
         t_zero_ns = self._wait_for_start()
@@ -346,6 +388,8 @@ class Player:
         dues = [t_zero_ns + step["t_ms"] * NS_PER_MS for step in self._steps]
         for index, due_ns in enumerate(dues):
             if not self._sleep_until(due_ns):
+                now_ns = self._clock.now_ns()
+                self._overdue = sum(now_ns - due > LATE_LIMIT_NS for due in dues[index:])
                 return
             next_due_ns = dues[index + 1] if index + 1 < len(dues) else None
             self._apply(index, due_ns, next_due_ns, setup_error if index == 0 else None)
@@ -380,19 +424,52 @@ class Player:
             raise PlayerError(f"could not find the interface for {address}: {_reason(route)}")
         return rest.split()[0]
 
-    def _tc(self, verb: str, *args: str) -> CompletedProcess:
-        return self._run(["tc", "qdisc", verb, "dev", self._interface, "root", *args])
+    def _tc(self, kind: str, verb: str, *args: str) -> CompletedProcess:
+        return self._run(["tc", kind, verb, "dev", self._interface, *args])
+
+    def _tc_all(self, commands: Sequence[tuple[str, ...]]) -> str | None:
+        """Run the commands until one fails, and say which one and why."""
+        for command in commands:
+            result = self._tc(*command)
+            if result.returncode != 0:
+                return f"tc {command[0]} {command[1]}: {_reason(result)}"
+        return None
 
     def _start_warm_up(self) -> str | None:
-        """Install step 0 on a fresh qdisc and return what went wrong, if anything.
+        """Build the link of step 0 from nothing and return what went wrong, if anything.
 
         The delete usually fails because there is nothing to delete. If it
-        fails for another reason the add fails as well and reports it.
+        fails for another reason the add fails as well and reports it. An add
+        that timed out may still have worked, so the qdisc is removed at the end
+        however this one ended.
         """
-        self._tc("del")
-        result = self._tc("add", "netem", *netem_args(requested_link(self._steps[0])))
-        self._qdisc_added = result.returncode == 0
-        return None if self._qdisc_added else f"warm-up: tc qdisc add: {_reason(result)}"
+        self._tc("qdisc", "del", "root")
+        self._add_tried = True
+        requested = requested_link(self._steps[0])
+        error = self._tc_all([("qdisc", "add", *NETEM, *netem_args(requested))])
+        self._qdisc_added = error is None
+        error = error or self._tc_all(
+            [
+                ("qdisc", "add", *SHAPER),
+                ("class", "add", *SHAPER_CLASS, *class_args(requested)),
+                ("qdisc", "add", *QUEUE, *queue_args(requested)),
+            ]
+        )
+        self._in_place = None if error else requested
+        return f"warm-up: {error}" if error else None
+
+    def _changes(self, link: dict) -> list[tuple[str, ...]]:
+        """The commands that turn the link in place into this one."""
+        old = self._in_place
+        commands: list[tuple[str, ...]] = []
+        # Sending bursty loss again would end the burst it is in.
+        if old is None or "ge_params" not in link or netem_args(link) != netem_args(old):
+            commands.append(("qdisc", "change", *NETEM, *netem_args(link)))
+        if old is None or class_args(link) != class_args(old):
+            commands.append(("class", "change", *SHAPER_CLASS, *class_args(link)))
+        if old is None or queue_args(link) != queue_args(old):
+            commands.append(("qdisc", "change", *QUEUE, *queue_args(link)))
+        return commands
 
     def _sleep_until(self, due_ns: int) -> bool:
         """Sleep in short chunks, reading the clock each time; False when stopped."""
@@ -407,18 +484,21 @@ class Player:
         self, index: int, due_ns: int, next_due_ns: int | None, setup_error: str | None
     ) -> None:
         requested = requested_link(self._steps[index])
-        result = self._tc("change", "netem", *netem_args(requested))
+        change_error = self._tc_all(self._changes(requested))
         applied_ns = self._clock.now_ns()
 
         applied = None
         errors = [setup_error] if setup_error else []
-        if result.returncode != 0:
-            errors.append(f"tc qdisc change: {_reason(result)}")
+        if change_error:
+            self._in_place = None  # some of it, or a call that timed out, may have worked
+            errors.append(change_error)
         else:
+            self._in_place = requested
             self._late_ns.append(applied_ns - due_ns)
             if next_due_ns is None or applied_ns + READBACK_MARGIN_NS < next_due_ns:
                 applied, error = self._read_back(requested)
                 if error:
+                    self._in_place = None
                     errors.append(error)
         if errors:
             self._failed += 1
@@ -437,11 +517,14 @@ class Player:
         )
 
     def _read_back(self, requested: dict) -> tuple[dict | None, str | None]:
-        result = self._run(["tc", "-j", "qdisc", "show", "dev", self._interface])
-        if result.returncode != 0:
-            return None, f"readback: {_reason(result)}"
+        shown = []
+        for what in (["-j", "qdisc"], ["class"]):
+            result = self._run(["tc", *what, "show", "dev", self._interface])
+            if result.returncode != 0:
+                return None, f"readback: {_reason(result)}"
+            shown.append(result.stdout)
         try:
-            applied = parse_readback(result.stdout)
+            applied = parse_readback(*shown)
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             return None, f"readback: unexpected tc output: {exc!r}"
         wrong = mismatches(requested, applied)
@@ -450,14 +533,15 @@ class Player:
     def _summary(self) -> dict:
         """Steps that never came due are in steps_total and nowhere else."""
         applied = len(self._late_ns)
-        late = sum(ns > LATE_LIMIT_NS for ns in self._late_ns)
+        late = sum(ns > LATE_LIMIT_NS for ns in self._late_ns) + self._overdue
         p95 = percentile(self._late_ns, 95) / NS_PER_MS if applied else None
-        on_time = late * 100 <= MAX_LATE_PERCENT * applied
+        on_time = late * 100 <= MAX_LATE_PERCENT * (applied + self._overdue)
         return {
             "summary": True,
             "steps_total": len(self._steps),
             "steps_applied": applied,
             "late_over_50ms": late,
+            "overdue": self._overdue,
             "late_p95_ms": p95,
             "failed": self._failed,
             "player_ok": applied > 0 and self._failed == 0 and on_time,
@@ -485,12 +569,30 @@ def build_parser() -> argparse.ArgumentParser:
         "--log", required=True, type=Path, metavar="FILE", help="log to write, one JSON line a step"
     )
     target = parser.add_mutually_exclusive_group(required=True)
-    target.add_argument("--peer", metavar="NAME", help="impair the interface that routes to NAME")
+    target.add_argument(
+        "--peer",
+        metavar="NAME",
+        help="impair the interface that routes to NAME; with two radios use that radio's "
+        "name, such as base-radio900, because plain base can be either",
+    )
     target.add_argument("--interface", metavar="IF", help="impair this interface")
     return parser
 
 
 def main(argv: Sequence[str] | None = None, *, run: Run = run_command, clock: Any = None) -> int:
+    player: Player | None = None
+    stop_asked = False
+
+    def stop(_number: int, _frame: Any) -> None:
+        nonlocal stop_asked
+        stop_asked = True
+        if player is not None:
+            player.stop()
+
+    # Before anything slow: as process 1 in a container, a program without a
+    # handler ignores SIGTERM and is killed when Docker loses patience.
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, stop)
     args = build_parser().parse_args(argv)
     try:
         steps = load_schedule(args.schedule)
@@ -502,8 +604,8 @@ def main(argv: Sequence[str] | None = None, *, run: Run = run_command, clock: An
             peer=args.peer,
             interface=args.interface,
         )
-        for number in (signal.SIGTERM, signal.SIGINT):
-            signal.signal(number, lambda _number, _frame: player.stop())
+        if stop_asked:
+            player.stop()
         with args.log.open("w", encoding="utf-8") as log:
             return player.run(log)
     except ScheduleError as exc:
