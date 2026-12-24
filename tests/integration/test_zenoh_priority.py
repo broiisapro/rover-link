@@ -21,7 +21,7 @@ changes: the kernel netem FIFO and the socket send buffer dominate the queue,
 so messages wait where Zenoh can no longer reorder them. The overrides are therefore verified by the
 loaded config and the operational gate, not by a strict latency ordering that
 the emulation cannot reproduce reliably. The transport split from #94 (TCP for
-reliable classes, UDP for best-effort) is the part of FR-1.4 that the earlier
+reliable classes, UDP for best-effort) is the part that the earlier
 Epic 06 measurements show moves teleop latency by an order of magnitude.
 """
 

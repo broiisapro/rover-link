@@ -1,4 +1,4 @@
-"""Render the tuned QoS profile into the Zenoh session JSON5 (FR-1.3/FR-1.4).
+"""Render the tuned QoS profile into the Zenoh session JSON5.
 
 ``configs/profiles/tuned/qos_profiles.yaml`` is the single source of truth for
 both the ROS QoS (read by ``rover_link_common.qos.profile_for``) and the Zenoh
