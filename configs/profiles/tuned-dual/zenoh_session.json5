@@ -870,7 +870,7 @@
       },
       {
         key_exprs: ["*/rl/science/sample/**"],
-        config: { congestion_control: "block", priority: "data" },
+        config: { congestion_control: "drop", priority: "data_low" },
       },
       {
         key_exprs: ["*/rl/video/thumb_stream/**"],

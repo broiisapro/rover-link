@@ -8,9 +8,9 @@ with ``qos.publication`` entries: one per traffic class (all its topics) and
 one per per-topic override, keyed on the rmw_zenoh key expressions
 ``<domain>/<topic>/<type>/<hash>`` matched as ``*/rl/<topic>/**``.
 
-The ``tuned-dual`` profile is ``tuned`` on two radios. Its router file is a copy
-and its session file differs only in the rendered block, so both are written
-from the tuned ones and cannot drift apart.
+The ``tuned-dual`` profile is ``tuned`` on two radios. Its router file differs
+only in the TCP send buffer and its session file only in the rendered block, so
+both are written from the tuned ones and cannot drift apart.
 
 Everything outside the markers is left byte-identical, so the rest of the
 session file stays reviewable against the stock rmw_zenoh 0.2.13 config and
@@ -183,8 +183,20 @@ def render_files(repo_root: Path = REPO_ROOT) -> dict[Path, str]:
         for profile in ("tuned", "tuned-dual")
     }
     router = (profiles / "tuned" / "zenoh_router.json5").read_text(encoding="utf-8")
-    rendered[profiles / "tuned-dual" / "zenoh_router.json5"] = router
+    rendered[profiles / "tuned-dual" / "zenoh_router.json5"] = dual_router_text(router)
     return rendered
+
+
+def dual_router_text(tuned: str) -> str:
+    """The tuned router file with the TCP send buffer set for every link.
+
+    ``tuned`` sets it on the endpoint. Zenoh does not reopen a lost link whose
+    endpoint has such a setting, see ``tuned-dual/endpoints.yaml``.
+    """
+    anchor = "      // // Configure optional TCP link specific parameters\n"
+    if tuned.count(anchor) != 1:
+        raise ValueError("the router file has no single place for the TCP settings")
+    return tuned.replace(anchor, "      tcp: { so_sndbuf: 32768 },\n" + anchor)
 
 
 def main(**options: object) -> int:
