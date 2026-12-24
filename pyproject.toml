@@ -46,5 +46,6 @@ testpaths = ["harness/tests"]
 addopts = "--strict-markers"
 markers = [
     "docker: requires Docker and builds/starts containers",
-    "nav: requires Docker and the image from make image-nav",
+    "foxglove: starts the stack with the Foxglove bridge overlay",
+    "nav: needs the image with Nav2",
 ]
