@@ -1,0 +1,22 @@
+duration_s: 30
+warmup_s: 5
+rerun_mode: "off"
+conditions:
+  - id: c04_limit10
+    loss_pct: 5
+    delay_ms: 100
+    rate_kbit: 800
+    limit_pkts: 10
+  - id: c04_limit14
+    loss_pct: 5
+    delay_ms: 100
+    rate_kbit: 800
+    limit_pkts: 14
+  - id: c04_limit70
+    loss_pct: 5
+    delay_ms: 100
+    rate_kbit: 800
+    limit_pkts: 70
+profiles:
+  - baseline
+  - tuned

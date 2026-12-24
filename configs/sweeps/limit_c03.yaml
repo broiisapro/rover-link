@@ -1,0 +1,22 @@
+duration_s: 30
+warmup_s: 5
+rerun_mode: "off"
+conditions:
+  - id: c03_limit17
+    loss_pct: 20
+    delay_ms: 100
+    rate_kbit: 2000
+    limit_pkts: 17
+  - id: c03_limit34
+    loss_pct: 20
+    delay_ms: 100
+    rate_kbit: 2000
+    limit_pkts: 34
+  - id: c03_limit170
+    loss_pct: 20
+    delay_ms: 100
+    rate_kbit: 2000
+    limit_pkts: 170
+profiles:
+  - baseline
+  - tuned
