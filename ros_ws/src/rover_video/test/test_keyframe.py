@@ -1,4 +1,4 @@
-"""Keyframe request and force-rate-limit tests (decision K48)."""
+"""Keyframe request and force-rate-limit tests."""
 
 from __future__ import annotations
 

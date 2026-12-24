@@ -11,12 +11,12 @@ It also watches the frame sequence: on the first received frame and whenever
 the sequence skips it publishes ``KeyframeRequest`` on
 ``/rl/video/keyframe_request`` and repeats every 150 ms until a keyframe
 arrives, so displayable frames resume without waiting for the encoder's
-regular keyframe interval (decision K48). Each request is also logged as
+regular keyframe interval. Each request is also logged as
 ``keyframe_request_sent reason=<reason> last_good_frame_seq=<n>``: the base
 side has no JSONL stream for it (the stream schemas are frozen), so the node
 log is where the base-side half of the exchange can be counted.
 
-A second copy of a frame (encoder duplication, decision K53) is counted in
+A second copy of a frame (encoder duplication) is counted in
 the receiver report's byte rate but dropped before decoding and logged once,
 so it never becomes a ``video_rx`` record or a displayable frame.
 
@@ -142,7 +142,7 @@ class VideoReceiverNode(Node):
                 int(request.t_sent_ns), int(request.last_good_frame_seq), request.reason
             )
 
-        # Decision K53: the second copy of a frame is dropped before decoding
+        # The second copy of a frame is dropped before decoding
         # (the keyframe requester already ignores it and keeps its gap state).
         if not self._dedupe.is_new(frame_seq):
             if not self._duplicate_logged:

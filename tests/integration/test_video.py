@@ -75,7 +75,7 @@ def _wait_for_window(
 def _kbps(records: list[dict], t_lo_ns: int, t_hi_ns: int) -> float:
     """Encoded byte rate over a window: one access unit per ``frame_seq``.
 
-    The encoder may publish a second copy of a frame (decision K53); that copy
+    The encoder may publish a second copy of a frame; that copy
     is wire load and is counted in the receiver report, not in the encoded
     rate this helper measures.
     """
@@ -130,7 +130,7 @@ def test_bitrate_command_changes_frame_bytes_rate(stack):
     test observes the encoder's own live bitrate control; nothing else in
     the stack depends on it.
 
-    The governor starts conservatively and ramps up (K51), so the test waits
+    The governor starts conservatively and ramps up, so the test waits
     for the target to pass 1500 kbit/s before stopping it; otherwise the
     "before" sample would measure the startup ramp, not the encoder.
     """
