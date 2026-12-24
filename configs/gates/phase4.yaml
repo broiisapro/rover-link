@@ -1,0 +1,60 @@
+# Gates for sweeps over traces and scenarios, evaluated with
+# `rover-link gate <dir> --gates configs/gates/phase4.yaml`.
+#
+# `checks` work as in phase1.yaml, on the rows of summary_realism.csv.
+# `share_below` compares two profiles on each trace and scenario, median over
+# the repetitions, and asks for the share of them where `profile` is lower. Only
+# traces played at `range_kbit` count there; the runs at other ranges are for the
+# report. A trace without results for both profiles counts against the share.
+# `at_least` fails a gate that has nothing to judge: it is the smallest sum of a
+# column over the rows.
+#
+# How well the static sweep predicts these runs is reported, not gated.
+
+kind: realism
+range_kbit: [200, 4000]
+gates:
+  - id: R1
+    title: tuned teleop p95 below baseline on most traces and scenarios
+    share_below:
+      column: teleop_p95_ms
+      profile: tuned
+      other_profile: baseline
+      share: 0.8
+
+  - id: R2
+    title: the failsafe engages in every outage of a second or more
+    at_least: {column: long_outages, value: 1}
+    checks:
+      - scope: every_row
+        column: failsafe_missed
+        op: "=="
+        value: 0
+
+  - id: R3
+    title: the failsafe never engages while the link works
+    checks:
+      - scope: every_row
+        column: failsafe_false_trips
+        op: "=="
+        value: 0
+
+  - id: R4
+    title: every run can be used
+    checks:
+      - scope: every_row
+        column: player_ok
+        op: "=="
+        value: true
+      - scope: every_row
+        column: readback_ok
+        op: "=="
+        value: true
+      - scope: every_row
+        column: bag_ok
+        op: "=="
+        value: true
+      - scope: every_row
+        column: contended
+        op: "=="
+        value: false

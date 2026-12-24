@@ -13,3 +13,9 @@ seen in the commands: it is the first moving command minus the length of the
 stop for this seed.
 
 The failsafe never engaged during the drive.
+
+# Sample cells
+
+`make_cells.py` writes result folders of trace and scenario cells for the tests
+of the analysis, the gates and the report. Nothing in them was measured: when a
+command arrives is a formula chosen by each test, so the right answers are known.

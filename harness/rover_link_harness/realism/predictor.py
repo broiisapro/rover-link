@@ -154,7 +154,7 @@ def load_static(directory: Path | str, profile: str) -> list[StaticCondition]:
     return conditions
 
 
-def _loss_pct(step: Step) -> float:
+def loss_pct(step: Step) -> float:
     if step.ge_params is None:
         return step.loss_pct
     return 100.0 * ge_mean_loss(GEParams(**step.ge_params.model_dump()))
@@ -171,7 +171,7 @@ def _window(steps: Sequence[Step], start_ms: int, end_ms: int) -> Window:
     return Window(
         start_ms=start_ms,
         end_ms=end_ms,
-        loss_pct=float(np.average([_loss_pct(step) for step in steps], weights=in_force)),
+        loss_pct=float(np.average([loss_pct(step) for step in steps], weights=in_force)),
         delay_ms=float(np.average([step.delay_ms for step in steps], weights=in_force)),
         rate_kbit=float(np.average([step.rate_kbit for step in steps], weights=counted)),
         bursty=bool(np.average(bursty, weights=in_force) > 0.5),

@@ -19,8 +19,8 @@ from rover_link_harness.realism import sweep as realism
 from rover_link_harness.realism.scenario import SCENARIO_DIR, load_scenario
 from rover_link_harness.schemas import ConditionJson
 from rover_link_harness.traces import fetch
-from rover_link_harness.traces.manifest import REPO_ROOT
-from rover_link_harness.traces.schedule import read_schedule
+from rover_link_harness.traces.manifest import REPO_ROOT, load_manifest
+from rover_link_harness.traces.schedule import outage_windows, read_schedule
 from test_sweep import ContextFactory
 
 MATRIX = {
@@ -355,6 +355,75 @@ def test_every_command_has_the_overlay_and_extra_files_follow(rig):
     assert {tuple(files) for files in rig.players.overlays} == {("compose.trace.yaml", "more.yaml")}
 
 
+def test_ranges_play_each_trace_at_each_range(rig, capsys):
+    ranges = {"ranges": [[100, 2000], [400, 8000]]}
+    matrix = {"duration_s": 60, "traces": ["raca-car-1"], "scenarios": ["crater_descent"]} | ranges
+    assert rig(matrix) == 0
+    cells = {path.parent.parent.name: path for path in rig.factory.out_root.glob("*/tuned/rep01")}
+    assert set(cells) == {"raca-car-1_100-2000", "raca-car-1_400-8000", "crater_descent"}
+    lowest = {}
+    for name, cell in cells.items():
+        source = json.loads((cell / "realism.json").read_text())
+        lowest[name] = min(step.rate_kbit for step in read_schedule(cell / "schedule.jsonl"))
+        if source["kind"] == "trace":
+            assert source["trace_id"] == "raca-car-1"
+            limits = f"{source['schedule']['min_kbit']}-{source['schedule']['max_kbit']}"
+            assert name.endswith(limits)
+    assert (lowest["raca-car-1_100-2000"], lowest["raca-car-1_400-8000"]) == (100, 400)
+
+
+SWEEPS = {
+    # name: conditions, repetitions, runs, sources of the traces
+    "realism_quick": (6, 1, 12, {"synthetic": 2, "raca4g": 2}),
+    "realism": (15, 3, 90, {"mahimahi": 6, "raca4g": 6}),
+    "realism_ranges": (8, 3, 48, {"mahimahi": 2, "raca4g": 2}),
+}
+
+
+@pytest.mark.parametrize("name", SWEEPS)
+def test_the_sweep_files(name):
+    conditions, reps, runs, sources = SWEEPS[name]
+    matrix = realism.load_matrix(REPO_ROOT / "configs" / "sweeps" / f"{name}.yaml")
+    count = len(matrix.traces) * max(1, len(matrix.ranges)) + len(matrix.scenarios)
+    assert count == conditions
+    assert count * len(matrix.profiles) * reps == runs
+    found: dict[str, int] = {}
+    manifest = load_manifest()
+    for entry in matrix.traces:
+        trace = manifest.get(entry.id)  # an unknown id raises
+        kind = "synthetic" if entry.id.startswith("synthetic") else trace.kind
+        found[kind] = found.get(kind, 0) + 1
+    assert found == sources
+    assert all((SCENARIO_DIR / f"{scenario}.yaml").is_file() for scenario in matrix.scenarios)
+
+
+def test_the_full_sweep_has_every_way_of_moving():
+    matrix = realism.load_matrix(REPO_ROOT / "configs" / "sweeps" / "realism.yaml")
+    manifest = load_manifest()
+    moving = {manifest.get(entry.id).mobility for entry in matrix.traces}
+    assert moving >= {"static", "pedestrian", "car", "train"}
+    ranges = realism.load_matrix(REPO_ROOT / "configs" / "sweeps" / "realism_ranges.yaml")
+    # The same traces from the same moment, or the ranges can't be compared.
+    assert set(ranges.traces) <= set(matrix.traces)
+    assert ranges.duration_s == matrix.duration_s
+    default = (matrix.schedule.min_kbit, matrix.schedule.max_kbit)
+    assert default == (200, 4000) and default not in ranges.ranges
+
+
+def test_the_quick_sweep_works_offline_and_has_outages(data_dir):
+    matrix = realism.load_matrix(REPO_ROOT / "configs" / "sweeps" / "realism_quick.yaml")
+    found = realism.subjects(matrix, seed=42, data_dir=data_dir)
+    assert len(found) == 6
+    long = [
+        subject.name
+        for subject in found
+        if any(
+            end - start >= 1000 for start, end in outage_windows(subject.steps, subject.duration_s)
+        )
+    ]
+    assert {"synthetic-outages", "raca-train-1", "crater_descent"} <= set(long)
+
+
 def test_order_and_count(rig, capsys):
     matrix = {"profiles": ["baseline", "tuned"], "traces": ["raca-car-1", "synthetic-outages"]}
     assert rig(matrix, reps=2) == 0
@@ -400,6 +469,8 @@ def test_resume_skips_only_what_was_measured_the_same_way(rig, capsys):
         ({"schedule": {"min_kbit": 5000}}, "min_kbit"),
         ({"scenarios": ["nowhere"]}, "unknown scenario 'nowhere'"),
         ({"kind": "static"}, "realism"),
+        ({"ranges": [[100, 2000], [100, 2000]]}, "range is listed twice"),
+        ({"ranges": [[2000, 100]]}, "min_kbit"),
     ],
 )
 def test_a_matrix_that_makes_no_sense_starts_nothing(rig, matrix, message):

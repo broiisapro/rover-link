@@ -12,6 +12,7 @@
       - {id: raca-train-1, offset_s: 120}
     scenarios: [crater_descent]   # files in configs/scenarios/mobility
     schedule: {min_kbit: 200, max_kbit: 4000}   # how traces are rescaled
+    ranges: [[100, 2000], [400, 8000]]          # instead: each trace once per range
 
 A cell is measured by ``rover_link_harness.sweep.run_cell``, exactly like a cell
 with fixed conditions. Only the backend differs: :class:`TracePlayers` starts
@@ -137,6 +138,7 @@ class RealismMatrix(_Strict):
     traces: tuple[TraceEntry, ...] = ()
     scenarios: tuple[str, ...] = ()
     schedule: Scaling = Scaling()
+    ranges: tuple[tuple[int, int], ...] = ()
 
     @field_validator("rerun_mode", mode="before")
     @classmethod
@@ -159,6 +161,8 @@ class RealismMatrix(_Strict):
         for name in [*names, *self.profiles]:
             if [*names, *self.profiles].count(name) > 1:
                 raise ValueError(f"{name!r} is listed twice")
+        if len(set(self.ranges)) != len(self.ranges):
+            raise ValueError("a range is listed twice")
         return self
 
 
@@ -177,7 +181,12 @@ def load_matrix(path: Path | str) -> RealismMatrix:
     return RealismMatrix.model_validate(yaml.safe_load(Path(path).read_text(encoding="utf-8")))
 
 
-def _trace(entry: TraceEntry, matrix: RealismMatrix, data_dir: Path | str) -> Subject:
+def _trace(
+    entry: TraceEntry,
+    matrix: RealismMatrix,
+    data_dir: Path | str,
+    limits_kbit: tuple[int, int] | None = None,
+) -> Subject:
     trace = load_manifest().get(entry.id)
     path = locate(trace, data_dir)
     if trace.kind == "raca4g":
@@ -185,6 +194,10 @@ def _trace(entry: TraceEntry, matrix: RealismMatrix, data_dir: Path | str) -> Su
     else:
         series = mahimahi.load(path)
     scaling = matrix.schedule.model_dump()
+    name = trace.id
+    if limits_kbit is not None:
+        scaling |= {"min_kbit": limits_kbit[0], "max_kbit": limits_kbit[1]}
+        name += "_{}-{}".format(*limits_kbit)
     config = ScheduleConfig(duration_s=matrix.duration_s, offset_s=entry.offset_s, **scaling)
     source = {
         "kind": "trace",
@@ -194,7 +207,7 @@ def _trace(entry: TraceEntry, matrix: RealismMatrix, data_dir: Path | str) -> Su
         "offset_s": entry.offset_s,
         "schedule": scaling,
     }
-    return Subject(trace.id, tuple(from_series(series, config)), matrix.duration_s, source)
+    return Subject(name, tuple(from_series(series, config)), matrix.duration_s, source)
 
 
 def _scenario(name: str, seed: int) -> Subject:
@@ -216,9 +229,11 @@ def _scenario(name: str, seed: int) -> Subject:
 
 def subjects(matrix: RealismMatrix, seed: int, data_dir: Path | str = DATA_DIR) -> list[Subject]:
     """Every schedule of a matrix, built before anything is started."""
-    return [_trace(entry, matrix, data_dir) for entry in matrix.traces] + [
-        _scenario(name, seed) for name in matrix.scenarios
-    ]
+    return [
+        _trace(entry, matrix, data_dir, limits)
+        for entry in matrix.traces
+        for limits in matrix.ranges or (None,)
+    ] + [_scenario(name, seed) for name in matrix.scenarios]
 
 
 def link_in_place(qdiscs: str, classes: str) -> dict:
