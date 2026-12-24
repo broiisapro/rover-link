@@ -25,7 +25,7 @@ def ports() -> Iterator[tuple[int, int]]:
         yield up.getsockname()[1], down.getsockname()[1]
 
 
-def _run(tmp_path: Path, links: list[str], side: str = "base") -> tuple[str, str]:
+def _run(tmp_path: Path, links: list[str], side: str = "base", before: str = "") -> tuple[str, str]:
     entrypoint = (REPO_ROOT / "docker/entrypoint.sh").read_text(encoding="utf-8")
     (script,) = re.findall(r"cat >\"\$router_links\" <<'PY'\n(.*?)\nPY\n", entrypoint, re.DOTALL)
     endpoints = tmp_path / "endpoints.yaml"
@@ -33,7 +33,10 @@ def _run(tmp_path: Path, links: list[str], side: str = "base") -> tuple[str, str
     out = tmp_path / "out.json5"
     arguments = [str(ROUTER), str(endpoints), side, str(out), "1"]
     ran = subprocess.run(
-        [sys.executable, "-c", script, *arguments], capture_output=True, text=True, check=True
+        [sys.executable, "-c", before + script, *arguments],
+        capture_output=True,
+        text=True,
+        check=True,
     )
     return out.read_text(encoding="utf-8"), ran.stdout
 
@@ -52,6 +55,26 @@ def test_radios_that_answer_come_first_and_names_become_addresses(tmp_path, port
         f"{p}/127.0.0.1:{port}?prio=1-5;rel=1" for port in (up, down) for p in ("tcp", "udp")
     ]
     assert "does not answer" in said
+
+
+# The other router starts right after the first question: that one is refused.
+STARTS_LATE = """
+import socket
+asked = []
+def create_connection(address, timeout):
+    asked.append(address)
+    if len(asked) == 1:
+        raise ConnectionRefusedError
+    return socket.socket()
+socket.create_connection = create_connection
+"""
+
+
+def test_a_router_that_starts_between_two_questions_has_both_radios(tmp_path):
+    links = [f"tcp/localhost:{port}?prio=1-5;rel=1" for port in (7001, 7002)]
+    text, said = _run(tmp_path, links, before=STARTS_LATE)
+    assert _connect(text) == [link.replace("localhost", "127.0.0.1") for link in links]
+    assert said == ""
 
 
 def test_the_order_stays_when_no_radio_answers(tmp_path, ports):
