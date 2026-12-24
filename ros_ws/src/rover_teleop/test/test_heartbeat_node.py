@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from rover_teleop.heartbeat_node import EstopLatch, estop_message
+from rover_teleop.heartbeat_node import EstopLatch, estop_message, heartbeat_message
 
 
 def test_initial_state_is_cleared_with_initial_reason() -> None:
@@ -42,3 +42,15 @@ def test_republish_keeps_the_latched_state() -> None:
     assert (second.engaged, second.reason) == (True, "operator_estop")
     assert first.t_sent_ns == 1
     assert second.t_sent_ns == 2
+
+
+def test_every_heartbeat_carries_the_current_state() -> None:
+    latch = EstopLatch()
+    before = heartbeat_message(latch, 7, 100)
+    assert (before.seq, before.t_sent_ns, before.estop_engaged) == (7, 100, False)
+
+    latch.update(True)
+    assert heartbeat_message(latch, 8, 200).estop_engaged is True
+
+    latch.update(False)
+    assert heartbeat_message(latch, 9, 300).estop_engaged is False

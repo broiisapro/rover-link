@@ -7,6 +7,10 @@ periodic republish is what lets a late-joining rover learn the operator state
 in the baseline profile, whose volatile QoS does not replay the startup
 message; the rover treats a repeated identical state as a no-op.
 
+Every heartbeat carries the state too. The command is reliable, so on a lossy
+link it can wait behind retransmissions for many seconds; heartbeats don't wait,
+so the rover hears about a stop with the next one that gets through.
+
 Every publish carries the same last known ``engaged``/``reason`` pair, so a
 subscriber can never observe a state that was never set.
 """
@@ -54,6 +58,10 @@ def estop_message(latch: EstopLatch, t_sent_ns: int) -> EStop:
     return EStop(engaged=engaged, reason=reason, t_sent_ns=t_sent_ns)
 
 
+def heartbeat_message(latch: EstopLatch, seq: int, t_sent_ns: int) -> Heartbeat:
+    return Heartbeat(seq=seq, t_sent_ns=t_sent_ns, estop_engaged=latch.engaged)
+
+
 def main() -> None:
     rclpy.init()
     node = rclpy.create_node("heartbeat_node")
@@ -82,6 +90,9 @@ def main() -> None:
                 if parameter.name != "estop_engaged":
                     continue
                 if latch.update(bool(parameter.value)):
+                    node.get_logger().info(
+                        f"operator e-stop engaged={latch.engaged} t_ns={events.now_ns()}"
+                    )
                     publish_estop()
             return SetParametersResult(successful=True)
 
@@ -89,7 +100,7 @@ def main() -> None:
 
         def beat() -> None:
             state["seq"] += 1
-            heartbeat_pub.publish(Heartbeat(seq=state["seq"], t_sent_ns=events.now_ns()))
+            heartbeat_pub.publish(heartbeat_message(latch, state["seq"], events.now_ns()))
 
         node.create_timer(1.0 / RATE_HZ, beat)
         node.create_timer(1.0 / REPUBLISH_HZ, publish_estop)
