@@ -29,7 +29,7 @@ With ``intra_refresh`` (H.264 only) x264 sends no keyframe after the first. A
 band of intra blocks crosses the picture once per ``key-int-max`` frames
 instead, and a forced keyframe asks for the next pass. x264 lets a running pass
 finish first, so with an interval of up to 39 frames, where the next pass
-follows at once anyway, asking gains nothing.
+follows at once anyway, asking gains nothing except right after the keyframe.
 """
 
 from __future__ import annotations

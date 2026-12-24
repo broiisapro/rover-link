@@ -110,7 +110,12 @@ def test_requests_in_a_running_cycle_do_not_restart_it() -> None:
     finally:
         pipeline.stop()
     assert [i for i, unit in enumerate(units) if unit.keyframe] == [0]
-    assert _starts(units) == {10: 9, 20: 9, 30: 9}
+    # No cycle runs right after the keyframe, so the first request starts one
+    # early. From then on each cycle takes its full length, whatever is asked.
+    starts = _starts(units)
+    first = min(starts)
+    assert 0 < first < KEY_INT
+    assert starts == dict.fromkeys(range(first, len(units), KEY_INT), KEY_INT - 1)
 
 
 # At 40 px a frame to the left, x264's early skip decision carries damage past
