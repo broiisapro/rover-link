@@ -31,9 +31,9 @@ docker compose --project-directory . -f docker/compose.yaml exec rover ros2 para
 ```
 
 - Sections are keyed by node name as the launch files give it: `encoder_node`, `governor_node`, `heartbeat_node`, `link_monitor_rover`, `link_monitor_base` and so on. Both containers load the same file, and each node takes only its own section.
-- Unset or empty means no change. If the variable is set and the file is missing or sets nothing, the launch fails and the containers stop, so a run cannot be recorded with the defaults by mistake.
+- Unset or empty means no change. If the variable is set and the file is missing, has an empty section or names a node that does not exist, the launch fails and the containers stop, so a run cannot be recorded with the defaults by mistake.
 - `side` is refused: the launch files fix it for each link monitor.
-- ROS ignores a section whose node doesn't exist and a setting its node doesn't declare. Check a new name once with `ros2 param get`, as above.
+- ROS ignores a setting its node doesn't declare. Check a new one once with `ros2 param get`, as above.
 
 ## Traffic classes
 
@@ -52,6 +52,8 @@ Baseline: every class except `video_thumb` (the same in every profile) reliable,
 
 One source of truth: `configs/profiles/<profile>/qos_profiles.yaml`. The ROS fields feed `rover_link_common.qos.profile_for(cls, profile)`, the only place a `QoSProfile` is constructed. The Zenoh fields are rendered into `zenoh_session.json5` `qos/publication` entries by `make configs`.
 
+The e-stop state travels twice. `/rl/estop/cmd` is reliable, so on the tuned profile it uses the TCP link, and at high loss that link can stall for many seconds. Heartbeats use UDP and keep arriving meanwhile, so the 500 ms watchdog does not engage either. `Heartbeat` therefore has a field for the same state, `estop_engaged`. The reliable topic stays: it reaches a rover that connects late, and it carries the clear. Until the base sets the field and the rover acts on it, only the reliable topic stops the rover.
+
 ### Topics for two radios, thumbnails and error correction
 
 These are defined but nothing publishes them yet.
@@ -66,6 +68,8 @@ These are defined but nothing publishes them yet.
 
 - `/rl/video/thumb_stream` is not `/rl/video/thumb`, which carries decoded pictures from the base receiver to the dashboard.
 - The rover sends a radio probe with `origin` `rover`; the base answers on the same topic with `origin` `base`, so the answer crosses the radio under test too. Each side answers only the other side's probes.
+- `/rl/video/shard` needs a longer queue than the 2 messages of its class, because all pieces of a frame arrive close together. `rover_video/shard_qos.py` sets it once error correction is in.
+- With error correction on, no `VideoFrame` is sent. `VideoShard` therefore carries the encoder's target too (`bitrate_kbps`), and `ReceiverReport` has `packet_loss_pct`: the loss before any repair, NaN when it is unknown or whole frames are sent. `frame_loss_pct` counts what is still missing after the repair.
 - `configs/topics.yaml` has two optional fields. `radio` (`radio900` or `radio24`) pins a topic to one radio on a two-radio profile, whatever its class says; single-radio profiles ignore it. `wait_ready: false` marks a topic a healthy stack may stay silent on, so `ready.sh` does not wait for it; every topic in this table has it, and so does `/rl/video/keyframe_request`.
 - `schemas.py` lists the logs every cell has in `STREAMS`, and those a cell has only when the feature that writes them ran in `OPTIONAL_STREAMS`: `radio_health.jsonl` and `video_mode.jsonl`. `video_tx` and `video_rx` records may carry `stream` (`full`, the default, or `thumbnail`) and error-correction counts; `condition.json` may carry `variant`, `params_override`, `networks` and `events`.
 
@@ -104,7 +108,7 @@ Only messages with `t_sent_ns ∈ [t_start + warmup, t_end]` count. Messages sen
 
 ## Impairment backends
 
-`impair/base.py` defines the `ImpairBackend` protocol (`probe`, `apply`, `clear`). `netem` applies `tc qdisc replace ... root netem` inside each container and reads back `tc -j qdisc show`; a readback mismatch is an error. If `sch_netem` is unavailable in the Docker VM kernel, a userspace relay backend is used and every result is labelled `backend: relay` with a fidelity note. netem's randomness cannot be seeded, so published sweeps use three repetitions.
+`impair/base.py` defines the `ImpairBackend` protocol (`probe`, `apply`, `clear`). `netem` applies `tc qdisc replace ... root netem` inside each container and reads back `tc -j qdisc show`; a readback mismatch is an error. There is no other backend: if the kernel has no `sch_netem`, `rover-link probe` prints `netem: unavailable` and exits 2, and no impaired condition can be measured. netem's randomness cannot be seeded, so published sweeps use three repetitions.
 
 Kickoff probe result (2026-10-17, Apple M5, Docker Desktop, kernel 6.12.76-linuxkit): netem is available with `NET_ADMIN`. A 100 ms egress delay raised ping RTT from about 0.5 ms to about 104 ms, and Gilbert–Elliott loss and normal-distribution jitter were accepted. `tc -j qdisc show` reports delay and jitter in seconds, rate in bytes per second and loss as a fraction, so readback comparisons convert units.
 
