@@ -7,12 +7,14 @@ from rover_link_harness.schemas import (
     STREAMS,
     SUMMARY_COLUMNS,
     BitrateEvent,
+    BreadcrumbEvent,
     ConditionJson,
     ConditionParams,
     EstopEvent,
     GEParams,
     HeartbeatRx,
     LinkQualityEvent,
+    ModeEvent,
     NetworkEvent,
     ProbeResult,
     RadioHealthEvent,
@@ -104,6 +106,20 @@ SAMPLES = {
         "t_ns": 1_700_000_005_000_000_000,
         "mode": "thumbnail",
         "reason": "radio24 down",
+    },
+    ModeEvent: {
+        "t_ns": 1_700_000_005_000_000_000,
+        "mode": "AUTONOMY_RETURN",
+        "reason": "no link for 2 s",
+        "target_x": 120.5,
+        "target_y": -4.0,
+    },
+    BreadcrumbEvent: {
+        "t_ns": 1_700_000_005_000_000_000,
+        "x": 120.5,
+        "y": -4.0,
+        "rssi_dbm": -72.0,
+        "probe_loss_pct": 1.0,
     },
     NetworkEvent: {
         "t_s": 10.0,
@@ -266,9 +282,19 @@ def test_stream_table_names() -> None:
 
 
 def test_optional_stream_table_names() -> None:
-    assert set(OPTIONAL_STREAMS) == {"radio_health.jsonl", "video_mode.jsonl"}
+    assert set(OPTIONAL_STREAMS) == {
+        "radio_health.jsonl",
+        "video_mode.jsonl",
+        "mode_events.jsonl",
+        "breadcrumbs.jsonl",
+    }
     # The two tables never overlap: a log is either in every cell or it is not.
     assert not set(OPTIONAL_STREAMS) & set(STREAMS)
+
+
+def test_unknown_link_mode_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        ModeEvent.model_validate({**SAMPLES[ModeEvent], "mode": "LOST"})
 
 
 def test_video_records_without_the_new_fields_mean_the_full_stream() -> None:
@@ -290,28 +316,58 @@ def test_video_records_accept_thumbnails_and_error_correction() -> None:
         VideoTx.model_validate({**SAMPLES[VideoTx], "stream": "thumb"})
 
 
-def test_condition_accepts_two_radios_and_a_variant() -> None:
+def _two_radio_condition(**changes) -> dict:
     params = SAMPLES[ConditionJson]["params"]
     netem = [{"kind": "netem"}]
+    return {
+        **SAMPLES[ConditionJson],
+        "profile": "tuned-dual",
+        "networks": {"radio900": params, "radio24": params},
+        "readback": {
+            "rover": {"radio900": netem, "radio24": netem},
+            "base": {"radio900": netem, "radio24": netem},
+        },
+        **changes,
+    }
+
+
+def test_condition_accepts_two_radios_and_a_variant() -> None:
     condition = ConditionJson.model_validate(
-        {
-            **SAMPLES[ConditionJson],
-            "profile": "tuned-dual",
-            "variant": "key3",
-            "params_override": {"encoder_node": {"key_int_max": 3}},
-            "networks": {"radio900": params, "radio24": params},
-            "events": [
+        _two_radio_condition(
+            variant="key3",
+            params_override={"encoder_node": {"key_int_max": 3}},
+            events=[
                 {"t_s": 10.0, "network": "radio24", "action": "blackout"},
                 {"t_s": 15.0, "network": "radio24", "action": "restore"},
             ],
-            "readback": {
-                "rover": {"radio900": netem, "radio24": netem},
-                "base": {"radio900": netem, "radio24": netem},
-            },
-        }
+        )
     )
     assert condition.networks is not None and condition.networks["radio24"].delay_ms == 100
     assert condition.events is not None and condition.events[0].action == "blackout"
+
+
+ONE_RADIO = {"radio24": SAMPLES[ConditionJson]["params"]}
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"networks": None}, "only with it"),
+        ({"profile": "tuned"}, "only with it"),
+        ({"networks": ONE_RADIO}, "radio900 and radio24"),
+        ({"readback": {"rover": [], "base": []}}, "readback of rover"),
+        ({"readback": {"base": {"radio900": [], "radio5": []}}}, "readback of base"),
+    ],
+)
+def test_half_described_two_radio_conditions_are_rejected(changes: dict, reason: str) -> None:
+    with pytest.raises(ValidationError, match=reason):
+        ConditionJson.model_validate(_two_radio_condition(**changes))
+
+
+def test_events_need_two_radios() -> None:
+    event = {"t_s": 10.0, "network": "radio24", "action": "blackout"}
+    with pytest.raises(ValidationError, match="need networks"):
+        ConditionJson.model_validate({**SAMPLES[ConditionJson], "events": [event]})
 
 
 def test_condition_without_the_new_fields_still_validates() -> None:

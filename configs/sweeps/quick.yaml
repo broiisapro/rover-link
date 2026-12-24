@@ -1,19 +1,20 @@
-# Rover Link quick sweep (PRD section 6, the definition-of-done matrix):
+# Rover Link quick sweep, the matrix the phase 1 gates are evaluated on:
 # 6 conditions x 2 profiles x 1 repetition x 30 s. The full suite runs this
 # in under 12 minutes on the development machine.
 #
 # Schema:
 #   duration_s:  measurement window in seconds (messages counted on
 #                [t_warm_ns, t_end_ns] by t_sent_ns)
-#   warmup_s:    excluded window after apply (decision K27 default: 5 s)
+#   warmup_s:    excluded window after apply, while the stack settles (default 5 s)
 #   rerun_mode:  connect | save | both | off (default off; sweeps do not
-#                record the dashboard, decision K38)
+#                record the dashboard: it costs CPU and disk and is not
+#                a measured output)
 #   conditions:  {id, loss_pct, loss_model: bernoulli|gemodel,
 #                 ge: {p, r, h, k}, delay_ms, jitter_ms,
 #                 rate_kbit: null = no cap, limit_pkts: null = derived}
 #   profiles:    baseline | tuned
 #
-# Condition IDs are fixed by PRD section 6; the resume line reads
+# Condition IDs are fixed: the gates name them, and the resume line reads
 # c03_l20_d100_r2000 and c04_l5_d100_r800 from this matrix.
 duration_s: 30
 warmup_s: 5
