@@ -6,10 +6,13 @@
 #   uv run rover-link analyze results/fec
 #   uv run rover-link gate results/fec --gates configs/gates/phase2_fec.yaml
 #
-# 3 conditions x 2 variants x 3 repetitions = 18 cells, about 24 minutes.
+# 3 conditions x 3 variants x 3 repetitions = 27 cells, about 36 minutes.
 #
-# Both variants name the setting, so the comparison stays the same when the
-# default changes. The schema is documented in configs/sweeps/full.yaml and, for
+# Every variant names the setting, so the comparison stays the same when the
+# default changes. The gates compare fec_on with fec_off, which differ in nothing
+# else. fec_small also sends a smaller picture: error correction leaves it so few
+# bits that the full size falls apart. The stall number can't show that, and no
+# gate judges this variant. The schema is documented in configs/sweeps/full.yaml and, for
 # variants, in harness/rover_link_harness/sweep.py.
 duration_s: 60
 warmup_s: 5
@@ -34,3 +37,6 @@ variants:
   - name: fec_on
     profile: tuned
     params: {encoder_node: {fec_enabled: true}}
+  - name: fec_small
+    profile: tuned
+    params: {encoder_node: {fec_enabled: true, low_res_kbps: 150}}
