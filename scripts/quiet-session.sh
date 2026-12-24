@@ -102,6 +102,9 @@ open_folders() {
   mkdir -p "$WORK/state/done" "$WORK/results" "$OUT/logs" "$OUT/results" ||
     refuse "cannot create the folders"
   CLONE="$WORK/rover-link"
+  # Not through "uv run", which passes an interrupt on a second time and so cuts
+  # the clean-up of the sweep short.
+  ROVER_LINK="$CLONE/.venv/bin/rover-link"
   PLAN="$WORK/state/plan"
   HISTORY="$OUT/blocks.tsv"
 }
@@ -147,6 +150,9 @@ prepare() {
     : >"$WORK/state/plan-done"
   fi
   say "$(cat "$WORK/state/plan.txt")"
+  # Without this, no blocks would look like no failures.
+  ROWS="$(cat "$PLAN/rows")"
+  [ -n "$ROWS" ] || refuse "the plan is empty"
 
   if [ ! -f "$WORK/state/image-id" ]; then
     say "Building the image $IMAGE"
@@ -248,14 +254,14 @@ write_summary() { # write_summary <headline>
         }
         END { if (!found) printf "| %s | - | not run yet | - | - | - | - | - | - | - |\n", name }' \
         "$HISTORY"
-    done <"$PLAN/rows"
+    done <<<"$ROWS"
     if [ -f "$OUT/logs/docker-changed" ]; then
       printf '\nDocker changed during the session:\n\n'
       sed 's/^/- /' "$OUT/logs/docker-changed"
     fi
     while IFS='|' read -r name _; do
       notes_on "$name"
-    done <"$PLAN/rows" >"$WORK/state/notes"
+    done <<<"$ROWS" >"$WORK/state/notes"
     if [ -s "$WORK/state/notes" ]; then
       printf '\n## Look at these\n\n'
       cat "$WORK/state/notes"
@@ -325,13 +331,13 @@ add_note() { NOTE="${NOTE:+$NOTE; }$1"; }
 
 run_sweep() { # sets RESULT
   local args file dir="$WORK/results/$NAME" rows
-  args=(run --frozen rover-link sweep "$MATRIX" --out "$dir" --reps "$REPS" --resume)
+  args=(sweep "$MATRIX" --out "$dir" --reps "$REPS" --resume)
   for file in $OVERLAYS; do args+=(--compose "$file"); done
   GATE_LINE="${GATES:+not evaluated}"
   # Tables of an earlier attempt must not pass for tables of this one.
   rm -f "$dir/summary.csv" "$dir/bags.json" "$dir/meta.json" "$dir/report.md" "$dir/gates.txt"
   # The runner prints at least one line per cell, and one every 30 s while it waits.
-  run_child "$CLONE" "$LOG" "$LOG" $((UNIT * 3 + 600)) uv "${args[@]}"
+  run_child "$CLONE" "$LOG" "$LOG" $((UNIT * 3 + 600)) "$ROVER_LINK" "${args[@]}"
   local before="$CHILD_BEFORE" peak="$CHILD_PEAK" after="$CHILD_AFTER" seconds="$CHILD_SECONDS"
   count_cells
   RESULT=ok
@@ -347,7 +353,7 @@ run_sweep() { # sets RESULT
 
   local analysis="$OUT/logs/$NAME.$ATTEMPT.analysis.log"
   if [ "$DONE_CELLS" -gt 0 ]; then
-    run_child "$CLONE" "$analysis" "$analysis" 1800 uv run --frozen rover-link analyze "$dir"
+    run_child "$CLONE" "$analysis" "$analysis" 1800 "$ROVER_LINK" analyze "$dir"
     if [ "$CHILD_RC" -ne 0 ] || [ ! -s "$dir/summary.csv" ]; then
       RESULT=failed
       add_note "the analysis failed, see $(basename "$analysis")"
@@ -369,7 +375,7 @@ run_sweep() { # sets RESULT
 run_gates() { # run_gates <results folder>: a failed gate is a result, no result is a failure
   local errors="$OUT/logs/$NAME.$ATTEMPT.gates.log"
   run_child "$CLONE" "$1/gates.txt" "$errors" 1800 \
-    uv run --frozen rover-link gate "$1" --gates "$GATES"
+    "$ROVER_LINK" gate "$1" --gates "$GATES"
   GATE_LINE="$(tail -n 1 "$1/gates.txt" | sed -n '/^GATES: [0-9]*\/[0-9]* PASSED$/p')"
   if [ -z "$GATE_LINE" ]; then
     RESULT=failed
@@ -424,7 +430,7 @@ run_block() {
 }
 
 on_stop() {
-  if [ -z "${IMAGE_ID:-}" ] || [ ! -f "$PLAN/rows" ]; then
+  if [ -z "${IMAGE_ID:-}" ]; then
     say "Stopped before anything was measured. Continue with --resume."
     return
   fi
@@ -504,14 +510,15 @@ main() {
       continue
     fi
     run_block
-  done 3<"$PLAN/rows"
+  done 3<<<"$ROWS"
 
   bad="$(while IFS='|' read -r NAME _; do
     awk -F '\t' -v name="$NAME" '$1 == name { r = $3 } END { if (r != "ok") print name }' "$HISTORY"
-  done <"$PLAN/rows" | tr '\n' ' ')"
-  if [ -n "$bad$COPY_FAILED" ]; then
-    write_summary "finished, with FAILURES in: ${bad:-copying the results }"
-    say "FINISHED WITH FAILURES: ${bad:-copying the results}"
+  done <<<"$ROWS" | tr '\n' ' ')"
+  bad="$bad${COPY_FAILED:+(copying the results) }"
+  if [ -n "$bad" ]; then
+    write_summary "finished, with FAILURES in: $bad"
+    say "FINISHED WITH FAILURES: $bad"
   else
     write_summary "finished, every block ran to its end"
     say "FINISHED: every block ran to its end."
@@ -519,7 +526,7 @@ main() {
   say "$(sed -n '/^## Look at these/,$p' "$OUT/summary.md")"
   say "Results: $OUT/summary.md"
   say "The clone and the raw runs are in $WORK. Delete that folder and the image $IMAGE when you do not need them."
-  if [ -n "$bad$COPY_FAILED" ]; then exit 1; fi
+  if [ -n "$bad" ]; then exit 1; fi
   exit 0
 }
 
