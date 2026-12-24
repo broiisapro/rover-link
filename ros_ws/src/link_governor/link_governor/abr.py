@@ -43,6 +43,8 @@ import math
 from collections import deque
 from typing import TYPE_CHECKING
 
+from link_governor.congestion import report_loss_pct
+
 if TYPE_CHECKING:
     from rover_link_msgs.msg import LinkQuality, ReceiverReport
 
@@ -122,11 +124,10 @@ class AbrController:
 
         high = min(MAX_KBPS, float(budget_video_kbps))
         low = MIN_KBPS
-        loss_pct = float(report.frame_loss_pct)
         rtt_min = self._rtt_min()
 
         if signals is None:
-            loss_signal = not math.isnan(loss_pct) and loss_pct > LOSS_TRIGGER_PCT
+            loss_signal = report_loss_pct(report) > LOSS_TRIGGER_PCT  # False for NaN
         else:
             loss_signal = signals.loss_rising or signals.frames_undeliverable
         if loss_signal or self._rtt_inflated(rtt_ms, rtt_min):

@@ -17,6 +17,9 @@ The loss-aware mode replaces that rule in three steps:
   reports before it signals, because a single report whose window held no frame
   reads as 100 % loss on a healthy link.
 
+With error correction on, the receiver counts lost packets itself, before any
+repair, in ``packet_loss_pct``. ``report_loss_pct`` brings that into both modes.
+
 The baseline does not learn while the round-trip time is inflated or unknown:
 that loss may come from a queue the rover's own traffic built. The round-trip
 time remains a congestion signal of its own in the capacity estimator and the
@@ -71,6 +74,32 @@ def packet_loss_pct(frame_loss_pct: float, video_rx_kbps: float) -> float:
     frame_bytes = rx_kbps / arrived * 1000.0 / 8.0 / NOMINAL_FPS
     packets = max(1, math.ceil(frame_bytes / PACKET_BYTES))
     return 100.0 * (1.0 - arrived ** (1.0 / packets))
+
+
+def _reported_packet_loss_pct(report: ReceiverReport) -> float:
+    """Packet loss the receiver counted before any repair, NaN if there is none.
+
+    0 is no news: it is also what a message field reads that nobody fills.
+    """
+    loss = float(getattr(report, "packet_loss_pct", math.nan))
+    return loss if loss > 0.0 else math.nan
+
+
+def _larger(a: float, b: float) -> float:
+    """The larger number; NaN only when both are."""
+    if math.isnan(a) or math.isnan(b):
+        return b if math.isnan(a) else a
+    return max(a, b)
+
+
+def report_loss_pct(report: ReceiverReport) -> float:
+    """The loss a receiver report shows, in frames or in packets.
+
+    With error correction on, repaired frames hide the loss on the link and only
+    the packet count shows it. The larger of the two is used, so that a packet
+    count that is missing or 0 never hides lost frames.
+    """
+    return _larger(float(report.frame_loss_pct), _reported_packet_loss_pct(report))
 
 
 class LossBaseline:
@@ -169,9 +198,9 @@ class LossMonitor:
         self._last_tick_s = now
 
         frame_loss = float(report.frame_loss_pct)
-        if is_new and not math.isnan(frame_loss):
-            rx_kbps = float(report.video_rx_kbps)
-            loss = packet_loss_pct(frame_loss, rx_kbps)
+        rx_kbps = float(report.video_rx_kbps)
+        loss = _larger(packet_loss_pct(frame_loss, rx_kbps), _reported_packet_loss_pct(report))
+        if is_new and not math.isnan(loss):
             rising = self.baseline.is_above(loss)
             self._reports_rising = self._reports_rising + 1 if rising else 0
             undeliverable = frame_loss > FRAME_LOSS_CEILING_PCT
