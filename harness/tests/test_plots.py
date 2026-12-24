@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from rover_link_harness import plots
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -197,3 +198,26 @@ def test_bursty_loss_is_not_drawn_on_the_random_loss_curve() -> None:
     row = {"delay_ms": 100, "rate_kbit": 2000, "loss_pct": 10.1}
     rows = [row | {"loss_model": "gemodel"}, row | {"loss_model": "bernoulli"}]
     assert plots.select_context(rows, plots.LOSS_CONTEXT) == rows[1:]
+
+
+def test_the_rate_axis_is_readable() -> None:
+    """The caps double: evenly spaced only on a log axis, whose own ticks would
+    print a second set of labels across ours."""
+    fig, ax = plots._figure()
+    rows = [make_row("tuned", loss_pct=5.0, rate_kbit=rate) for rate in (500, 1000, 2000)]
+    plots._draw(
+        ax,
+        rows,
+        lambda row: float(row["rate_kbit"]),
+        "video_stall_pct",
+        xlabel="x",
+        ylabel="y",
+        title="t",
+        xticks=[500, 1000, 2000],
+    )
+    fig.canvas.draw()
+    places = [ax.transData.transform((rate, 0))[0] for rate in (500, 1000, 2000)]
+    assert places[1] - places[0] == pytest.approx(places[2] - places[1])
+    labels = [tick.get_text() for tick in ax.get_xticklabels(which="both")]
+    assert [text for text in labels if text] == ["500", "1000", "2000"]
+    plots.plt.close(fig)
