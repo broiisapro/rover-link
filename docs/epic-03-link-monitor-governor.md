@@ -48,39 +48,39 @@ Make link quality measurable and the traffic mix manageable: a monitor that prob
 - RSSI is a simulated path-loss value; there is no radio hardware and no RSSI is ever measured.
 - The governor's parameter retry for `/science_node` stays pending while `rover_sim/science_node.py` is still a stub; the mechanism was verified live with a declaring node and needs only the real science node to land.
 - The budget reserves for estop/teleop/link are fixed conservative allowances, not capacity-scaled; a very small link starves telemetry and science before those control classes, which is the documented priority order.
-- The fine-tuning of the reserved numbers and the tier thresholds against the full sweep results belongs to the wave-3 publication run; nothing here depends on published numbers.
+- The fine-tuning of the reserved numbers and the tier thresholds against the full sweep results belongs to the run that produces the published results; nothing here depends on published numbers.
 - `tc netem` randomness cannot be seeded, so repeatability of any latency or loss number comes from repetitions, not from the monitor.
 
-## Correction note (wave 03)
+## Correction note (19-21 October 2026)
 
-The capacity method described above was demand-limited and throttled the tuned profile on a clean link: the wave-02 audit measured video pinned at the 150 kbit/s floor with science paced to 41–56 kbit/s, because a windowed maximum of delivered throughput can never exceed what the budget let the classes offer.
+The capacity method described above was demand-limited and throttled the tuned profile on a clean link: a stack check there measured video pinned at the 150 kbit/s floor with science paced to 41–56 kbit/s, because a windowed maximum of delivered throughput can never exceed what the budget let the classes offer.
 
-- **Capacity estimation (K41, PR #102).** `link_governor/capacity.py` now behaves like a congestion window. It starts at `initial_kbps`, probes upward by `increase_kbps_per_s` while report loss is at or below `loss_threshold_pct` and RTT p50 stays within `rtt_inflation_ratio` of its `rtt_window_s` minimum, backs off multiplicatively by `decrease_factor` on either congestion signal, is floored by the delivered throughput of the last `delivered_window_s`, and clamps to the `capacity:` bounds in the tuned `budget.yaml`. The method and its bounds are documented in the module docstring. `GovernorCore` and `governor_node` load the profile's capacity section; profiles without it keep the defaults.
+- **Capacity estimation (PR #102).** `link_governor/capacity.py` now behaves like a congestion window. It starts at `initial_kbps`, probes upward by `increase_kbps_per_s` while report loss is at or below `loss_threshold_pct` and RTT p50 stays within `rtt_inflation_ratio` of its `rtt_window_s` minimum, backs off multiplicatively by `decrease_factor` on either congestion signal, is floored by the delivered throughput of the last `delivered_window_s`, and clamps to the `capacity:` bounds in the tuned `budget.yaml`. The method and its bounds are documented in the module docstring. `GovernorCore` and `governor_node` load the profile's capacity section; profiles without it keep the defaults.
 - **Measured stack effect.** On the tuned clean link the reported capacity reached the configured 2500 kbit/s maximum at the first 10 s sample and science produced 10 samples in 10 s. With `tc netem rate 800kbit` on both radio interfaces, capacity fell from 2500 to 525 kbit/s within 6 s. The measurement predates the tuned TCP+UDP links; after those landed, a rate cap either leaves telemetry above its reserve or blacks out the receiver reports entirely, so the estimate holds rather than following the cap down.
-- **Closed-loop ABR (PR #110, blocked).** A deterministic link/content model around the production `GovernorCore` shows the target falling below an 800 kbit/s cap and climbing back above 1500 kbit/s within 40 s after the cap is removed, with the baseline pin losing more under the same cap. The stack-level test exists but skips while the production `ball` source delivers about 134 kbit/s: the ABR cannot increase past the 150 kbit/s floor because the receiver never fills 90 % of the target. The richer source is issue #89 (K36, awaiting approval), so the stack test's constants have not been tuned yet.
+- **Closed-loop ABR (PR #110, blocked).** A deterministic link/content model around the production `GovernorCore` shows the target falling below an 800 kbit/s cap and climbing back above 1500 kbit/s within 40 s after the cap is removed, with the baseline pin losing more under the same cap. The stack-level test exists but skips while the production `ball` source delivers about 134 kbit/s: the ABR cannot increase past the 150 kbit/s floor because the receiver never fills 90 % of the target. The richer source is issue #89 (awaiting approval), so the stack test's constants have not been tuned yet.
 - **Telemetry tier and science pacing (PR #111, partial).** A stack test now checks science pacing against the governor-negotiated `science_rate_kbps` parameter and its token-bucket arithmetic. The tier step-down criterion in issue #100 is not reachable at a 500 kbit/s cap with the fixed-priority allocator: telemetry's 15 kbit/s reserve is met at any capacity above 70 kbit/s. Measured at 500 kbit/s, telemetry kept its full allocation and the tier stayed at 10 Hz; below the 70 kbit/s threshold the governor does step the tier down, which the unit test `test_starved_link_pauses_science_and_drops_to_low_tier` covers.
-- **Shutdown.** `governor_node` and `monitor_node` use `rover_link_common.lifecycle.try_shutdown` (K37) from PR #116, so a stack stop no longer ends either node with an `RCLError`.
+- **Shutdown.** `governor_node` and `monitor_node` use `rover_link_common.lifecycle.try_shutdown` from PR #116, so a stack stop no longer ends either node with an `RCLError`.
 
-## Correction note (waves 04-05)
+## Correction note (21-24 October 2026)
 
-The capacity and ABR paragraphs above are the wave-02 description. This note
+The capacity and ABR paragraphs above describe the first version. This note
 records what changed afterwards and what was measured; the earlier text is
 kept unchanged for history.
 
-- **Stale evidence decays (K44, wave 04, PR #129).** A receiver report that
+- **Stale evidence decays (PR #129).** A receiver report that
   stops arriving is itself a congestion signal: once the newest report is
   older than `staleness_s` (2 s), every governor tick multiplies the estimate
   by `decrease_factor` for the elapsed interval and discards the delivered
   throughput window, so a pre-blackout floor cannot pin the estimate. A fresh
   report that carries no throughput but shows loss or RTT inflation backs off
   on that signal instead of holding.
-- **ABR step (wave 04, PR #110).** The additive step is 200 kbit/s per second
+- **ABR step (PR #110).** The additive step is 200 kbit/s per second
   (was 50). The receiver report averages over its own 2 s window, so the
   realised climb on the stack is about 40-80 kbit/s per second; that is what
   brings the target from the 150 kbit/s floor back above 1500 kbit/s inside
   the 40 s recovery the closed-loop test requires. The 3 s hold after a
   decrease and the one-change-per-second limit are unchanged.
-- **Conservative start and slow start (K51, wave 05, PR #152).** The tuned
+- **Conservative start and slow start (PR #152).** The tuned
   `capacity.initial_kbps` is 500 kbit/s, the ABR starts from the same
   configured value, and the encoder's pre-command default is 500. The
   governor publishes the conservative bootstrap decision from its constructor
@@ -95,13 +95,14 @@ kept unchanged for history.
   target still reached the 2155 kbit/s ceiling at 44.7 s on the recorded run
   (load 6.35); the deterministic clean-link unit test reaches the ceiling
   inside 60 s. Baseline still pins 2000.
-- **Steady-loss discrimination (K51, wave 05, draft PR #155, not merged).**
+- **Steady-loss discrimination (draft PR #155, not merged).**
   The packet-equivalent loss conversion, a 15 s loss baseline with a
   two-sample confirmation, a 60 s RTT window and a delay-step re-base were
   implemented and measured on a quiet machine. The target no longer sits at
   the 150 kbit/s floor (video 274-1073 kbit/s at c02/c03/c04), but the larger
   frames under 10-20 % packet loss raised video stall to 60-90 % and the
   reliable science class lost samples (c04 delivery 0.07-0.21 against
-  0.77-1.00), so the change is a draft pending the K53 duplication decision or
-  a K51 amendment. The system on `main` keeps the wave-04 loss rule until
-  that decision; the measurements and the before/after table are in the PR.
+  0.77-1.00), so the change stays a draft until either lost frames can be
+  repaired or the governor leaves room for the reserved classes. The system on
+  `main` keeps the plain 5 % loss rule until then; the measurements and the
+  before/after table are in the PR.

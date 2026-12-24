@@ -1,4 +1,4 @@
-"""Capacity estimate behaviour (FR-1.12 support, decision K41)."""
+"""Capacity estimate behaviour (FR-1.12 support)."""
 
 from types import SimpleNamespace
 
@@ -167,7 +167,7 @@ def test_empty_report_still_backs_off_on_congestion():
 
 
 def test_capacity_decays_when_reports_stale():
-    """A silent receiver is a congestion signal, not a reason to hold (K44)."""
+    """A silent receiver is a congestion signal, not a reason to hold."""
     estimator = CapacityEstimator(
         initial_kbps=2000.0,
         min_kbps=100.0,
@@ -207,7 +207,7 @@ def test_capacity_decays_when_reports_stale():
 
 
 def test_capacity_recovers_after_reports_resume():
-    """Fresh reports end the stale backoff and probing resumes (K44)."""
+    """Fresh reports end the stale backoff and probing resumes."""
     estimator = CapacityEstimator(
         initial_kbps=2000.0,
         min_kbps=100.0,
@@ -266,7 +266,7 @@ def test_capacity_survives_nan():
 def test_tuned_capacity_config_is_bounded_by_the_video_ceiling():
     cfg = load_capacity_config("tuned")
     assert cfg.min_kbps < cfg.initial_kbps <= cfg.max_kbps
-    # The start is conservative (K51), not the old 2000 kbit/s default.
+    # The start is conservative, not the old 2000 kbit/s default.
     assert cfg.initial_kbps == pytest.approx(500.0)
     assert cfg.max_kbps == pytest.approx(2500.0)
     assert cfg.slow_start_factor == pytest.approx(2.0)
