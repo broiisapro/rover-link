@@ -21,5 +21,10 @@
     # Fast fading: power of the direct path over the scattered power, as a ratio
     # and not in dB. 0.0 means no line of sight.
     channel_rician_k: 5.0
+    # Two-radio profiles only: a radio counts as down when none of its probes
+    # was answered for this many milliseconds. Probes go out every 100 ms. A
+    # shorter time reacts sooner, but on a lossy radio a few lost probes in a row
+    # then look like an outage. A whole number.
+    radio_outage_ms: 600
     # All are read once at start and cannot be changed while the node runs. The
     # random numbers come from RL_SEED.
