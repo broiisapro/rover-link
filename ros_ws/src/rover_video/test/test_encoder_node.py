@@ -323,10 +323,10 @@ def test_shards_carry_the_frame_and_what_is_needed_to_rebuild_it() -> None:
     fields = split_frame(unit.data, 0.5)
     k, m = fields[0]["k"], fields[0]["m"]
     assert (k, m) == (3, 2)
-    shards = build_video_shards(unit, 7, "h264", fields, 123)
+    shards = build_video_shards(unit, 7, "h264", 500, fields, 123)
     assert [shard.shard_index for shard in shards] == list(range(k + m))
-    assert {(s.frame_seq, s.k, s.m, s.codec, s.t_sent_ns) for s in shards} == {
-        (7, k, m, "h264", 123)
+    assert {(s.frame_seq, s.k, s.m, s.codec, s.bitrate_kbps, s.t_sent_ns) for s in shards} == {
+        (7, k, m, "h264", 500, 123)
     }
     assert {(s.keyframe, s.frame_bytes) for s in shards} == {(unit.keyframe, len(unit.data))}
     arrived = {s.shard_index: bytes(s.data) for s in shards[m:]}

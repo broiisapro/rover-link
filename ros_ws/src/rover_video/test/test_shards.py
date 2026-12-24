@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import random
 import sys
@@ -21,6 +22,7 @@ from rover_video.shards import (
     AdaptiveParity,
     ProtectedEncoder,
     ShardAssembler,
+    ShardLoss,
     ShardPacer,
     ratio_for_loss,
     split_frame,
@@ -373,6 +375,91 @@ def test_only_error_correction_needs_the_library(monkeypatch: pytest.MonkeyPatch
     assert fec.decode(shards, len(shards), 0, 5) == b"frame"
     with pytest.raises(ImportError):
         split_frame(b"frame", 0.5)
+
+
+def _note(loss: ShardLoss, seq: int, lost: set[int] = frozenset(), t_ns: int | None = None) -> None:
+    t_ns = seq * 66 * MS if t_ns is None else t_ns
+    for shard in _shards(seq, t_sent_ns=t_ns):
+        if shard.shard_index not in lost:
+            loss.note(shard, t_ns)
+
+
+def test_packet_loss_counts_shards_that_parity_made_up_for() -> None:
+    loss = ShardLoss()
+    for seq in range(1, 11):
+        _note(loss, seq, lost={0, 9} if seq % 2 else set())
+    assert loss.percent(10 * 66 * MS + DEADLINE_NS) == pytest.approx(10.0)
+
+
+def test_packet_loss_is_unknown_until_a_frame_is_through() -> None:
+    loss = ShardLoss()
+    assert math.isnan(loss.percent(0))
+    _note(loss, 1, lost={0, 1, 2}, t_ns=0)
+    assert math.isnan(loss.percent(DEADLINE_NS - 1)), "the rest may still be on the way"
+    assert loss.percent(DEADLINE_NS) == pytest.approx(30.0)
+
+
+def test_shards_still_on_the_way_are_not_lost() -> None:
+    loss = ShardLoss()
+    _note(loss, 1)
+    _note(loss, 2, lost=set(range(4, 10)))
+    assert loss.percent(2 * 66 * MS) == 0.0
+    _note(loss, 3)
+    assert loss.percent(3 * 66 * MS) == 0.0, "nor is frame 2 taken for one that never came"
+
+
+def test_frames_of_which_nothing_arrived_count_with_their_shards() -> None:
+    loss = ShardLoss()
+    for seq in (1, 2, 5):
+        _note(loss, seq)
+    assert loss.percent(5 * 66 * MS) == pytest.approx(40.0)
+
+
+def test_a_copy_does_not_hide_what_the_original_lost() -> None:
+    loss = ShardLoss()
+    _note(loss, 1, lost={0, 1}, t_ns=0)
+    _note(loss, 1, t_ns=33 * MS)
+    assert loss.percent(33 * MS + DEADLINE_NS) == pytest.approx(10.0)
+
+
+def test_a_repeated_or_impossible_shard_does_not_count() -> None:
+    loss = ShardLoss()
+    shards = _shards(1)
+    for shard in [*shards[:5], *shards[:5]]:
+        loss.note(shard, 0)
+    shards[9].shard_index = 10
+    loss.note(shards[9], 0)
+    assert loss.percent(DEADLINE_NS) == pytest.approx(50.0)
+
+
+def test_packet_loss_covers_the_window_of_the_report() -> None:
+    loss = ShardLoss()
+    _note(loss, 1, lost={0, 1, 2, 3, 4}, t_ns=0)
+    _note(loss, 2, t_ns=1000 * MS)
+    assert loss.percent(2000 * MS) == pytest.approx(25.0)
+    assert loss.percent(2000 * MS + 1) == 0.0
+
+
+def test_silence_is_total_loss_unless_the_stream_is_paused() -> None:
+    loss = ShardLoss()
+    _note(loss, 1, t_ns=0)
+    assert loss.percent(2001 * MS) == 100.0
+    assert math.isnan(loss.percent(2001 * MS, paused=True))
+
+
+def test_whole_frames_make_packet_loss_unknown() -> None:
+    loss = ShardLoss()
+    _note(loss, 1, t_ns=0)
+    loss.clear()
+    assert math.isnan(loss.percent(2001 * MS))
+
+
+def test_a_restarted_encoder_is_not_a_gap() -> None:
+    loss = ShardLoss()
+    _note(loss, 500, t_ns=0)
+    _note(loss, 1, t_ns=700 * MS)
+    _note(loss, 2, t_ns=766 * MS)
+    assert loss.percent(766 * MS) == 0.0
 
 
 def test_the_encoder_side_has_no_ground_truth() -> None:

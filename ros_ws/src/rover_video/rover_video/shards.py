@@ -3,19 +3,21 @@
 On the rover :func:`split_frame` cuts a frame into data and parity shards and
 :class:`ProtectedEncoder` keeps the video and its parity together within the
 bitrate the video may use. At the base :class:`ShardAssembler` puts the frames
-back together. The coding itself is in :mod:`rover_video.fec`; there is no ROS
+back together, and :class:`ShardLoss` says how many shards got lost, also when
+the frame could be repaired. The coding itself is in :mod:`rover_video.fec`; there is no ROS
 or GStreamer here.
 """
 
 from __future__ import annotations
 
 import math
+import statistics
 from collections import deque
 from collections.abc import Callable
 from typing import Any
 
 from rover_video import fec
-from rover_video.receiver import is_restart
+from rover_video.receiver import DEFAULT_REPORT_WINDOW_S, is_restart
 
 # A shard this long still fits one 1500-byte packet with its headers. More and
 # smaller shards would cost packets, and a queue that counts packets, as many
@@ -274,3 +276,67 @@ class ShardAssembler:
             if frame.settled(now_ns) or not frame.released:
                 del self._frames[frame_seq]
         return ready
+
+
+class _Arrived:
+    """Which shards of one sending of a frame arrived."""
+
+    def __init__(self, count: int, t_ns: int) -> None:
+        self.count = count
+        self.indices: set[int] = set()
+        self.first_ns = t_ns
+
+    def settled(self, now_ns: int) -> bool:
+        return len(self.indices) == self.count or now_ns >= self.first_ns + DEADLINE_NS
+
+
+class ShardLoss:
+    """The share of shards lost on the way, whether or not parity made up for it.
+
+    A frame counts once all its shards are there or its deadline has passed. A
+    frame of which nothing arrived is known only by its missing number and
+    counts with as many shards as the other frames have (their median). A copy
+    counts by itself, but not one of which nothing arrived.
+    """
+
+    def __init__(self, window_s: float = DEFAULT_REPORT_WINDOW_S) -> None:
+        self._window_ns = int(window_s * 1e9)
+        self.clear()
+
+    def clear(self) -> None:
+        """Start again; nothing is known until the next shard."""
+        self._frames: dict[tuple[int, int], _Arrived] = {}  # by number and send time
+        self._newest: tuple[int, int] | None = None
+
+    def note(self, shard: Any, t_ns: int) -> None:
+        key = (int(shard.frame_seq), int(shard.t_sent_ns))
+        if self._newest is not None and is_restart(*self._newest, *key):
+            self.clear()
+        self._newest = key if self._newest is None else max(self._newest, key)
+        self._frames = {
+            k: frame
+            for k, frame in self._frames.items()
+            if frame.first_ns >= t_ns - self._window_ns
+        }
+        count = int(shard.k) + int(shard.m)
+        frame = self._frames.setdefault(key, _Arrived(count, t_ns))
+        if int(shard.shard_index) < frame.count:
+            frame.indices.add(int(shard.shard_index))
+
+    def percent(self, now_ns: int, paused: bool = False) -> float:
+        """Percent lost in the window, or NaN when that is not known."""
+        frames = {
+            key: frame
+            for key, frame in self._frames.items()
+            if frame.first_ns >= now_ns - self._window_ns
+        }
+        if not frames:
+            return math.nan if self._newest is None or paused else 100.0
+        settled = [frame for frame in frames.values() if frame.settled(now_ns)]
+        if not settled:
+            return math.nan
+        numbers = {frame_seq for frame_seq, _ in frames}
+        missing = max(numbers) - min(numbers) + 1 - len(numbers)
+        sent = sum(frame.count for frame in settled)
+        sent += missing * statistics.median_low(frame.count for frame in settled)
+        return 100.0 * (1 - sum(len(frame.indices) for frame in settled) / sent)

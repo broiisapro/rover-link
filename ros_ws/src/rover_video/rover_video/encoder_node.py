@@ -180,7 +180,12 @@ def build_video_frame(
 
 
 def build_video_shards(
-    unit: AccessUnit, frame_seq: int, codec: str, shards: list[dict], t_sent_ns: int
+    unit: AccessUnit,
+    frame_seq: int,
+    codec: str,
+    bitrate_kbps: int,
+    shards: list[dict],
+    t_sent_ns: int,
 ) -> list[VideoShard]:
     """Build the ``VideoShard`` messages for one access unit."""
     return [
@@ -189,6 +194,7 @@ def build_video_shards(
             frame_seq=int(frame_seq),
             keyframe=bool(unit.keyframe),
             codec=codec,
+            bitrate_kbps=int(bitrate_kbps),
             **fields,
         )
         for fields in shards
@@ -442,7 +448,8 @@ class EncoderNode(Node):
         if stream == FULL and self._protected is not None:
             shards = self._protected.split(frame_seq, unit.data)
             self._pacer.add(
-                build_video_shards(unit, frame_seq, codec, shards, t_sent_ns), t_sent_ns
+                build_video_shards(unit, frame_seq, codec, bitrate_kbps, shards, t_sent_ns),
+                t_sent_ns,
             )
             if not self._pacer.idle:
                 self._pacer_timer.reset()

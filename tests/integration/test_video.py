@@ -237,6 +237,7 @@ def test_receiver_reports_reach_the_rover(stack):
     assert result is not None and result.returncode == 0, result.stderr if result else "no result"
     output = result.stdout
     assert "frame_loss_pct" in output, output
+    assert re.search(r"packet_loss_pct: \.nan", output), "unknown with whole frames, not 0"
     window_s = re.search(r"window_s: ([0-9.]+)", output)
     loss = re.search(r"frame_loss_pct: ([0-9.]+)", output)
     rx_kbps = re.search(r"video_rx_kbps: ([0-9.]+)", output)
