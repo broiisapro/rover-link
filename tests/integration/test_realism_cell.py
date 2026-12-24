@@ -46,6 +46,14 @@ def env() -> dict[str, str]:
     return {**os.environ, "COMPOSE_PROJECT_NAME": project, "RL_SEED": "42"}
 
 
+def signal_sources(cell: Path) -> dict[str, set[str]]:
+    """What each side's monitor says its signal strength comes from."""
+    return {
+        side: {line["rssi_source"] for line in records(cell / side / "link_quality.jsonl")}
+        for side in ("rover", "base")
+    }
+
+
 def check_players(cell: Path) -> ConditionJson:
     condition = ConditionJson.model_validate_json((cell / "condition.json").read_bytes())
     steps = read_schedule(cell / "schedule.jsonl")
@@ -90,6 +98,7 @@ def test_a_synthetic_trace_cell(env, tmp_path):
     print(row)
     assert row.readback_ok and row.bag_ok
     assert row.teleop_delivery > 0.3
+    assert signal_sources(cell) == {"rover": {"simulated"}, "base": {"simulated"}}
 
 
 @pytest.mark.docker
@@ -120,6 +129,8 @@ def test_a_scenario_drives_in_time_with_its_schedule(env, tmp_path):
 
     cell = tmp_path / "out" / "crater_descent" / "tuned" / "rep01"
     condition = check_players(cell)
+    model = {"simulated:channel-model"}
+    assert signal_sources(cell) == {"rover": model, "base": model}
     release = json.loads((cell / "drive_release.json").read_text())
     print({key: release[key] - condition.t_warm_ns for key in ("asked_ns", "done_ns")})
 

@@ -1,4 +1,4 @@
-"""Base-side heartbeat and explicit e-stop command (FR-1.7).
+"""Base-side heartbeat and explicit e-stop command.
 
 Publishes ``Heartbeat`` on ``/rl/estop/heartbeat``, ``heartbeat_hz`` times a
 second and twice each when ``heartbeat_burst`` is on, and the current

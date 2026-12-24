@@ -1,0 +1,98 @@
+# Nav2 on the simulated rover, started by rover_autonomy's autonomy.launch.py.
+#
+# The rover knows its own position exactly and the world is empty, so there is no
+# map server, no localisation and no laser scan. Everything happens in `odom`,
+# the frame the simulator publishes.
+
+bt_navigator:
+  ros__parameters:
+    global_frame: odom
+    robot_base_frame: base_link
+    odom_topic: /odom
+    # How long the planner or the controller may take to acknowledge a request, in
+    # ms. The default is 20. A busy computer missed that and Nav2 gave up the goal.
+    default_server_timeout: 1000
+
+controller_server:
+  ros__parameters:
+    # The rover forgets a velocity after 300 ms, three periods at 10 Hz.
+    controller_frequency: 10.0
+    odom_topic: /odom
+    progress_checker_plugins: [progress_checker]
+    progress_checker:
+      plugin: "nav2_controller::SimpleProgressChecker"
+      required_movement_radius: 0.5
+      movement_time_allowance: 10.0
+    goal_checker_plugins: [goal_checker]
+    goal_checker:
+      plugin: "nav2_controller::SimpleGoalChecker"
+      xy_goal_tolerance: 0.5
+      # Any heading will do: a breadcrumb is only a position.
+      yaw_goal_tolerance: 6.3
+    controller_plugins: [FollowPath]
+    # Follows the path at a steady speed and turns on the spot when it points
+    # elsewhere, as a small skid-steer rover can.
+    FollowPath:
+      plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
+      desired_linear_vel: 1.0
+      lookahead_dist: 1.5
+      use_rotate_to_heading: true
+      rotate_to_heading_angular_vel: 1.0
+      max_angular_accel: 2.0
+      # Nothing to hit, and no sensor that could see it.
+      use_collision_detection: false
+      use_cost_regulated_linear_velocity_scaling: false
+
+planner_server:
+  ros__parameters:
+    expected_planner_frequency: 1.0
+    planner_plugins: [GridBased]
+    GridBased:
+      plugin: "nav2_navfn_planner::NavfnPlanner"
+      tolerance: 0.5
+      use_astar: true
+      allow_unknown: true
+
+behavior_server:
+  ros__parameters:
+    global_frame: odom
+    local_frame: odom
+    robot_base_frame: base_link
+
+# The empty map: 800 m square around the start. The longest scripted drive goes
+# 300 m out, and outside this square Nav2 cannot plan. One metre per cell keeps
+# it at 640,000 cells; with nothing in it, finer cells would add only work.
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      global_frame: odom
+      robot_base_frame: base_link
+      width: 800
+      height: 800
+      origin_x: -400.0
+      origin_y: -400.0
+      resolution: 1.0
+      robot_radius: 0.4
+      update_frequency: 1.0
+      publish_frequency: 0.5
+      plugins: [inflation]
+      inflation:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        inflation_radius: 0.6
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      global_frame: odom
+      robot_base_frame: base_link
+      rolling_window: true
+      width: 6
+      height: 6
+      resolution: 0.1
+      robot_radius: 0.4
+      update_frequency: 2.0
+      publish_frequency: 1.0
+      plugins: [inflation]
+      inflation:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        inflation_radius: 0.6
