@@ -169,7 +169,7 @@ Rejected, beyond the reasons in the table:
 With `fec_enabled: true` on the encoder node, each frame of the full stream is sent as `k` data and `m` parity `VideoShard` messages on `/rl/video/shard`, and nothing is sent on `/rl/video/frames`. The receiver needs no setting: it listens to both topics. Thumbnails are never split.
 
 - **How many.** A frame gets as many data shards as it needs packets anyway: one for every 1200 bytes, at most 32. A fixed 8 would turn a 2500-byte frame from 2 packets into 8, plus parity. Many queues, among them the emulated one, count packets and not bytes, so at a low bitrate those extra packets alone would fill them.
-- **Spacing.** The shards of a frame leave 4 ms apart, closer for more than 11 of them, so that the last one is out after 45 ms. Zenoh merges messages that leave together into one packet, and shards in one packet are lost together. Sent all at once, only 0.5 to 2 % of the frames lost a part of their shards while 9 to 19 % lost everything, so the parity did almost nothing (see below).
+- **Spacing.** The shards of a frame leave 4 ms apart, closer for more than 11 of them, so that the last one is out after 45 ms. Zenoh merges messages that leave together into one packet, and shards in one packet are lost together. Sent all at once, hardly any frame lost only a part of its shards, so the parity did almost nothing (see below).
 - **Rebuilding.** A frame goes to the decoder as soon as any `k` of its shards are there. A frame that is not complete 133 ms (two frame intervals) after its first shard is given up and counts as lost, with the usual consequences: a keyframe request, and nothing displayable until the next keyframe. No part of an incomplete frame reaches the decoder.
 - **Order.** The decoder needs frames in order, so a complete frame waits for an older one that can still be completed, at most until that one's deadline. A frame of which nothing arrived holds nothing back.
 - **Bitrate.** The bitrate the governor allows covers the parity too: the encoder gets the share `k`/(`k` + `m`) of an average frame. That is between all and 60 %. Below a target of about 215 kbit/s it is only half as soon as there is any parity: a frame is a single shard there, and parity can't be less than one whole shard. Otherwise turning error correction on would send more than the budget allows. The picture gets fewer bits in return.
@@ -189,17 +189,17 @@ With `fec_enabled: true` on the encoder node, each frame of the full stream is s
 
 ## First trial on the stack
 
-One tuned stack at a time with the governor running, 5 % loss and 100 ms in each direction, 40 s for each value. **The machine was busy (load 30 to 53) and there are only one or two runs of each, so this shows large effects and decides nothing.** Every line without error correction comes from the same trials.
+One tuned stack at a time with the governor running, 5 % loss and 100 ms in each direction, 40 s for each value. **The machine was busy and there are only one or two runs of each, so this shows large effects and decides nothing.** The rate limits use a queue that counts bytes, like the corrected emulator.
 
-| Rate limit | Without: video frozen | 8 fixed shards, sent at once | Sized by packets, sent at once | Sized and 4 ms apart |
-|---|---|---|---|---|
-| none | 29 % | not run | not run | 5 and 20 % |
-| 2000 kbit/s | 25 to 30 % | 37 and 39 % | 26 and 29 % | 16 and 17 % |
-| 800 kbit/s | 39 to 40 % | 58 and 60 % | 33 and 36 % | 17 and 31 % |
+| Rate limit | Without: video frozen | 8 fixed shards, sent at once | Sized by packets, 4 ms apart |
+|---|---|---|---|
+| none | 29 % | not run | 5 and 20 % |
+| 2000 kbit/s | 28 and 29 % | 28 and 32 % | 8 and 18 % |
+| 800 kbit/s | 25 and 26 % | 34 and 36 % | 20 and 24 % |
 
-Without it the governor stayed near its lower limit of 150 kbit/s. In the last column it went up to between 350 and 1500 kbit/s where the link allowed it, because fewer frames were reported lost.
-
-On the capped links 8 to 17 % of the packets were dropped in the last column, against 5 to 9 % without error correction. Part of that is the higher bitrate and part the extra packets.
+- **Sent at once, parity doesn't help.** Only 0.2 to 1.7 % of the frames lost a part of their shards, while 9 to 11 % lost everything. Sent apart, 23 to 37 % lost a part, and most of those were rebuilt.
+- **The bitrate rises with it.** Without error correction the governor stayed at its lower limit of 150 kbit/s. With it the target reached 1250 to 1390 kbit/s on the 2000 kbit/s link and 490 to 535 kbit/s on the 800 kbit/s one, because few frames were reported lost.
+- **Little gain on the narrow link.** At 800 kbit/s 9 to 13 % of the packets were dropped with it, against 5 % without: the governor doesn't see the losses that parity repairs and climbs too far. What that costs teleop and science was not looked at.
 
 ## Not yet built, not yet measured
 

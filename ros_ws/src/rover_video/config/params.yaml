@@ -58,7 +58,8 @@
     # queue at the 800 kbit/s cap cannot absorb a second copy without pushing
     # out the reliable class. A second copy has to lower the c04 stall without
     # costing science delivery to be worth sending, so it stays off.
-    # These figures need measuring again: during that sweep the recording also
-    # pulled the dashboard's pictures from base to rover over the same link,
-    # which can delay keyframe requests and receiver reports.
+    # These figures need measuring again. The emulated queue counted packets
+    # that were only waiting out their delay, and so dropped small ones that the
+    # link had room for, which punishes a second copy most. The recording also
+    # pulled the dashboard's pictures from base to rover over the same link.
     duplicate_max_kbps: 0
