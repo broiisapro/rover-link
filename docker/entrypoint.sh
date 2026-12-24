@@ -102,8 +102,12 @@ if side == "base" and any(";" in link for link in links):
     hosts = {(host, int(port)): None for _, host, port, _ in parts}
     answered = []
     deadline = time.monotonic() + float(wait_s)
-    while not answered and time.monotonic() < deadline:
-        for host, port in hosts:
+    asked_again = False
+    while len(answered) < len(hosts) and not asked_again and time.monotonic() < deadline:
+        # The router may have started after a radio was asked and before the next
+        # one was. So once one has answered, the silent ones are asked once more.
+        asked_again = bool(answered)
+        for host, port in [link for link in hosts if link not in answered]:
             try:
                 hosts[host, port] = socket.gethostbyname(host)
                 socket.create_connection((hosts[host, port], port), timeout=1).close()
@@ -185,7 +189,7 @@ fi
 # router has a new ID and both then build up their routing from nothing.
 #
 # baseline stands for the stock settings, so it gets no such help.
-python3 -u - "$router_log" "$events_file" "$restart_flag" "$profile" <<'PY' &
+python3 -u - "$router_log" "$events_file" "$restart_flag" "$profile" "$router_pid" <<'PY' &
 import json
 import os
 import re
@@ -195,7 +199,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-log_path, events_path, restart_flag, profile = sys.argv[1:5]
+log_path, events_path, restart_flag, profile, router_group = sys.argv[1:6]
 lost_track = re.compile(
     r"Cannot find link|Could not find corresponding link in routers network"
     r"|unknown link mapping|unknown routing context id|from unknown router node_id"
@@ -207,12 +211,15 @@ last_restart = float("-inf")
 
 
 def restart_router(events):
+    # Only the router of this script: on Linux the host sees the routers of every
+    # container, so another one may have the same name.
     print("entrypoint: the router lost track of the other side; restarting it", flush=True)
     Path(restart_flag).touch()
     for comm in Path("/proc").glob("[0-9]*/comm"):
         try:
-            if comm.read_text().strip() == "rmw_zenohd":
-                os.kill(int(comm.parent.name), signal.SIGKILL)
+            pid = int(comm.parent.name)
+            if comm.read_text().strip() == "rmw_zenohd" and os.getpgid(pid) == int(router_group):
+                os.kill(pid, signal.SIGKILL)
         except (FileNotFoundError, ProcessLookupError):
             pass
     record = {"event": "router_restarted", "t_ns": time.time_ns()}

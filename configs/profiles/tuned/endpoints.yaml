@@ -1,6 +1,6 @@
 # Zenoh router endpoints for the tuned profile.
 #
-# The base router opens two links to the rover router (FR-1.4): a reliable
+# The base router opens two links to the rover router: a reliable
 # TCP link (rel=1) for reliable classes (e-stop command, science) and a
 # best-effort UDP link (rel=0) for the rest. Zenoh selects the link from the
 # message's reliability, so teleop and video never queue behind a reliable

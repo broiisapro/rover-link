@@ -1,4 +1,4 @@
-"""Tuned transport topology and no-bypass checks (FR-1.1, FR-1.2, FR-1.4).
+"""Tuned transport topology and no-bypass checks.
 
 The tuned profile opens a reliable TCP link and a best-effort UDP link between
 the two routers; the baseline profile keeps the stock single TCP link. Every

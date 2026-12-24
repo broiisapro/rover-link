@@ -23,6 +23,8 @@ OUTAGE_S = 95.0
 # The rover stops by itself when no heartbeat arrives for this long.
 FAILSAFE_MS = 500
 BACK_WITHIN_S = 30.0
+# Video has a radio of its own, so it goes on while the control radio is dead.
+VIDEO_GAP_MS = 5_000
 
 
 @pytest.fixture(scope="module")
@@ -147,7 +149,10 @@ def test_routers_open_four_links_in_order(dual):
 
 @pytest.mark.docker
 def test_a_long_outage_of_the_video_radio_does_not_reach_control(dual, normal):
-    """Every link shares one Zenoh session, so a dead radio can stop the other one."""
+    """Every link shares one Zenoh session, so a dead radio can stop the other one.
+
+    Neither radio has a rate limit here, so radio900 always has room for control.
+    """
     stack, run_dir = dual
     before = normal["radio24"]
     assert before > 20_000
@@ -155,10 +160,11 @@ def test_a_long_outage_of_the_video_radio_does_not_reach_control(dual, normal):
     start_ns = time.time_ns()
     _cut(stack, "radio24")
     time.sleep(OUTAGE_S)
-    end_ns = time.time_ns()
     _restore(stack, "radio24")
     rate, took = _wait_for_rate(stack, "radio24", before / 2)
     control, control_took = _wait_until_quiet(stack, "radio900", normal["radio900"] * 2)
+    # The way back counts too: that is when traffic moves between the radios.
+    end_ns = time.time_ns()
 
     gaps = {
         name: _longest_gap_ms(run_dir / "rover" / f"{name}_rx.jsonl", start_ns, end_ns)
@@ -175,12 +181,18 @@ def test_a_long_outage_of_the_video_radio_does_not_reach_control(dual, normal):
 
 @pytest.mark.docker
 def test_the_control_radio_is_used_again_after_an_outage(dual, normal):
-    stack, _ = dual
+    stack, run_dir = dual
     before = normal["radio900"]
     assert before > 1_000
+    start_ns = time.time_ns()
     _cut(stack, "radio900")
     time.sleep(OUTAGE_S)
     _restore(stack, "radio900")
     rate, took = _wait_for_rate(stack, "radio900", before / 2)
-    print(f"radio900 {before:.0f} B/s, then {rate:.0f} after {took:.0f} s")
+    gap = _longest_gap_ms(run_dir / "base/video_rx.jsonl", start_ns, time.time_ns())
+    print(
+        f"radio900 {before:.0f} B/s, then {rate:.0f} after {took:.0f} s; "
+        f"longest gap in the video {gap:.0f} ms"
+    )
     assert rate >= before / 2, "radio900 is back, but nothing uses it"
+    assert gap < VIDEO_GAP_MS

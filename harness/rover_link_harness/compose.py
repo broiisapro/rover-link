@@ -1,4 +1,4 @@
-"""Stack control: canonical compose invocation, up/down/status (FR-1.16).
+"""Stack control: canonical compose invocation, up/down/status.
 
 Every harness module runs Docker through :class:`Compose`, which builds the
 one invocation used everywhere::

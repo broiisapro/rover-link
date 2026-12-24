@@ -2,13 +2,13 @@
 
 ## Goal
 
-Two things that need no local setup beyond Docker. A live view of the rover in a browser tab, without installing a viewer. And a weekly check on GitHub's own machines that the tuned profile still beats the stock settings (FR-2.5, FR-2.6).
+Two things that need no local setup beyond Docker. A live view of the rover in a browser tab, without installing a viewer. And a weekly check on GitHub's own machines that the tuned profile still beats the stock settings.
 
 ## How it works
 
 - **Dashboard.** `docker/compose.foxglove.yaml` adds one container with `foxglove_bridge` next to `base`. It shares the base's network, so it is one more local client of the base's router. The hosted [Lichtblick](https://lichtblick-suite.github.io/lichtblick) web app connects to `ws://localhost:8765`. `dashboards/lichtblick-layout.json` has six panels: trajectory, link quality, message rates, video bitrate, camera picture, and states.
 - **Checks for every pull request.** `ci.yml` runs on GitHub's ARM machines: lint and host tests, the ROS tests, all stack tests, then a smoke gate. The gate measures three conditions of the quick sweep and compares them with fixed limits in `configs/gates/ci_smoke.yaml`.
-- **Weekly comparison.** `regression.yml` runs every Monday, and on pull requests that change `configs/`, `docker/` or `ros_ws/`. It measures the whole quick sweep on both profiles, three times each, and applies `configs/gates/regression_hosted.yaml`. The job's page shows the result of every gate. `summary.csv`, `bypass.json` and `gate.txt` can be downloaded. When a run of the stack tests fails, the router logs and all JSONL logs are kept for 14 days as `failed-run`.
+- **Weekly comparison.** `regression.yml` runs every Monday, and by hand. It takes about 30 minutes, too long for every pull request. It measures the whole quick sweep on both profiles, three times each, and applies `configs/gates/regression_hosted.yaml`. The job's page shows the result of every gate. `summary.csv`, `bypass.json` and `gate.txt` can be downloaded. When a run of the stack tests fails, the router logs and all JSONL logs are kept for 14 days as `failed-run`.
 
 ### Use it
 
@@ -58,7 +58,7 @@ These numbers describe the machines and are no results of this project. Results 
 ## Deviations from the plan
 
 - The dashboard has the panels of the recorded view with two differences. Message rates are listed for each topic instead of plotted for each class, and the pose arrow is not drawn.
-- The weekly run also starts on changes to `docker/`, because the image and the start script can change the results as well.
+- The weekly comparison does not run for pull requests. It takes about 30 minutes and is not needed for a merge, so it kept machines from the checks that are. Start it by hand for a change that could move the results: `gh workflow run regression.yml --ref <branch>`.
 
 ## Known limitations and deferred items
 
