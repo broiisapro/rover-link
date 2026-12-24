@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import os
 import re
+import signal
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
 import yaml
 from test_dod_phase1 import SAY, Check
-from test_quiet_session import make_repo
+from test_quiet_session import DOCKER, make_repo
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "dod" / "phase4.sh"
+# Only ends a test that hangs. How fast the script is on a busy machine is not tested.
+HANG_S = 180
 BUG_TESTS = (
     "test_mahimahi_bins_bytes_conserved",
     "test_schedule_time_alignment",
@@ -36,6 +42,17 @@ REPORT = """\
 """
 PLOT = "results/published-realism/plots/static_vs_trace.png"
 
+# Like the real one, compose reads compose.trace.yaml only with this variable set.
+COMPOSE = r"""
+case "$*" in
+  *compose.trace.yaml*)
+    if [ -z "$RL_SCHEDULE_DIR" ]; then
+      echo "docker $*" >> "$FAKE/calls"
+      echo "required variable RL_SCHEDULE_DIR is missing a value" >&2; exit 1
+    fi ;;
+esac
+"""
+
 UV = r"""
 echo "uv $*" >> "$FAKE/calls"
 [ "$1" = run ] || exit 0
@@ -51,6 +68,8 @@ case "$1 $2 $3" in
   "rover-link sweep configs/sweeps/quick.yaml")
     mkdir -p results/quick; say sweep "SWEEP COMPLETE: 12/12 cells" ;;
   "rover-link sweep configs/sweeps/realism_quick.yaml")
+    : > "$FAKE/stacks/$COMPOSE_PROJECT_NAME"
+    if [ -e "$FAKE/hold" ]; then : > "$FAKE/holding"; while :; do sleep 0.05; done; fi
     mkdir -p results/realism_quick; say realism-sweep "SWEEP COMPLETE: 12/12 cells" ;;
   "rover-link analyze results/quick")
     mkdir -p results/quick/plots; table results/quick/summary.csv 12
@@ -77,9 +96,10 @@ esac
 class Check4(Check):
     def __init__(self, tmp_path: Path, repo: Path) -> None:
         super().__init__(tmp_path, repo)
-        path = tmp_path / "bin" / "uv"
-        path.write_text(f"#!/bin/bash\n{SAY}{UV}")
-        path.chmod(0o755)
+        for name, body in (("uv", SAY + UV), ("docker", COMPOSE + DOCKER)):
+            path = tmp_path / "bin" / name
+            path.write_text(f"#!/bin/bash\n{body}")
+            path.chmod(0o755)
         (tmp_path / "bin" / "cp").unlink()
         self.env["REPORT"] = REPORT
         self.command[1] = str(SCRIPT)
@@ -118,6 +138,33 @@ def test_everything_passes(check):
     assert "RESULT: PASS, all 20 steps passed" in check.result()
     down = [call for call in check.calls("docker compose") if " down " in call]
     assert down and all("docker/compose.trace.yaml" in call for call in down)
+    assert "WARNING" not in check.result()
+    assert os.listdir(check.fake / "stacks") == []
+
+
+@pytest.mark.parametrize(("sent", "code"), [(signal.SIGTERM, 143), (signal.SIGKILL, -9)])
+def test_a_stopped_sweep_leaves_no_stack(check, sent, code):
+    (check.fake / "hold").touch()
+    (check.fake / "stacks" / "rover-link").touch()
+    process = subprocess.Popen(
+        check.command, env=check.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+    try:
+        deadline = time.monotonic() + HANG_S
+        while not (check.fake / "holding").exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.01)
+        assert len(os.listdir(check.fake / "stacks")) == 2
+        process.send_signal(sent)
+        output = process.communicate(timeout=HANG_S)[0]
+    finally:
+        process.kill()  # nothing stays behind when this fails; the watcher ends the command
+    assert process.returncode == code, output
+    # After SIGKILL the watcher cleans up a moment later.
+    while len(os.listdir(check.fake / "stacks")) > 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    log = (check.work / "logs" / "session.log").read_text()
+    assert os.listdir(check.fake / "stacks") == ["rover-link"], log
 
 
 @pytest.mark.parametrize(
@@ -134,6 +181,8 @@ def test_everything_passes(check):
         ("realism-gate", "GATES: 3/4 PASSED", "realism_gate"),
         ("report", REPORT.replace("## Static", "## The static"), "comparison"),
         ("report", REPORT.replace("| tuned | all", "| tuned | without an outage"), "comparison"),
+        ("report", REPORT.replace("60 | 22 (60)", "60 | – (0)"), "comparison"),
+        ("report", REPORT.replace("60 | 41 (58)", "60 | nan (0)"), "comparison"),
         ("report", f"**Do not quote these numbers.** 1 runs\n{REPORT}", "comparison"),
         ("page", "<h2>Results</h2>", "page"),
     ],
@@ -166,6 +215,37 @@ def test_a_changed_trace_is_not_excused_by_the_samples(check):
     )
     assert check.run().returncode == 1
     assert "traces" in failed(check) and "raca-car-1: SHA-256 is 1234" in check.result()
+
+
+@pytest.mark.parametrize(
+    ("printed", "reason"),
+    [
+        ("Killed: 9", "Killed: 9"),
+        ("ERROR: raca-car-1: [Errno 28] No space left on device", "No space left"),
+        # It broke off after a real download failure, so nobody knows about the rest.
+        ("ERROR: raca-car-1: download failed: TimeoutError()\nKilled: 9", "Killed: 9"),
+        # The end is there, but nothing says why.
+        ("TRACES FAILED: 15/16 verified", "TRACES FAILED: 15/16 verified"),
+    ],
+)
+def test_a_fetch_that_broke_is_not_a_source_that_is_down(check, printed, reason):
+    (check.fake / "fail" / "traces").touch()
+    (check.fake / "say" / "traces").write_text(printed)
+    assert check.run().returncode == 1
+    assert "traces" in failed(check)
+    assert reason in check.result()
+    assert "a source of the recorded traces is down" not in check.result()
+
+
+def test_the_last_lines_of_a_crash_are_shown(check):
+    """Python prints a crash on the other output, which is not part of the answer."""
+    (check.fake / "fail" / "traces").touch()
+    (check.fake / "say" / "traces").write_text("")
+    path = check.fake.parent / "bin" / "uv"
+    crash = 'case "$*" in *"traces fetch") echo "KeyError: \'sha256\'" >&2 ;; esac\n'
+    path.write_text(path.read_text().replace(SAY, crash + SAY))
+    assert check.run().returncode == 1
+    assert "traces" in failed(check) and "KeyError: 'sha256'" in check.result()
 
 
 @pytest.mark.parametrize("gone", BUG_TESTS)

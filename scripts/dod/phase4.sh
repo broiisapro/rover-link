@@ -22,14 +22,27 @@ BUG_TESTS="test_mahimahi_bins_bytes_conserved test_schedule_time_alignment
   test_rescale_preserves_order_and_outages test_fit_ge_recovers_params
   test_player_no_ground_truth_leak"
 
+DOWNLOAD_FAILED='^ERROR: [^:]*: download failed: '
+
+last_lines_before_offline() { # of both outputs: a crash is printed on the other one
+  cat "$OUT_FILE" "$ERR_FILE" | grep -v -e '^TRACES OK (offline)' -e '^ *$' | tail -n 3 |
+    awk '{ printf "%s%s", (NR > 1 ? " / " : ""), $0 }'
+}
+
 check_traces() {
+  local other
   case "$(last_line)" in
     "TRACES OK (offline): sample + synthetic")
-      # Only a source that is down is excused. A file that is not the pinned one is not.
-      if grep '^ERROR: ' "$OUT_FILE" | grep -qv 'download failed'; then
-        why "$(grep '^ERROR: ' "$OUT_FILE" | grep -v 'download failed' | head -n 1)"
+      # Only a source that is down is excused: the first command went through all
+      # traces, and every one it did not get is a failed download.
+      other="$(grep '^ERROR: ' "$OUT_FILE" | grep -v "$DOWNLOAD_FAILED" | head -n 1)"
+      if [ -n "$other" ]; then
+        why "$other"
+      elif grep -q "$DOWNLOAD_FAILED" "$OUT_FILE" && grep -q '^TRACES FAILED: ' "$OUT_FILE"; then
+        NOTE="a source of the recorded traces is down, the committed samples were used"
+      else
+        why "the download broke, its last lines: $(last_lines_before_offline)"
       fi
-      NOTE="a source of the recorded traces is down, the committed samples were used"
       ;;
     *)
       last_line | grep -Eq '^TRACES OK: ([1-9][0-9]*)/\1 verified$' ||
@@ -68,6 +81,15 @@ check_realism_analyze() {
 # One of them fails when a run was on a busy machine.
 check_realism_gate() { expect_last_line "GATES: 4/4 PASSED"; }
 
+# Prints the mean error of the latency over all windows, from the first table that has
+# one: "22 (60)", or "– (0)" when no window has an error.
+latency_error() { # latency_error <profile> <report>
+  awk -F '|' -v profile="$1" '
+    { gsub(/ /, "") }
+    $4 == "number" && $5 ~ /^teleopp95MAPE/ { table = 1 }
+    table && $2 == profile && $3 == "all" { print $5; exit }' "$2"
+}
+
 check_comparison() {
   local profile report="$CLONE/$QUICK/report.md"
   expect_file "$QUICK/plots/static_vs_trace.png"
@@ -77,7 +99,10 @@ check_comparison() {
     why "report.md has no heading \"## Static sweep vs trace-driven\""
   grep -q 'MAPE' "$report" || why "report.md has no MAPE"
   for profile in baseline tuned; do
-    grep -Eq "^\| *$profile *\| *all *\| *[1-9]" "$report" || why "report.md has no error for $profile"
+    case "$(latency_error "$profile" "$report")" in
+      [0-9]*) ;;
+      *) why "report.md has no error for $profile" ;;
+    esac
   done
   if grep -q 'Do not quote these numbers' "$report"; then
     why "report.md says that its numbers must not be quoted"
@@ -111,7 +136,12 @@ steps() {
   quick_sweep_steps
 
   # Brought down with this file from here on: it starts the trace players.
-  if [ -f "$CLONE/$TRACE" ]; then OVERLAYS="$TRACE"; fi
+  # Compose refuses every command with it, also `down`, unless this names a folder.
+  # The sweep names one of its own for each run.
+  if [ -f "$CLONE/$TRACE" ]; then
+    OVERLAYS="$TRACE"
+    export RL_SCHEDULE_DIR="$WORK/state"
+  fi
   quiet_step realism_sweep "traces image" "exit 0, last line \"SWEEP COMPLETE: 12/12 cells\"" \
     uv run rover-link sweep configs/sweeps/realism_quick.yaml --out "$QUICK"
   step realism_analyze "sync $QUICK" "exit 0, summary_realism.csv with 12 rows" \
