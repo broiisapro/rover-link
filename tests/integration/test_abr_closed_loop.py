@@ -41,7 +41,7 @@ RECOVERY_DEADLINE_S = 40.0
 RECOVERY_TARGET_KBPS = 1500
 MIN_DISPLAYABLE_FPS = 12.0
 # The controller overshoots on the way down: while the queue is congested the
-# receiver reports are lost with the video, the stale-evidence rule (K44)
+# receiver reports are lost with the video, the stale-evidence rule
 # decays the estimate to the floor, and the target recovers only once the
 # queue drains. The viewer keeps 12 fps within a few seconds of the target
 # bottoming out, so the cap phase allows this adaptation before measuring.
@@ -223,7 +223,7 @@ def test_abr_closed_loop_under_rate_cap(stack, request):
             f"bitrate target did not drop below the {CAP_KBIT} kbit/s cap",
         )
         # The tuned profile never emits a baseline pin; a keyframe request
-        # (K48) logs the unchanged target with its own reason, so any
+        # logs the unchanged target with its own reason, so any
         # non-baseline reason means the governor's ABR is driving the target.
         assert target[1] != "baseline", target
 
