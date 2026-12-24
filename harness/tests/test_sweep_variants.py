@@ -154,8 +154,8 @@ def test_the_settings_file_is_a_ros_file_and_only_its_cell_uses_it(setup, matrix
     assert ctx.compose.run.ups == [
         "",
         "",
-        "/runs/test-run/a/tuned--key3/rep01/params_override.yaml",
-        "/runs/test-run/a/tuned--careful/rep01/params_override.yaml",
+        "/runs/test-run/cell003/params_override.yaml",
+        "/runs/test-run/cell004/params_override.yaml",
     ]
     out = factory.out_root / "a"
     assert yaml.safe_load((out / "tuned--careful/rep01/params_override.yaml").read_text()) == {

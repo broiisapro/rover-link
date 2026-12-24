@@ -48,8 +48,10 @@ summary columns then describe ``radio900``, which carries teleop. When each even
 really happened is in ``network_events.jsonl``; one that comes more than a second
 late fails the cell.
 
-Runs write under ``runs/<run_id>/<condition>/<profile>/rep<NN>/``; the copy
-lands under ``<out>/<condition>/<profile>/rep<NN>/`` with a ``done.marker``.
+Runs write under ``runs/<run_id>/cell<NNN>/``. The containers see all of ``runs/``,
+so nothing there says what the link does: ``condition.json`` and
+``network_events.jsonl`` are kept outside until the cell is stored. The copy lands
+under ``<out>/<condition>/<profile>/rep<NN>/`` with a ``done.marker``.
 A cell's folder is copied under a temporary name and renamed when it is whole,
 so it never holds files from two runs. ``--resume`` skips a cell only when its
 marker is intact and its ``condition.json`` names the same settings, image, commit
@@ -71,6 +73,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -658,8 +661,16 @@ def stop_bags(compose: Compose, clock: RealClock, timeout_s: float = BAG_STOP_TI
             compose.exec_in(side, ["pkill", "-KILL", "-f", "ros2 bag record"])
 
 
-def store_cell(run_dir: Path, out_dir: Path, *, done: bool) -> None:
-    """Copy a run folder to its place in the results, whole or not at all.
+def new_run_dir(folder: Path) -> Path:
+    """The next ``cell<NNN>`` in a folder. The containers see the name."""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"cell{len(list(folder.iterdir())) + 1:03d}"
+    path.mkdir()
+    return path
+
+
+def store_cell(run_dir: Path, private_dir: Path, out_dir: Path, *, done: bool) -> None:
+    """Copy both folders of a run to its place in the results, whole or not at all.
 
     The copy gets its name, and a finished cell its marker, only once every
     file is there. An interruption can therefore not leave a cell that looks
@@ -669,6 +680,7 @@ def store_cell(run_dir: Path, out_dir: Path, *, done: bool) -> None:
     if partial.exists():
         shutil.rmtree(partial)
     shutil.copytree(run_dir, partial)
+    shutil.copytree(private_dir, partial, dirs_exist_ok=True)
     if done:
         (partial / DONE_MARKER).write_text(DONE_TEXT, encoding="utf-8")
     partial.rename(out_dir)
@@ -749,14 +761,17 @@ def run_events(
 
 def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
     """Run one cell. Returns (ok, reason). Never raises for a failing cell."""
-    rel = cell.relpath()
-    run_dir_host = ctx.runs_root / ctx.run_id / rel
-    run_dir_container = f"/runs/{ctx.run_id}/{rel.as_posix()}"
-    out_dir = ctx.out_root / rel
+    with tempfile.TemporaryDirectory(prefix="rover-link-cell-") as private_dir:
+        return _run_cell(ctx, cell, Path(private_dir))
+
+
+def _run_cell(ctx: CellContext, cell: CellSpec, private_dir: Path) -> tuple[bool, str]:
+    out_dir = ctx.out_root / cell.relpath()
     try:
-        run_dir_host.mkdir(parents=True)
-    except FileExistsError:
-        return False, f"run folder already exists: {run_dir_host}"
+        run_dir_host = new_run_dir(ctx.runs_root / ctx.run_id)
+    except OSError as exc:
+        return False, f"could not make a run folder: {exc}"
+    run_dir_container = f"/runs/{ctx.run_id}/{run_dir_host.name}"
     # Before the run, not after it: a process killed half-way stores nothing,
     # and the old results would then be analysed as if they belonged here.
     try:
@@ -821,7 +836,7 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
 
         ctx.clock.sleep(ctx.warmup_s)
         if cell.events:
-            run_events(ctx.clock, backend, cell, t_warm_ns, run_dir_host / EVENTS_FILE)
+            run_events(ctx.clock, backend, cell, t_warm_ns, private_dir / EVENTS_FILE)
             ctx.clock.sleep(max(0.0, (t_end_ns - ctx.clock.now_ns()) / 1e9))
         else:
             ctx.clock.sleep(ctx.duration_s)
@@ -878,12 +893,12 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
                 networks=cell.networks,
                 events=cell.events,
             )
-            (run_dir_host / "condition.json").write_text(
+            (private_dir / "condition.json").write_text(
                 condition.model_dump_json(indent=2) + "\n", encoding="utf-8"
             )
 
         try:
-            store_cell(run_dir_host, out_dir, done=finished)
+            store_cell(run_dir_host, private_dir, out_dir, done=finished)
         except OSError as exc:
             finished = False
             failure = failure or f"could not store the results: {exc}"
