@@ -114,23 +114,44 @@ def _closed(zid: str) -> str:
     return f"DEBUG [b65d8f58] Closing transport with peer: {zid}\n"
 
 
+EXPIRED = (
+    "DEBUG RX task failed: udp/172.19.0.3:46989 => udp/172.19.0.2:7447:TransportLinkUnicastConfig"
+    " { direction: Outbound }: expired after 60000 milliseconds at link.rs:531.\n"
+)
+STUCK = "ERROR Unable to push non droppable network message to 31431f4e. Closing transport!\n"
+ENDED = "DEBUG RX task failed: Read error on TCP link 172.18.0.3:58882: early eof at tcp.rs:1.\n"
+
+
 @pytest.mark.parametrize(
     ("lines", "restarts"),
     [
         # An outage: the only session with the other router ends.
-        ([_opened(ROVER), _closed(ROVER)], 1),
+        ([_opened(ROVER), EXPIRED, EXPIRED, _closed(ROVER)], 1),
+        ([_opened(ROVER), STUCK, _closed(ROVER)], 1),
         # Zenoh can close the same session twice.
-        ([_opened(ROVER), _closed(ROVER), _closed(ROVER)], 1),
-        # The other router was restarted. The new session is in use when the old one ends.
-        ([_opened(ROVER), _opened(ROVER_AGAIN), _closed(ROVER)], 0),
+        ([_opened(ROVER), EXPIRED, _closed(ROVER), _closed(ROVER)], 1),
+        # The other router was stopped or restarted, and will have a new ID.
+        ([_opened(ROVER), ENDED, _closed(ROVER)], 0),
+        # The new session is in use when the old one ends.
+        ([_opened(ROVER), _opened(ROVER_AGAIN), EXPIRED, _closed(ROVER)], 0),
+        # That says nothing about how the new one ends later.
+        (
+            [_opened(ROVER), _opened(ROVER_AGAIN), EXPIRED, _closed(ROVER)]
+            + [ENDED, _closed(ROVER_AGAIN)],
+            0,
+        ),
         # Each outage counts.
-        ([_opened(ROVER), _closed(ROVER), _opened(ROVER_AGAIN), _closed(ROVER_AGAIN)], 2),
+        (
+            [_opened(ROVER), EXPIRED, _closed(ROVER)]
+            + [_opened(ROVER_AGAIN), EXPIRED, _closed(ROVER_AGAIN)],
+            2,
+        ),
         # Nodes of this side come and go.
         ([_opened(ROVER), _opened(NODE, "client"), _closed(NODE)], 0),
-        ([_closed(ROVER)], 0),
+        ([EXPIRED, _closed(ROVER)], 0),
     ],
 )
-def test_the_end_of_the_last_session_restarts_the_router(watch, lines, restarts):
+def test_a_session_given_up_after_silence_restarts_the_router(watch, lines, restarts):
     watcher = watch()
     with watcher.log.open("a", encoding="utf-8") as log:
         log.writelines(lines)
@@ -140,5 +161,5 @@ def test_the_end_of_the_last_session_restarts_the_router(watch, lines, restarts)
 def test_baseline_keeps_its_router_when_a_session_ends(watch):
     watcher = watch("baseline")
     with watcher.log.open("a", encoding="utf-8") as log:
-        log.writelines([_opened(ROVER), _closed(ROVER)])
+        log.writelines([_opened(ROVER), EXPIRED, _closed(ROVER)])
     assert watcher.restarts() == 0
