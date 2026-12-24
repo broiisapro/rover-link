@@ -20,6 +20,8 @@ x-rl-env: &rl-env
   RMW_IMPLEMENTATION: rmw_zenoh_cpp
   RL_PROFILE: ${RL_PROFILE:-tuned}
   RL_RUN_DIR: ${RL_RUN_DIR:-/runs/dev}
+  # Path inside the containers, such as /runs/<run>/params_override.yaml.
+  RL_PARAMS_OVERRIDE: ${RL_PARAMS_OVERRIDE:-}
   RL_SEED: ${RL_SEED:-42}
   RL_RERUN_MODE: ${RL_RERUN_MODE:-save}
   RL_RERUN_URL: ${RL_RERUN_URL:-rerun+http://host.docker.internal:9876/proxy}
