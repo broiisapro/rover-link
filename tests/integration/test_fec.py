@@ -89,6 +89,10 @@ def test_wrongly_shown_finds_a_picture_built_on_a_lost_frame() -> None:
 
 def test_lost_shards_are_repaired_and_lost_frames_never_shown() -> None:
     with option_stack({"fec_enabled": True}) as stack:
+        # No whole frames are sent now, and sweeps don't start before this passes.
+        ready = stack.compose("exec", "-T", "base", "/opt/rl/ready.sh", "--timeout", "60")
+        assert re.search(r"^READY:", ready.stdout, re.MULTILINE), ready.stdout + ready.stderr
+
         backend = NetemBackend(lambda side, argv: stack.compose("exec", "-T", side, *argv))
 
         records, reported_pct = frames_under_loss(stack, backend, 10.0)
