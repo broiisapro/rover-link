@@ -13,13 +13,21 @@ from rover_link_common.classes import TopicClass
 from rover_link_common.paths import config_dir
 
 SIDES = ("rover", "base")
+RADIOS = ("radio900", "radio24")
 
 _FIELDS = ("name", "type", "class", "pub", "pub_node", "sub")
+_OPTIONAL_FIELDS = ("radio", "wait_ready")
 
 
 @dataclass(frozen=True)
 class TopicSpec:
-    """One row of the topic table."""
+    """One row of the topic table.
+
+    ``radio`` pins a topic to one radio on two-radio profiles, whatever its
+    class says; single-radio profiles ignore it. ``wait_ready`` is False for a
+    topic that a healthy stack may stay silent on, so the readiness check must
+    not wait for a message on it.
+    """
 
     name: str
     type: str
@@ -27,6 +35,8 @@ class TopicSpec:
     pub: str
     pub_node: str
     sub: tuple[str, ...]
+    radio: str | None = None
+    wait_ready: bool = True
 
 
 def load(path: str | None = None) -> list[TopicSpec]:
@@ -53,7 +63,7 @@ def load(path: str | None = None) -> list[TopicSpec]:
         missing = [field for field in _FIELDS if field not in entry]
         if missing:
             raise ValueError(f"{where}: missing field(s): {', '.join(missing)}")
-        extra = [field for field in entry if field not in _FIELDS]
+        extra = [field for field in entry if field not in _FIELDS + _OPTIONAL_FIELDS]
         if extra:
             raise ValueError(f"{where}: unknown field(s): {', '.join(extra)}")
 
@@ -93,6 +103,14 @@ def load(path: str | None = None) -> list[TopicSpec]:
             if side not in SIDES:
                 raise ValueError(f"{where}: unknown subscriber side {side!r}")
 
+        radio = entry.get("radio")
+        if radio is not None and radio not in RADIOS:
+            raise ValueError(f"{where}: unknown radio {radio!r}")
+
+        wait_ready = entry.get("wait_ready", True)
+        if not isinstance(wait_ready, bool):
+            raise ValueError(f"{where}: wait_ready must be true or false")
+
         specs.append(
             TopicSpec(
                 name=name,
@@ -101,6 +119,8 @@ def load(path: str | None = None) -> list[TopicSpec]:
                 pub=pub,
                 pub_node=pub_node,
                 sub=tuple(sub),
+                radio=radio,
+                wait_ready=wait_ready,
             )
         )
     return specs

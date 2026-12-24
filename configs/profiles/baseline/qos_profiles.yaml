@@ -37,6 +37,17 @@ classes:
     zenoh_priority: null
     congestion_control: null
 
+  # The one exception: stock ROS has no thumbnail stream to copy, so it behaves
+  # the same in every profile. Nothing publishes it on this one by default.
+  video_thumb:
+    reliability: best_effort
+    history: keep_last
+    depth: 1
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: null
+    congestion_control: null
+
   video:
     reliability: reliable
     history: keep_last

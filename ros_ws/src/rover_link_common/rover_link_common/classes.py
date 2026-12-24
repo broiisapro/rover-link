@@ -10,5 +10,6 @@ class TopicClass(str, Enum):  # noqa: UP042
     TELEOP = "teleop"
     TELEMETRY = "telemetry"
     SCIENCE = "science"
+    VIDEO_THUMB = "video_thumb"
     VIDEO = "video"
     LINK = "link"
