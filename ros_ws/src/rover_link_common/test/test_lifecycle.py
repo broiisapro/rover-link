@@ -1,4 +1,4 @@
-"""Shutdown guard used by every node (decision K37)."""
+"""Shutdown guard used by every node."""
 
 from __future__ import annotations
 

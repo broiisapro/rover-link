@@ -11,6 +11,7 @@ Rover Link is a ROS 2 Jazzy communications layer for a planetary-style rover on 
 - The host harness controls containers only through `docker compose` and `docker compose exec`. No control traffic crosses the radio.
 - Both containers have `NET_ADMIN` so the harness can apply `tc netem` to each container's radio interface (found with `ip -o route get <peer-ip>`, never assumed to be `eth0`).
 - Config files are bind-mounted read-only from `configs/`; run outputs are bind-mounted read-write from `runs/`.
+- `/opt/rl/ready.sh` reports READY once every topic of its side has delivered a message (video as whole frames or as shards) and, on a profile whose routers also use UDP, the router has logged that link. Without the second check a stack whose traffic all goes over TCP looks ready and gets measured as a normal one.
 - Compose is always invoked from the repo root as `docker compose --project-directory . -f docker/compose.yaml <cmd>`, so the root `.env` sets `COMPOSE_PROJECT_NAME` and relative paths resolve against the repo root. Overlays given with `--compose FILE` add one more `-f` each, after the base file and in the order given. Each checkout uses its own project name, so several stacks can run side by side.
 
 ## Settings for one run
@@ -86,7 +87,15 @@ Defined like the topics above, with nothing publishing them yet and `wait_ready:
 - The telemetry class is best effort and keeps only the newest message, so a single `LinkMode` can be lost. Its publisher has to repeat the current mode.
 - Their logs are `mode_events.jsonl` and `breadcrumbs.jsonl`, both in `OPTIONAL_STREAMS`.
 
-## Zenoh configuration facts (verified at kickoff against the rmw_zenoh 0.2.11 default configs)
+## Zenoh version
+
+The image installs exactly rmw_zenoh 0.2.13 (Zenoh 1.10.1), and `configs/profiles/baseline/zenoh_*.json5` are that version's stock files, byte for byte. A test in the image compares them with the files the package installed. The tuned files are the same stock files with the changes marked `Tuned:`.
+
+The measurements from October 2026 used rmw_zenoh 0.2.11 (Zenoh 1.8.0). Do not compare them with numbers from a newer image.
+
+The ROS repository keeps only the newest version of a package. When it moves past 0.2.13 the image build fails instead of quietly installing something else. Then either install the pinned version from a dated copy on `snapshots.ros.org` that has it, or move on purpose: change the version in `docker/apt-packages.txt`, copy the new stock files to the baseline, carry the tuned changes over, and measure both profiles again.
+
+## Zenoh configuration facts (checked against the rmw_zenoh 0.2.13 default configs)
 
 - Per-key overrides live under `qos.publication[]` with `key_exprs: [...]` and `config: {congestion_control, priority, express, reliability, allowed_destination}`. They apply to publications made by the session that loads the config, so they belong in the **session** config used by the nodes.
 - rmw_zenoh key expressions have the form `<domain_id>/<topic>/<type>/<type_hash>`, so a class is matched with `*/rl/<topic>/**`.
@@ -94,6 +103,21 @@ Defined like the topics above, with nothing publishing them yet and `wait_ready:
 - `transport/unicast/max_links` defaults to 1 and must be raised for a TCP + UDP pair of links.
 - `transport/unicast/lowlatency` must stay `false`: it is incompatible with `transport/unicast/qos`.
 - Config files are selected with `ZENOH_ROUTER_CONFIG_URI` / `ZENOH_SESSION_CONFIG_URI`; individual keys can be overridden with `ZENOH_CONFIG_OVERRIDE="a/b=v;c/d=v"`.
+
+## Live dashboard in a browser
+
+`docker/compose.foxglove.yaml` adds a Foxglove bridge next to `base`, for the hosted [Lichtblick](https://lichtblick-suite.github.io/lichtblick) web app:
+
+```bash
+uv run rover-link up --profile tuned --compose docker/compose.foxglove.yaml
+```
+
+In Lichtblick, open a Foxglove WebSocket connection to `ws://localhost:8765` and import `dashboards/lichtblick-layout.json`. Its panels follow the Rerun dashboard, with two differences: message rates are listed per topic instead of plotted per class, and breadcrumbs and the drive goal are not drawn.
+
+- It is an overlay, because two stacks cannot share the port and the bridge would add load to measurements. `RL_FOXGLOVE_PORT` picks another port.
+- The port is open on this computer only (`127.0.0.1`).
+- The bridge can only read. Its default would also let a page in the browser publish, teleop and the emergency stop included.
+- It offers only topics that `base` receives or sends anyway, because any other one would be pulled across the radio.
 
 ## Units and clocks
 
@@ -107,7 +131,7 @@ Only messages with `t_sent_ns ∈ [t_start + warmup, t_end]` count. Messages sen
 
 ## Impairment backends
 
-`impair/base.py` defines the `ImpairBackend` protocol (`probe`, `apply`, `clear`). `netem` applies `tc qdisc replace ... root netem` inside each container and reads back `tc -j qdisc show`; a readback mismatch is an error. If `sch_netem` is unavailable in the Docker VM kernel, a userspace relay backend is used and every result is labelled `backend: relay` with a fidelity note. netem's randomness cannot be seeded, so published sweeps use three repetitions.
+`impair/base.py` defines the `ImpairBackend` protocol (`probe`, `apply`, `clear`). `netem` applies `tc qdisc replace ... root netem` inside each container and reads back `tc -j qdisc show`; a readback mismatch is an error. There is no other backend: if the kernel has no `sch_netem`, `rover-link probe` prints `netem: unavailable` and exits 2, and no impaired condition can be measured. netem's randomness cannot be seeded, so published sweeps use three repetitions.
 
 Kickoff probe result (2026-10-17, Apple M5, Docker Desktop, kernel 6.12.76-linuxkit): netem is available with `NET_ADMIN`. A 100 ms egress delay raised ping RTT from about 0.5 ms to about 104 ms, and Gilbert–Elliott loss and normal-distribution jitter were accepted. `tc -j qdisc show` reports delay and jitter in seconds, rate in bytes per second and loss as a fraction, so readback comparisons convert units.
 
