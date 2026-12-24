@@ -4,6 +4,7 @@ Two module entry points, run with ``python -m rover_link_harness.publish``
 (the frozen CLI is not extended)::
 
     publish <sweep-dir> results/published [--matrix FILE] [--allow-partial]
+    later   <results-dir> results/published-<phase>
     readme  results/published README.md [--gates FILE] [--check]
 
 ``publish`` copies ``summary.csv``, ``report.md``, ``meta.json``, the three
@@ -17,6 +18,10 @@ Variants listed in the matrix (``tuned:<name>``) follow the same rules, but the
 resume line and both tables show only the profiles themselves.
 ``--allow-partial`` publishes anyway; it exists for tests and for a clearly
 labelled work-in-progress set.
+
+``later`` does the same for a phase after the first: ``failover``, ``fec``,
+``handoff`` or ``realism``. It copies what that phase's section of the demo page
+needs, and refuses whatever the page would refuse to show.
 
 ``readme`` rewrites only the text between ``<!-- results:begin -->`` and
 ``<!-- results:end -->``: the resume line exactly as ``rover-link report
@@ -217,6 +222,34 @@ def publish(
     return PublishResult(out_dir=out, files=tuple(copied), rows=len(rows))
 
 
+def publish_later(
+    source: Path | str, out: Path | str, *, sweeps_dir: Path | str | None = None
+) -> PublishResult:
+    """Copy the results of a later phase into the folder that the demo page reads."""
+    from rover_link_harness import site  # it builds on this module
+
+    source, out = Path(source), Path(out)
+    phase = site.LATER_PHASES.get(out.name)
+    if phase is None:
+        raise PublishError(f"{out.name} is not one of {', '.join(site.LATER_PHASES)}")
+    try:
+        phase.parts(source, Path(sweeps_dir or site.SWEEPS_DIR))
+    except site.SiteError as exc:
+        raise PublishError(f"refusing to publish: {exc}") from exc
+
+    copied = list(phase.files)
+    if REPORT_FILE not in copied:
+        if (source / REPORT_FILE).is_file():
+            copied.append(REPORT_FILE)
+        else:
+            # What an older sweep left there does not describe these results.
+            (out / REPORT_FILE).unlink(missing_ok=True)
+    for name in copied:
+        (out / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / name, out / name)
+    return PublishResult(out_dir=out, files=tuple(copied), rows=0)
+
+
 def gate_conditions(gates_path: Path | str) -> list[str]:
     """Conditions named by the gates file, in gate order, deduplicated."""
     config = yaml.safe_load(Path(gates_path).read_text()) or {}
@@ -411,6 +444,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="publish a contended or incomplete set (tests and work in progress)",
     )
 
+    later_cmd = commands.add_parser(
+        "later", help="copy the results of a later phase into the folder the demo page reads"
+    )
+    later_cmd.add_argument("results_dir", metavar="RESULTS_DIR")
+    later_cmd.add_argument("out_dir", metavar="OUT_DIR")
+
     readme_cmd = commands.add_parser(
         "readme", help="rewrite the results block of a README from published results"
     )
@@ -444,6 +483,11 @@ def main(argv: list[str] | None = None) -> int:
                 repo_root=root,
             )
             print(f"PUBLISHED: {len(result.files)} files, {result.rows} rows -> {result.out_dir}")
+            return 0
+
+        if args.command == "later":
+            result = publish_later(args.results_dir, args.out_dir)
+            print(f"PUBLISHED: {len(result.files)} files -> {result.out_dir}")
             return 0
 
         gates = Path(args.gates) if args.gates else root / DEFAULT_GATES
