@@ -11,6 +11,15 @@
     # (1 s at 15 fps) on baseline and 10 frames (0.67 s) on tuned (issue #120).
     # A positive value overrides both.
     key_int_max: 0
+    # Shorter keyframe interval at a low bitrate: while the current target is at
+    # or below low_rate_kbps, a keyframe is produced at least every
+    # low_rate_key_int frames, so a lost frame freezes the picture for less
+    # time. The normal interval returns once the target is more than 10 % above
+    # low_rate_kbps. More keyframes leave fewer bits for each picture. Applies
+    # to both profiles; either value at 0 turns it off, and it has no effect
+    # unless low_rate_key_int is below the keyframe interval above.
+    low_rate_key_int: 0
+    low_rate_kbps: 0
     # Adaptive frame duplication: while the current target is
     # at or below this many kbit/s, each access unit is published twice, 33 ms
     # apart. 0 disables it, and the node never duplicates on the baseline

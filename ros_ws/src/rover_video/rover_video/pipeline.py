@@ -16,6 +16,10 @@ Bitrate changes are applied live on both encoders: x264enc and x265enc both
 declare ``bitrate`` as changeable in the PLAYING state, and
 ``test_encoder.py::test_bitrate_change_applied_live`` verifies that a change
 actually takes effect for each codec (so no rebuild path is needed).
+
+The keyframe interval is different: both encoders refuse a new ``key-int-max``
+in PLAYING. The shorter interval for low bitrates is therefore kept by asking
+for individual keyframes, just before the due frame enters the encoder.
 """
 
 from __future__ import annotations
@@ -32,6 +36,8 @@ gi.require_version("Gst", "1.0")
 gi.require_version("GstApp", "1.0")
 gi.require_version("GstVideo", "1.0")
 from gi.repository import GLib, Gst, GstApp, GstVideo  # noqa: E402
+
+from rover_video.low_rate import KeyframeCounter, LowRateInterval  # noqa: E402
 
 Gst.init(None)
 
@@ -150,6 +156,8 @@ class EncoderPipeline:
     ``start()`` brings the pipeline up and starts the GLib main loop thread.
     The caller drains access units with :meth:`get_au` or :meth:`drain` and
     controls the encoder with :meth:`set_bitrate` and :meth:`force_keyframe`.
+    ``low_rate`` shortens the keyframe interval while the target is low; it has
+    no effect unless its interval is below ``key_int_max``.
     """
 
     def __init__(
@@ -161,6 +169,7 @@ class EncoderPipeline:
         horizontal_speed: int = DEFAULT_HORIZONTAL_SPEED,
         key_int_max: int = KEY_INT_MAX,
         overlay: bool | None = None,
+        low_rate: LowRateInterval | None = None,
         on_warning: Callable[[str], None] | None = None,
     ) -> None:
         if codec not in CODECS:
@@ -175,6 +184,8 @@ class EncoderPipeline:
         self.key_int_max = int(key_int_max)
         self.overlay = timeoverlay_available() if overlay is None else overlay
         self.bitrate_kbps = int(bitrate_kbps)
+        self._low_rate = low_rate if low_rate is not None else LowRateInterval()
+        self._keyframe_counter = KeyframeCounter()
         self._on_warning = on_warning
 
         self._queue: queue.Queue[AccessUnit] = queue.Queue()
@@ -219,6 +230,12 @@ class EncoderPipeline:
             self._teardown_pipeline()
             raise PipelineError("pipeline is missing the named encoder or appsink")
         self._sink.connect("new-sample", self._on_sample)
+        self._low_rate.update(self.bitrate_kbps)
+        if self._low_rate.enabled and self._low_rate.key_int < self.key_int_max:
+            self._keyframe_counter = KeyframeCounter()
+            encoder_input = self._encoder.get_static_pad("sink")
+            encoder_input.add_probe(Gst.PadProbeType.BUFFER, self._on_first_encoder_input)
+            encoder_input.add_probe(Gst.PadProbeType.BUFFER, self._on_encoder_input)
 
         self._loop = GLib.MainLoop()
         self._loop_thread = threading.Thread(
@@ -274,6 +291,7 @@ class EncoderPipeline:
             raise PipelineError("pipeline is not running")
         self._encoder.set_property("bitrate", int(bitrate_kbps))
         self.bitrate_kbps = int(bitrate_kbps)
+        self._low_rate.update(self.bitrate_kbps)
 
     def force_keyframe(self) -> bool:
         """Ask the encoder for an immediate keyframe (upstream force-key-unit)."""
@@ -304,6 +322,31 @@ class EncoderPipeline:
         return self._queue.qsize()
 
     # -- callbacks ----------------------------------------------------------
+
+    def _on_first_encoder_input(self, _pad: Gst.Pad, _info: Gst.PadProbeInfo) -> Gst.PadProbeReturn:
+        """Let the encoder keep the source's timestamps, then remove itself.
+
+        Both encoders shift timestamps by 1000 hours to leave room for B-frame
+        reordering, which this pipeline does not use. Until the first output
+        the encoder's base class misreads the shift as running time. A keyframe
+        forced in that period (x265 takes several frames in before one comes
+        out) would make it ignore every later request that names a time.
+        """
+        GstVideo.VideoEncoder.set_min_pts(self._encoder, Gst.CLOCK_TIME_NONE)
+        return Gst.PadProbeReturn.REMOVE
+
+    def _on_encoder_input(self, _pad: Gst.Pad, info: Gst.PadProbeInfo) -> Gst.PadProbeReturn:
+        """Request a keyframe for this very frame when the short interval is due.
+
+        The request names the frame's time. One without a time, as in
+        :meth:`force_keyframe`, is dropped while an earlier one is still inside
+        the encoder, and x265 with frame threads holds several frames. The
+        source's segment starts at zero, so the PTS is the running time.
+        """
+        if self._keyframe_counter.keyframe_due(self._low_rate.interval):
+            event = GstVideo.video_event_new_upstream_force_key_unit(info.get_buffer().pts, True, 0)
+            self._encoder.get_static_pad("src").send_event(event)
+        return Gst.PadProbeReturn.OK
 
     def _on_sample(self, sink: GstApp.AppSink) -> Gst.FlowReturn:
         sample = sink.pull_sample()

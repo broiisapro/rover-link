@@ -16,6 +16,11 @@ burst rarely takes both copies. The receiver keeps the first copy and drops
 the duplicate. The parameter defaults to 0 (off) and the baseline profile
 never duplicates.
 
+On either profile ``low_rate_key_int`` and ``low_rate_kbps`` shorten the
+keyframe interval while the target is low, so a lost frame freezes the picture
+for less time. Both default to 0 (off). These keyframes are part of the
+regular stream: they are not rate-limited or logged like requested ones.
+
 Message construction and command handling are plain functions/classes so they
 can be unit-tested without a ROS graph.
 """
@@ -36,6 +41,7 @@ from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import BitrateCommand, KeyframeRequest, VideoFrame
 
 from rover_video.keyframe import ForceKeyframeLimiter
+from rover_video.low_rate import LowRateInterval
 from rover_video.pipeline import KEY_INT_MAX, AccessUnit, EncoderPipeline
 
 FRAMES_TOPIC = "/rl/video/frames"
@@ -87,6 +93,20 @@ def key_int_max_for(profile: str, requested: int) -> int:
     if int(requested) > 0:
         return int(requested)
     return PROFILE_KEY_INT_MAX.get(profile, KEY_INT_MAX)
+
+
+def low_rate_summary(low_rate: LowRateInterval, key_int_max: int) -> str:
+    """What the low-bitrate keyframe settings amount to, for the startup log."""
+    if not low_rate.enabled:
+        return "off"
+    if low_rate.key_int >= key_int_max:
+        return (
+            f"no effect, low_rate_key_int {low_rate.key_int} is not below key_int_max {key_int_max}"
+        )
+    return (
+        f"at least every {low_rate.key_int} frames while the target is <= "
+        f"{low_rate.max_kbps} kbit/s"
+    )
 
 
 def build_video_frame(
@@ -266,6 +286,8 @@ class EncoderNode(Node):
         self.declare_parameter("force_keyframes", True)
         self.declare_parameter("key_int_max", 0)
         self.declare_parameter("duplicate_max_kbps", 0)
+        self.declare_parameter("low_rate_key_int", 0)
+        self.declare_parameter("low_rate_kbps", 0)
         codec = str(self.get_parameter("codec").value)
         bitrate_kbps = int(self.get_parameter("bitrate_kbps").value)
         duplicate_max_kbps = int(self.get_parameter("duplicate_max_kbps").value)
@@ -280,6 +302,15 @@ class EncoderNode(Node):
         # carries a limit for the tuned profile.
         try:
             self._duplicator = FrameDuplicator(duplicate_limit_for(profile, duplicate_max_kbps))
+        except ValueError as exc:
+            self.get_logger().error(str(exc))
+            raise SystemExit(2) from None
+
+        try:
+            low_rate = LowRateInterval(
+                int(self.get_parameter("low_rate_key_int").value),
+                int(self.get_parameter("low_rate_kbps").value),
+            )
         except ValueError as exc:
             self.get_logger().error(str(exc))
             raise SystemExit(2) from None
@@ -311,7 +342,11 @@ class EncoderNode(Node):
         self._last_invalid_command: int | None = None
         key_int_max = key_int_max_for(profile, int(self.get_parameter("key_int_max").value))
         self._pipeline = EncoderPipeline(
-            codec, bitrate_kbps, key_int_max=key_int_max, on_warning=self._on_pipeline_warning
+            codec,
+            bitrate_kbps,
+            key_int_max=key_int_max,
+            low_rate=low_rate,
+            on_warning=self._on_pipeline_warning,
         )
         self._pipeline.start()
         self._commands = BitrateCommandHandler(self._pipeline, self._bitrate_writer)
@@ -321,6 +356,9 @@ class EncoderNode(Node):
         )
         self.get_logger().info(
             f"encoder started: codec={codec} bitrate_kbps={bitrate_kbps} key_int_max={key_int_max}"
+        )
+        self.get_logger().info(
+            f"low-bitrate keyframe interval: {low_rate_summary(low_rate, key_int_max)}"
         )
         if self._duplicator.enabled:
             self.get_logger().info(
