@@ -1,4 +1,4 @@
-"""When the start script restarts a router that lost track of the other side.
+"""When the start script restarts its router.
 
 Runs the script's own watcher on a made-up router log. There is no router on this
 machine, so the flag file and the event stand for the restart.
@@ -100,4 +100,45 @@ def test_a_second_restart_waits(watch):
 def test_baseline_gets_no_help(watch):
     watcher = watch("baseline")
     watcher.write(200)
+    assert watcher.restarts() == 0
+
+
+ROVER, ROVER_AGAIN, NODE = "31431f4e", "77aa01cc", "5bb4d402"
+
+
+def _opened(zid: str, kind: str = "router") -> str:
+    return f"DEBUG New transport opened between b65d8f58 and {zid} - whatami: {kind} - links\n"
+
+
+def _closed(zid: str) -> str:
+    return f"DEBUG [b65d8f58] Closing transport with peer: {zid}\n"
+
+
+@pytest.mark.parametrize(
+    ("lines", "restarts"),
+    [
+        # An outage: the only session with the other router ends.
+        ([_opened(ROVER), _closed(ROVER)], 1),
+        # Zenoh can close the same session twice.
+        ([_opened(ROVER), _closed(ROVER), _closed(ROVER)], 1),
+        # The other router was restarted. The new session is in use when the old one ends.
+        ([_opened(ROVER), _opened(ROVER_AGAIN), _closed(ROVER)], 0),
+        # Each outage counts.
+        ([_opened(ROVER), _closed(ROVER), _opened(ROVER_AGAIN), _closed(ROVER_AGAIN)], 2),
+        # Nodes of this side come and go.
+        ([_opened(ROVER), _opened(NODE, "client"), _closed(NODE)], 0),
+        ([_closed(ROVER)], 0),
+    ],
+)
+def test_the_end_of_the_last_session_restarts_the_router(watch, lines, restarts):
+    watcher = watch()
+    with watcher.log.open("a", encoding="utf-8") as log:
+        log.writelines(lines)
+    assert watcher.restarts() == restarts
+
+
+def test_baseline_keeps_its_router_when_a_session_ends(watch):
+    watcher = watch("baseline")
+    with watcher.log.open("a", encoding="utf-8") as log:
+        log.writelines([_opened(ROVER), _closed(ROVER)])
     assert watcher.restarts() == 0

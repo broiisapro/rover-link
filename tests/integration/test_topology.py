@@ -537,3 +537,36 @@ def test_a_router_that_lost_track_is_restarted_and_everything_flows(recovery_sta
     time.sleep(5)
     end = _sizes(stack)
     assert [name for name in start if end[name] <= start[name]] == []
+
+
+def _silence(stack: Compose, side: str, on: bool) -> None:
+    """Drop everything this side sends over the radio, or stop doing so."""
+    peer = "base" if side == "rover" else "rover"
+    device = f"$(ip -o route get $(getent hosts {peer} | cut -d' ' -f1) | grep -oP 'dev \\K\\S+')"
+    action = "add dev {} root netem loss 100%" if on else "del dev {} root"
+    _shell(stack, side, f"tc qdisc {action.format(device)}")
+
+
+@pytest.mark.docker
+def test_everything_flows_after_only_one_side_gave_up_the_session(recovery_stack):
+    """The hardest moment for a link to return.
+
+    Each router gives up 60 s or more after it last heard the other one. In a real
+    outage chance decides whether the link returns between the two. Here the base
+    hears nothing 40 s earlier than the rover, so it always does.
+    """
+    stack = recovery_stack
+    _silence(stack, "rover", True)
+    time.sleep(40)
+    _silence(stack, "base", True)
+    time.sleep(40)
+    for side in ("rover", "base"):
+        _silence(stack, side, False)
+
+    for side in ("rover", "base"):
+        ready = stack.exec_in(side, ["/opt/rl/ready.sh", "--timeout", "45"])
+        assert ready.returncode == 0, f"{side}: {ready.stdout}{ready.stderr}"
+    start = _sizes(stack)
+    time.sleep(5)
+    end = _sizes(stack)
+    assert [name for name in start if end[name] <= start[name]] == []

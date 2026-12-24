@@ -112,7 +112,17 @@ fi
 # Only router-to-router transports are radio-link events; local client
 # sessions are ignored.
 #
-# It also restarts a router that has lost track of the other one. Zenoh 1.10.1
+# It also restarts the router in two cases.
+#
+# First, when it gives up its last session with the other router. After a long
+# outage the two sides give up at different times, up to 30 s apart. If they meet
+# again in between, the side that still has the old session adds the new links to
+# it, because it goes by the router's ID. It then never announces its topics to
+# the other side again: both links are up and nothing gets through, for good. A
+# restarted router has a new ID and cannot be mistaken. It costs nothing, because
+# at that moment there is no link anyway.
+#
+# Second, when it has lost track of the other one. Zenoh 1.10.1
 # can close a dead session a second time after the new one is open, and then
 # drops the live router from its routing. Both links stay up, almost nothing is
 # forwarded, and it does not recover (eclipse-zenoh/zenoh#2864). The router then
@@ -145,8 +155,8 @@ recent = deque(maxlen=LINES)
 last_restart = float("-inf")
 
 
-def restart_router(events):
-    print("entrypoint: the router lost track of the other side; restarting it", flush=True)
+def restart_router(events, why):
+    print(f"entrypoint: {why}; restarting the router", flush=True)
     Path(restart_flag).touch()
     for comm in Path("/proc").glob("[0-9]*/comm"):
         try:
@@ -163,6 +173,7 @@ opened = re.compile(r"New transport opened between \S+ and (\S+) - whatami: (\w+
 closed = re.compile(r"Closing transport with peer: (\S+)")
 
 remote_kind = {}
+live = set()  # the other routers this one has a session with
 with open(log_path, encoding="utf-8", errors="replace") as log, \
         open(events_path, "a", encoding="utf-8", buffering=1) as events:
     while True:
@@ -178,13 +189,15 @@ with open(log_path, encoding="utf-8", errors="replace") as log, \
             if profile != "baseline" and enough and now - last_restart > PAUSE_S:
                 last_restart = now
                 recent.clear()
-                restart_router(events)
+                restart_router(events, "the router lost track of the other side")
+                live.clear()
             continue
         match = opened.search(line)
         if match:
             zid, kind = match.group(1), match.group(2)
             remote_kind[zid] = kind
             if kind == "router":
+                live.add(zid)
                 record = {"event": "session_restored", "t_ns": time.time_ns()}
                 events.write(json.dumps(record, separators=(",", ":")) + "\n")
             continue
@@ -192,6 +205,11 @@ with open(log_path, encoding="utf-8", errors="replace") as log, \
         if match and remote_kind.get(match.group(1)) == "router":
             record = {"event": "session_lost", "t_ns": time.time_ns()}
             events.write(json.dumps(record, separators=(",", ":")) + "\n")
+            # Zenoh can close one session twice, and after a restart of the other
+            # router its old session ends while the new one is in use.
+            if live == {match.group(1)} and profile != "baseline":
+                restart_router(events, "the session with the other side ended")
+            live.discard(match.group(1))
 PY
 scraper_pid=$!
 
@@ -203,6 +221,8 @@ ros2 launch rover_link_bringup "${side}.launch.py" &
 launch_pid=$!
 
 forward_sigint() {
+  # The other side may stop first, and that is no reason to restart the router.
+  kill -TERM "$scraper_pid" 2>/dev/null || true
   kill -INT "$launch_pid" 2>/dev/null || true
 }
 trap forward_sigint INT TERM
