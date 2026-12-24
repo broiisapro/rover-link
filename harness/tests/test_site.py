@@ -457,6 +457,7 @@ def write_handoff(folder: Path, **changes: object) -> None:
         "off_m": 0.42,
         "deadline_s": 60,
         "tolerance_m": 1.0,
+        "contended": False,
         "line": "SCENARIO PASSED: reached breadcrumb within 1.0 m in 37 s (T <= 60); link restored",
     }
     (folder / "scenario.json").write_text(json.dumps(result | changes))
@@ -732,8 +733,13 @@ BROKEN: dict[str, tuple[str, Callable[[Path], object], str]] = {
     ),
     "handoff: contended": (
         HANDOFF,
-        lambda d: replace_text(d / "scenario.json", "{", '{"contended": true, '),
-        "contended",
+        lambda d: replace_text(d / "scenario.json", '"contended": false', '"contended": true'),
+        "does not say that the machine was idle",
+    ),
+    "handoff: nothing about the machine": (
+        HANDOFF,
+        lambda d: replace_text(d / "scenario.json", '"contended": false, ', ""),
+        "does not say that the machine was idle",
     ),
     "realism: contended": (
         REALISM,
@@ -806,3 +812,77 @@ def test_an_empty_folder_of_a_later_phase_is_an_error(
     error = capsys.readouterr().err
     assert code == 1
     assert error.startswith("ERROR: ") and f"{name}: missing " in error
+
+
+# ------------------------------------------------ publishing the later phases
+
+
+def publish_later(results: Path, source: Path, name: str) -> publish.PublishResult:
+    return publish.publish_later(source, results / name, sweeps_dir=results.parent / "sweeps")
+
+
+@pytest.mark.parametrize("name", PHASES)
+def test_a_published_later_phase_is_what_its_section_needs(
+    results: Path, tmp_path: Path, name: str
+) -> None:
+    title, write = PHASES[name]
+    source = tmp_path / "measured"
+    write(source)
+    (source / "cells").mkdir()
+    (source / "cells" / "raw.jsonl").write_text("too big to publish")
+    if not (source / "report.md").exists():
+        (source / "report.md").write_text("every run")
+
+    result = publish_later(results, source, name)
+
+    assert headings(render_phases(results)).count(title) == 1
+    copied = {str(p.relative_to(result.out_dir)) for p in result.out_dir.rglob("*") if p.is_file()}
+    assert copied == set(result.files) and "report.md" in copied
+    assert "cells/raw.jsonl" not in copied
+
+
+@pytest.mark.parametrize(("name", "damage", "message"), BROKEN.values(), ids=BROKEN)
+def test_broken_later_results_are_not_published(
+    results: Path, tmp_path: Path, name: str, damage: Callable[[Path], object], message: str
+) -> None:
+    source = tmp_path / "measured"
+    PHASES[name][1](source)
+    damage(source)
+
+    with pytest.raises(publish.PublishError) as error:
+        publish_later(results, source, name)
+
+    assert "refusing to publish" in str(error.value) and message in str(error.value)
+    assert not (results / name).exists()
+
+
+def test_an_older_report_does_not_stay_behind(results: Path, tmp_path: Path) -> None:
+    source = tmp_path / "measured"
+    write_fec(source)
+    write_fec(results / FEC)
+    (results / FEC / "report.md").write_text("from an older sweep")
+
+    publish_later(results, source, FEC)
+
+    assert not (results / FEC / "report.md").exists()
+
+
+def test_a_later_phase_needs_the_folder_that_the_page_reads(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_handoff(tmp_path / "measured")
+    code = publish.main(["later", str(tmp_path / "measured"), str(tmp_path / "published-hand")])
+
+    assert code == 1
+    assert "published-handoff" in capsys.readouterr().err
+    assert not (tmp_path / "published-hand").exists()
+
+
+def test_the_handoff_is_published_from_the_command_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_handoff(tmp_path / "measured")
+    out = tmp_path / HANDOFF
+
+    assert publish.main(["later", str(tmp_path / "measured"), str(out)]) == 0
+    assert capsys.readouterr().out == f"PUBLISHED: 1 files -> {out}\n"

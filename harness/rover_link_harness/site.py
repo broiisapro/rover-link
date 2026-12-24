@@ -14,6 +14,7 @@ directory, and leaves no trace on the page before:
 ``published-handoff``   ``scenario.json`` of the handoff scenario
 ``published-realism``   ``configs/sweeps/realism.yaml`` with its comparison report
 
+``python -m rover_link_harness.publish later`` fills these folders.
 If such a folder exists but lacks a run, a file or a column, or holds a run that
 does not count, nothing is written and the error says why.
 
@@ -321,7 +322,6 @@ def _wrapped(table: str) -> str:
 
 
 def _failover_section(folder: Path, sweeps: Path) -> tuple[str, ...]:
-    _need(folder, SUMMARY_FILE, FAILOVER_FILE, META_FILE)
     matrix = load_matrix(sweeps / "failover.yaml")
     rows, reps = _published_sweep(folder, matrix)
     # What was measured, its heading, how to show it, and which value of the runs.
@@ -371,7 +371,6 @@ def _failover_section(folder: Path, sweeps: Path) -> tuple[str, ...]:
 
 
 def _fec_section(folder: Path, sweeps: Path) -> tuple[str, ...]:
-    _need(folder, SUMMARY_FILE, META_FILE)
     matrix = load_matrix(sweeps / "fec.yaml")
     rows, reps = _published_sweep(folder, matrix)
     variants = [f"{variant.profile}:{variant.name}" for variant in matrix.variants]
@@ -391,7 +390,6 @@ def _fec_section(folder: Path, sweeps: Path) -> tuple[str, ...]:
 
 
 def _handoff_section(folder: Path, sweeps: Path) -> tuple[str, ...]:
-    _need(folder, SCENARIO_FILE)
     try:
         result = json.loads((folder / SCENARIO_FILE).read_text(encoding="utf-8"))
     except ValueError:
@@ -400,8 +398,8 @@ def _handoff_section(folder: Path, sweeps: Path) -> tuple[str, ...]:
         raise ValueError(f"{SCENARIO_FILE} is not a JSON object")
     if result.get("name") != SCENARIO_NAME:
         raise ValueError(f"{SCENARIO_FILE} is about {result.get('name')!r}, not {SCENARIO_NAME!r}")
-    if result.get("contended"):
-        raise ValueError(f"{SCENARIO_FILE} says the run was contended")
+    if result.get("contended") is not False:
+        raise ValueError(f"{SCENARIO_FILE} does not say that the machine was idle (contended)")
     passed = result.get("passed")
     if not isinstance(passed, bool):
         raise ValueError(f"{SCENARIO_FILE} does not say whether it passed")
@@ -457,7 +455,6 @@ def _comparison_table(text: str) -> list[list[str]]:
 
 
 def _realism_section(folder: Path, sweeps: Path) -> tuple[str, ...]:
-    _need(folder, REALISM_FILE, WINDOWS_FILE, report.REPORT_FILE, f"plots/{REALISM_PLOT}")
     matrix = yaml.safe_load((sweeps / "realism.yaml").read_text(encoding="utf-8"))
     traces = [entry["id"] if isinstance(entry, dict) else entry for entry in matrix["traces"]]
     names = [*traces, *matrix["scenarios"]]
@@ -524,12 +521,36 @@ def _realism_section(folder: Path, sweeps: Path) -> tuple[str, ...]:
 
 
 REALISM_DIR = "published-realism"
-LATER_PHASES: tuple[tuple[str, str, Callable[[Path, Path], tuple[str, ...]]], ...] = (
-    ("published-failover", "Dual radio and failover", _failover_section),
-    ("published-fec", "Video error correction", _fec_section),
-    ("published-handoff", "Autonomy handoff", _handoff_section),
-    (REALISM_DIR, "Realism", _realism_section),
-)
+
+
+@dataclass(frozen=True)
+class LaterPhase:
+    title: str
+    files: tuple[str, ...]
+    render: Callable[[Path, Path], tuple[str, ...]]
+
+    def parts(self, folder: Path, sweeps: Path) -> tuple[str, ...]:
+        """The HTML of a folder of results; SiteError when they can't be shown."""
+        try:
+            _need(folder, *self.files)
+            return self.render(folder, sweeps)
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            raise SiteError(f"{folder}: {exc}") from exc
+
+
+# By the name of the folder beside the published results of the first phase.
+LATER_PHASES: dict[str, LaterPhase] = {
+    "published-failover": LaterPhase(
+        "Dual radio and failover", (SUMMARY_FILE, FAILOVER_FILE, META_FILE), _failover_section
+    ),
+    "published-fec": LaterPhase("Video error correction", (SUMMARY_FILE, META_FILE), _fec_section),
+    "published-handoff": LaterPhase("Autonomy handoff", (SCENARIO_FILE,), _handoff_section),
+    REALISM_DIR: LaterPhase(
+        "Realism",
+        (REALISM_FILE, WINDOWS_FILE, report.REPORT_FILE, f"plots/{REALISM_PLOT}"),
+        _realism_section,
+    ),
+}
 
 
 def _beside(published_dir: Path, name: str) -> Path:
@@ -539,15 +560,12 @@ def _beside(published_dir: Path, name: str) -> Path:
 def render_later_phases(published_dir: Path, sweeps_dir: Path | str = SWEEPS_DIR) -> str:
     """The sections of the later phases that have results, or an empty text."""
     sections = []
-    for name, title, render in LATER_PHASES:
+    for name, phase in LATER_PHASES.items():
         folder = _beside(published_dir, name)
         if not folder.exists():
             continue
-        try:
-            parts = render(folder, Path(sweeps_dir))
-        except (KeyError, OSError, TypeError, ValueError) as exc:
-            raise SiteError(f"{folder}: {exc}") from exc
-        body = "\n".join([f"<h2>{html.escape(title)}</h2>", *parts])
+        parts = phase.parts(folder, Path(sweeps_dir))
+        body = "\n".join([f"<h2>{html.escape(phase.title)}</h2>", *parts])
         sections.append(f"\n  <section>\n{body}\n  </section>\n")
     return "".join(sections)
 
