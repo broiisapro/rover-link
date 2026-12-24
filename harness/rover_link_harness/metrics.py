@@ -90,8 +90,10 @@ def stall_stats(
     """Return video stall percentage, stalls per minute and displayable fps.
 
     The nominal frame interval is ``T = 1 / fps``. A stall is any gap between
-    consecutive displayable frames greater than ``k * T``. The stalled fraction
-    is ``100 * sum(gap - T over stall gaps) / (t_hi_ns - t_lo_ns)``. Non-displayable
+    consecutive displayable frames greater than ``k * T``. The start and the end of
+    the window count as such frames: otherwise a video that stops for good, or
+    never really starts, would have no stall at all. The stalled fraction is
+    ``100 * sum(gap - T over stall gaps) / (t_hi_ns - t_lo_ns)``. Non-displayable
     frames never end a stall, and displayable fps is the number of displayable
     frames in the window divided by the measured duration.
 
@@ -100,13 +102,12 @@ def stall_stats(
     Receive time, not decode time, is the frame's stamp here: ``t_decoded_ns``
     is nullable in the schema and decoder queueing only delays it further, so
     arrival is the one wall-clock stamp of the display pipeline that always
-    exists. With no displayable frame in the window the stalled fraction is
-    undefined and NaN (gates treat NaN as FAIL); with exactly one frame there is
-    no gap and the stalled fraction is 0.
+    exists. When the receiver logged nothing at all, not even outside the window,
+    it may not have run: the stalled fraction is NaN (gates treat NaN as FAIL).
     """
     frames = window(video_rx, t_lo_ns, t_hi_ns, key="t_recv_ns")
     duration_ns = t_hi_ns - t_lo_ns
-    if duration_ns <= 0:
+    if duration_ns <= 0 or not video_rx:
         return StallStats(float("nan"), float("nan"), 0.0)
 
     first_rx: dict[int, dict] = {}
@@ -119,13 +120,11 @@ def stall_stats(
     displayable_recv_ns = sorted(
         record["t_recv_ns"] for record in first_rx.values() if record["displayable"]
     )
-    if not displayable_recv_ns:
-        return StallStats(float("nan"), float("nan"), 0.0)
-
     frame_interval_ns = 1_000_000_000 / fps
+    edges = [t_lo_ns, *displayable_recv_ns, t_hi_ns]
     stall_gaps = [
         later - earlier
-        for earlier, later in zip(displayable_recv_ns, displayable_recv_ns[1:], strict=False)
+        for earlier, later in zip(edges, edges[1:], strict=False)
         if later - earlier > k * frame_interval_ns
     ]
     stall_pct = 100.0 * sum(gap - frame_interval_ns for gap in stall_gaps) / duration_ns
@@ -227,6 +226,24 @@ def profile_label(profile: str, variant: str | None) -> str:
     return profile if variant is None else f"{profile}:{variant}"
 
 
+def _failsafe_trips(events: list[dict], t_lo_ns: int, t_hi_ns: int) -> int:
+    """How often the failsafe engaged, counting one already engaged at the start.
+
+    Without that, a rover that stood still for the whole cell had 0 trips.
+    """
+    engaged_before = False
+    trips = 0
+    for event in sorted(events, key=lambda event: event["t_ns"]):
+        if event["event"] not in ("failsafe_engaged", "failsafe_rearmed"):
+            continue
+        engaged = event["event"] == "failsafe_engaged"
+        if event["t_ns"] < t_lo_ns:
+            engaged_before = engaged
+        elif event["t_ns"] <= t_hi_ns:
+            trips += engaged
+    return trips + engaged_before
+
+
 def summarize_cell(cell_dir: Path) -> SummaryRow:
     """Read one cell's streams and return its ``summary.csv`` row.
 
@@ -296,11 +313,7 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
         video_stalls_per_min=stall.per_min,
         video_displayable_fps=stall.displayable_fps,
         video_bitrate_mean_kbps=_mean(bitrate_samples),
-        failsafe_trips=sum(
-            1
-            for record in window(estop_events, t_lo_ns, t_hi_ns, key="t_ns")
-            if record["event"] == "failsafe_engaged"
-        ),
+        failsafe_trips=_failsafe_trips(estop_events, t_lo_ns, t_hi_ns),
         zenoh_reconnects=sum(
             1
             for record in window(zenoh_events, t_lo_ns, t_hi_ns, key="t_ns")

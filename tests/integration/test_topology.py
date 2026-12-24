@@ -206,7 +206,7 @@ class ProfileStack:
                 result = self.exec(side, "/opt/rl/ready.sh", timeout=120.0)
                 # Zenoh 1.8 sometimes raises while closing the probe session
                 # after printing READY; the topics are ready, so accept that.
-                if result.returncode == 0 or result.stdout.startswith("READY:"):
+                if result.returncode == 0 or re.search(r"^READY:", result.stdout, re.MULTILINE):
                     break
                 time.sleep(1.0)
             else:
@@ -260,6 +260,45 @@ def profile_stack(request) -> ProfileStack:
             capture_output=True,
             timeout=300.0,
         )
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize("profile", ["baseline", "tuned"])
+def test_base_can_start_before_the_rover(profile):
+    """Compose starts both at once, so either can be first by a moment.
+
+    A tuned base router that connects TCP and UDP side by side exits when it
+    looks up ``rover`` before that name exists. It has to connect TCP first.
+    """
+    run_name = f"it-order-{uuid.uuid4().hex[:8]}"
+    run_dir = REPO_ROOT / "runs" / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.update(
+        COMPOSE_PROJECT_NAME=f"rl-it-order-{random.randrange(0, 1 << 32):08x}",
+        RL_PROFILE=profile,
+        RL_RUN_DIR=f"/runs/{run_name}",
+        RL_RERUN_MODE="off",
+    )
+    stack = ProfileStack(profile=profile, env=env, run_dir=run_dir)
+    try:
+        for side in ("base", "rover"):
+            up = stack.compose("up", "-d", "--no-deps", side, timeout=300.0)
+            assert up.returncode == 0, up.stderr
+            time.sleep(3.0)
+        try:
+            stack.wait_for_ready()
+        except AssertionError as error:
+            logs = stack.compose("logs", "--no-color", "--tail", "20", "base").stdout
+            raise AssertionError(f"{error}\nbase container:\n{logs}") from error
+        opened = [
+            "udp" if "src: udp/" in line else "tcp"
+            for line in _router_log(stack, "base").splitlines()
+            if "New transport link opened" in line
+        ]
+        assert opened == (["tcp", "udp"] if profile == "tuned" else ["tcp"])
+    finally:
+        stack.compose("down", "-v", "--remove-orphans", timeout=300.0)
 
 
 @pytest.mark.docker
@@ -401,7 +440,7 @@ def _wait_for_ready(stack) -> None:
         _wait_for_router(stack, side)
         for _attempt in range(3):
             result = stack.exec(side, "/opt/rl/ready.sh", timeout=90.0)
-            if result.returncode == 0 or result.stdout.startswith("READY:"):
+            if result.returncode == 0 or re.search(r"^READY:", result.stdout, re.MULTILINE):
                 break
             time.sleep(1.0)
         else:

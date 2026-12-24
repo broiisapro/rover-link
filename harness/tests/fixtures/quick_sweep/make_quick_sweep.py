@@ -12,7 +12,7 @@ import argparse
 import json
 from pathlib import Path
 
-from rover_link_harness.impair.netem import default_limit
+from rover_link_harness.impair.netem import BURST_BYTES, DELAY_LINE_PKTS, queue_bytes
 
 T_START_NS = 1_700_000_000_000_000_000
 WARMUP_NS = 2_000_000_000
@@ -111,11 +111,15 @@ def _tc_readback(condition: dict) -> list[dict]:
         "ecn": False,
         "gap": 0,
     }
+    shown = [{"kind": "netem", "handle": "1:", "root": True, "options": options}]
     if condition["rate_kbit"] is not None:
         rate_kbit = condition["rate_kbit"]
-        options["rate"] = {"rate": rate_kbit * 1000 / 8, "celloverhead": 0, "packets": 0}
-        options["limit"] = default_limit(rate_kbit)
-    return [{"kind": "netem", "handle": "8001:", "root": True, "options": options}]
+        rate = rate_kbit * 1000 / 8
+        lat = round((queue_bytes(rate_kbit) - BURST_BYTES) / rate * 1e6)
+        options["limit"] = DELAY_LINE_PKTS
+        queue = {"rate": rate, "burst": BURST_BYTES, "lat": lat}
+        shown.append({"kind": "tbf", "handle": "10:", "parent": "1:1", "options": queue})
+    return shown
 
 
 def _teleop(condition: dict, profile: str) -> tuple[list[dict], list[dict]]:
