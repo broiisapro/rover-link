@@ -15,9 +15,10 @@ hardware: the link is emulated. It was built around a university rover team's
 communications needs, and every design choice answers the question that team
 asks: which settings keep the operator in control while the link degrades?
 
-**Status:** the first phase is built and tested; it is everything described here
-up to the [roadmap](#roadmap), which lists phases 2 to 4. Its measurements are
-not published yet, so this page makes no claim about how much Rover Link helps.
+**Status:** the first phase, the link over one radio, is built and tested.
+Phases 2 to 4 are built too and described under [later phases](#later-phases).
+No measurements are published yet, for any phase, so this page makes no claim
+about how much Rover Link helps.
 
 *Recording of the demo: pending. Results plot: pending, together with the
 [results](#results).*
@@ -181,6 +182,108 @@ the complete table, the measurement context of every row, and three plots: teleo
 p95 against loss, video stall against the rate cap, and telemetry delivery
 against loss.
 
+## Later phases
+
+Each part below has a sweep or a scenario of its own. The commands need the image
+from `make image` and, like every measurement, an otherwise idle machine. Numbers
+will appear here and on the demo page only once a results set is published.
+
+### Dual radio and failover
+
+Two emulated radios instead of one: `radio900`, slow and far-reaching, for
+control, and `radio24`, fast, for science and video. The profile `tuned-dual`
+gives every class its radio through its Zenoh priority. The rover probes both
+radios all the time. When the answers over `radio24` stop, the bandwidth governor
+replaces the video by small pictures on `radio900`, and full video returns once
+`radio24` has worked again without a break. Losing the video radio should
+therefore not cost the operator control. The sweep cuts `radio24` in the middle
+of every run.
+
+```bash
+uv run rover-link sweep configs/sweeps/failover.yaml --out results/failover --reps 3
+uv run rover-link analyze results/failover
+uv run rover-link gate results/failover --gates configs/gates/phase2_failover.yaml
+```
+
+The targets are small pictures within 2 s of the outage and full video within 3 s
+of its end. **Not measured yet.**
+
+### Video error correction
+
+A video frame usually needs several packets, and losing one of them costs the
+whole frame. With error correction the encoder node splits each frame into data
+pieces, adds parity pieces and sends every piece as its own message. The base can
+rebuild a frame that lost some pieces, up to the number of parity pieces. How
+much parity is added follows the measured loss. It is paid for out of the video's
+own bitrate, so the picture gets coarser. That is why error correction is off by
+default (`fec_enabled`) and has to earn its place in a comparison.
+
+```bash
+uv run rover-link sweep configs/sweeps/fec.yaml --out results/fec --reps 3
+uv run rover-link analyze results/fec
+uv run rover-link gate results/fec --gates configs/gates/phase2_fec.yaml
+```
+
+The gates compare `tuned:fec_on` with `tuned:fec_off`. A third variant,
+`tuned:fec_small`, also sends a smaller picture; no gate judges it. The target is
+fewer video stalls with error correction than without it at 10 % loss. **Not
+measured yet.**
+
+### Autonomy handoff
+
+When the link stays dead, the simulated rover drives itself back to where it last
+worked. While the link is good, the rover drops breadcrumbs: positions with a
+strong signal and little loss. When the link is lost, a state machine on the rover
+takes over from the operator and sends Nav2 to the newest breadcrumb. There the
+rover holds, and it stays under autonomy even when the link is back, until the
+operator explicitly resumes. The scenario plays all of it: out of range, blackout,
+return, resume.
+
+```bash
+make image-nav   # the main image plus Nav2
+uv run rover-link scenario configs/scenarios/autonomy_handoff.yaml --out results/handoff
+```
+
+The target is to stand within 1.0 m of the breadcrumb in 60 s, counted from the
+start of the blackout. **Not measured yet.**
+
+### Realism
+
+The first phase holds the link still while it measures; a real one changes all the
+time. In this part it follows public LTE mobility traces, rescaled, and modelled
+drives with path loss, shadowing, fading and terrain. A player on each side
+changes the netem settings while the stack runs. The report then answers the
+question: do fixed-condition netem sweeps predict behaviour on realistic
+time-varying links? It predicts every ten seconds from the nearest condition of
+the full sweep and gives the mean error (MAPE) per profile, with the plot
+`plots/static_vs_trace.png`.
+
+```bash
+uv run rover-link traces fetch
+uv run rover-link sweep configs/sweeps/realism.yaml --reps 3 --out results/realism
+uv run rover-link report results/realism --compare results/full
+uv run rover-link gate results/realism --gates configs/gates/phase4.yaml
+```
+
+`--compare` needs the analyzed full sweep (`make sweep-full`, then
+`uv run rover-link analyze results/full`). **Not measured yet.**
+
+The traces are recordings of public phone networks, not of a rover's radio:
+
+- Darijo Raca, Jason J. Quinlan, Ahmed H. Zahran and Cormac J. Sreenan, "Beyond
+  Throughput: a 4G LTE Dataset with Channel and Context Metrics", MMSys 2018,
+  [doi:10.5281/zenodo.1219679](https://doi.org/10.5281/zenodo.1219679),
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Six of its traces are
+  in this repository.
+- The cellular traces distributed with
+  [Mahimahi](https://github.com/ravinet/mahimahi/tree/master/traces), whose README
+  credits Keith Winstein, Anirudh Sivaraman and Hari Balakrishnan, "Stochastic
+  Forecasts Achieve High Throughput and Low Delay over Cellular Networks", NSDI
+  2013. Their licence is not confirmed, so `traces fetch` downloads them and none
+  is in this repository.
+
+Details are in [`configs/traces/ATTRIBUTION.md`](configs/traces/ATTRIBUTION.md).
+
 ## What's simulated
 
 All of it, deliberately, so the whole experiment is reproducible on one machine:
@@ -189,8 +292,11 @@ All of it, deliberately, so the whole experiment is reproducible on one machine:
 |---|---|
 | Rover | differential-drive kinematics at 50 Hz driven by a seeded teleop profile; no physics engine and no vehicle |
 | Radio link | Linux `tc netem` on the Docker network between the containers: delay, jitter, Bernoulli or Gilbert–Elliott loss and rate caps, independently per direction |
+| Two radios | two Docker networks, each with its own `tc netem` settings: 250 kbit/s for control and 10 Mbit/s for science and video |
+| Changing link | public LTE mobility traces, rescaled, and textbook channel models, replayed as a schedule of netem settings |
 | RSSI | a log-distance path-loss model with seeded log-normal noise, computed from the simulated rover's distance to base, labelled `rssi_source="simulated"` |
 | Camera | a GStreamer test pattern encoded to H.264 (or H.265) in-process; no camera hardware |
+| Autonomy | Nav2 drives the same simulated rover through an empty world, with no map and no obstacle sensor |
 | Traffic | the driving profile, science payloads and noise are seeded and synthetic |
 
 There is no rover, radio or camera hardware, and nothing here is a field or
@@ -199,17 +305,16 @@ the Docker stack on one laptop.
 
 ## Roadmap
 
-- **Phase 2 — dual radio and resilience.** Two emulated radios: a 250 kbit/s
-  control radio and a 10 Mbit/s video radio, with class-to-radio mapping,
-  failover to a thumbnail video mode when the video radio drops, forward error
-  correction for video, a Lichtblick dashboard and a weekly regression workflow
-  on GitHub-hosted runners.
-- **Phase 3 — autonomy handoff.** Nav2 on the simulated rover, a link-state
-  machine that hands control to autonomy when the link drops and requires an
-  explicit operator resume, and breadcrumb return-to-link behaviour.
-- **Phase 4 — trace-driven realism.** Replay of public LTE traces plus channel
-  models (path loss, shadowing, fading, Gilbert–Elliott), mobility scenarios,
-  and a published comparison of static sweeps against trace-driven runs.
+The code of phases 2 to 4 is described under [later phases](#later-phases). What
+is left is to measure on an idle machine and to publish:
+
+- **Phase 1 — one radio.** The full sweep, for the [results](#results) above.
+- **Phase 2 — dual radio and resilience.** The failover and error-correction
+  sweeps; error correction stays off by default until then. A Lichtblick dashboard
+  and a weekly regression run on GitHub-hosted runners belong to this phase too.
+- **Phase 3 — autonomy handoff.** A run of the handoff scenario.
+- **Phase 4 — trace-driven realism.** The sweep over traces and drives, and the
+  comparison with the full sweep of phase 1.
 
 Every phase keeps the same discipline: declarative gates, a published results
 set with no contended rows, and plots that compare against the stock

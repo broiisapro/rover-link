@@ -3,7 +3,8 @@
 Everything is rendered from a published results directory with no network: the
 fixture is the deterministic quick-sweep tree, analyzed and published first so
 the page sees the same files the real site would. The workflow test parses the
-YAML instead of running it.
+YAML instead of running it. The later phases get made-up results in the layout
+that the sweep, the report and the scenario command write.
 """
 
 from __future__ import annotations
@@ -13,11 +14,15 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
+import pandas as pd
 import pytest
 import yaml
 from rover_link_harness import analysis, publish, site
+from rover_link_harness.failover import FAILOVER_COLUMNS
+from rover_link_harness.schemas import SUMMARY_COLUMNS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GENERATOR = Path(__file__).resolve().parent / "fixtures" / "quick_sweep" / "make_quick_sweep.py"
@@ -326,3 +331,610 @@ def test_workflow_is_manual_and_deploys_pages() -> None:
     assert any(action.startswith("actions/upload-pages-artifact@") for action in used)
     deploy = config["jobs"]["deploy"]["steps"]
     assert any(step.get("uses", "").startswith("actions/deploy-pages@") for step in deploy)
+
+
+# --- later phases -----------------------------------------------------------
+
+REPS = (1, 2, 3)
+RADIOS = {"radio900": {"loss_pct": 1}, "radio24": {"loss_pct": 5}}
+SWEEPS = {
+    "failover": {
+        "duration_s": 40,
+        "conditions": [
+            {"id": "outage_clean", "networks": {"radio900": {}, "radio24": {}}},
+            {"id": "outage_loss", "networks": RADIOS},
+        ],
+        "profiles": ["tuned-dual"],
+    },
+    "fec": {
+        "duration_s": 60,
+        "conditions": [
+            {"id": "l5_d100_r2000", "loss_pct": 5, "delay_ms": 100, "rate_kbit": 2000},
+            {"id": "l10_d100_r2000", "loss_pct": 10, "delay_ms": 100, "rate_kbit": 2000},
+        ],
+        "variants": [
+            {"name": name, "profile": "tuned", "params": {"encoder_node": {"fec_enabled": on}}}
+            for name, on in (("fec_off", False), ("fec_on", True), ("fec_small", True))
+        ],
+    },
+    "realism": {
+        "kind": "realism",
+        "profiles": ["baseline", "tuned"],
+        "traces": ["raca-car-1", {"id": "raca-train-1", "offset_s": 190}],
+        "scenarios": ["crater_descent"],
+    },
+}
+CELL = {
+    "loss_model": "bernoulli",
+    "readback_ok": True,
+    "bag_ok": True,
+    "contended": False,
+    "teleop_p95_ms": 130.0,
+}
+# What the report shows of each run on a changing link, besides the latency.
+MEASURED = {
+    "teleop_delivery": 0.98,
+    "telemetry_delivery": 0.9756,
+    "science_delivery": 1.0,
+    "video_stall_pct": float("nan"),
+}
+REALISM_REPORT = """# Rover Link: traces and scenarios
+
+## Static sweep vs trace-driven
+
+Traces rescaled to 200 to 4000 kbit/s, and the scenarios:
+
+| profile | windows | number | teleop p95 MAPE % (of) | video stall MAPE % (of) |
+| --- | --- | --- | --- | --- |
+| baseline | all | 6 | 61 (5) | 72 (4) |
+| baseline | without an outage | 4 | 31 (4) | 42 (4) |
+| tuned | all | 6 | 23 (6) | 34 (5) |
+| tuned | without an outage | 4 | 13 (4) | 24 (3) |
+
+![Predicted and measured](plots/static_vs_trace.png)
+
+### Each trace and scenario
+
+| trace_id or scenario | profile | reps | teleop p95 ms | teleop delivery \
+| telemetry delivery | science delivery | video stall % |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+""" + "".join(
+    f"| {name} | {profile} | 3 | 130 | 0.980 | 0.976 | 1.000 | – |\n"
+    for name in ("raca-car-1", "raca-train-1", "crater_descent")
+    for profile in ("baseline", "tuned")
+)
+
+
+def write_csv(path: Path, rows: list[dict], columns: tuple[str, ...] | None = None) -> None:
+    pd.DataFrame(rows, columns=columns and list(columns)).to_csv(path, index=False)
+
+
+def write_sweep(folder: Path, cells: list[tuple[str, str, dict]]) -> None:
+    """An analyzed sweep: ``summary.csv`` and ``meta.json``."""
+    folder.mkdir()
+    rows = [
+        CELL | {"condition_id": condition, "profile": profile, "rep": rep} | values
+        for condition, profile, values in cells
+        for rep in REPS
+    ]
+    write_csv(folder / "summary.csv", rows, SUMMARY_COLUMNS)
+    conditions = {condition for condition, _, _ in cells}
+    meta = {"run_count": len(rows), "condition_count": len(conditions), "reps": len(REPS)}
+    (folder / "meta.json").write_text(json.dumps(meta))
+
+
+def write_failover(folder: Path) -> None:
+    conditions = ("outage_clean", "outage_loss")
+    write_sweep(folder, [(condition, "tuned-dual", {}) for condition in conditions])
+    rows = [
+        {
+            "condition_id": condition,
+            "profile": "tuned-dual",
+            "rep": rep,
+            "failover_ms": 1000.0 * number + 100 * rep,
+            "recovery_ms": 3000.0 * number + 100 * rep,
+            "teleop_p95_before_ms": 41.0,
+            "teleop_p95_outage_ms": 43.0,
+            "teleop_p95_ratio": 43 / 41,
+            "teleop_delivery_outage": 0.987,
+            "video_radio24_pct": 98.5,
+            "router_restarts": rep - 1,
+        }
+        for number, condition in enumerate(conditions, 1)
+        for rep in REPS
+    ]
+    write_csv(folder / "summary_phase2.csv", rows, FAILOVER_COLUMNS)
+
+
+def write_fec(folder: Path) -> None:
+    stalls = {"tuned:fec_off": 31.5, "tuned:fec_on": 12.5, "tuned:fec_small": 11.5}
+    write_sweep(
+        folder,
+        [
+            (f"l{loss}_d100_r2000", profile, link | {"video_stall_pct": stall + loss})
+            for loss in (5, 10)
+            for link in ({"loss_pct": loss, "delay_ms": 100, "rate_kbit": 2000},)
+            for profile, stall in stalls.items()
+        ],
+    )
+
+
+def write_handoff(folder: Path, **changes: object) -> None:
+    folder.mkdir()
+    result = {
+        "name": "autonomy_handoff",
+        "passed": True,
+        "took_s": 37.3,
+        "off_m": 0.42,
+        "deadline_s": 60,
+        "tolerance_m": 1.0,
+        "contended": False,
+        "line": "SCENARIO PASSED: reached breadcrumb within 1.0 m in 37 s (T <= 60); link restored",
+    }
+    (folder / "scenario.json").write_text(json.dumps(result | changes))
+
+
+def write_realism(folder: Path) -> None:
+    (folder / "plots").mkdir(parents=True)
+    subjects = {"raca-car-1": "car", "raca-train-1": "train", "crater_descent": "scenario"}
+    # The sweep over other scaling ranges writes into the same folder.
+    names = [*subjects, "raca-car-1_100-2000"]
+    cells = [
+        CELL
+        | MEASURED
+        | {"condition_id": name, "profile": profile, "rep": rep, "player_ok": True}
+        | {"mobility_mode": subjects.get(name, "car")}
+        for name in names
+        for profile in ("baseline", "tuned")
+        for rep in REPS
+    ]
+    write_csv(folder / "summary_realism.csv", cells)
+    windows = [cell | {"start_ms": start} for cell in cells for start in (0, 10_000)]
+    write_csv(folder / "windows_realism.csv", windows)
+    (folder / "report.md").write_text(REALISM_REPORT)
+    (folder / "meta.json").write_text("{}")
+    (folder / "plots" / "static_vs_trace.png").write_bytes(b"made-up plot")
+
+
+PHASES: dict[str, tuple[str, Callable[[Path], None]]] = {
+    "published-failover": ("Dual radio and failover", write_failover),
+    "published-fec": ("Video error correction", write_fec),
+    "published-handoff": ("Autonomy handoff", write_handoff),
+    "published-realism": ("Realism", write_realism),
+}
+
+
+@pytest.fixture()
+def results(published: Path, tmp_path: Path) -> Path:
+    """A results folder of its own, so that a test can put more folders beside published."""
+    shutil.copytree(published, tmp_path / "results" / "published")
+    sweeps = tmp_path / "sweeps"
+    sweeps.mkdir()
+    for name, matrix in SWEEPS.items():
+        (sweeps / f"{name}.yaml").write_text(yaml.safe_dump(matrix))
+    return tmp_path / "results"
+
+
+def render_phases(results: Path) -> str:
+    out = results.parent / "_site"
+    return render(
+        results / "published", out, sweeps_dir=results.parent / "sweeps"
+    ).index.read_text()
+
+
+def headings(page: str) -> list[str]:
+    return re.findall(r"<h2>(.*?)</h2>", page)
+
+
+def section(page: str, title: str) -> str:
+    return page.split(f"<h2>{title}</h2>")[1].split("</section>")[0]
+
+
+def table(part: str) -> list[list[str]]:
+    rows = part.split("<tbody>")[1].split("</tbody>")[0].split("<tr>")[1:]
+    return [re.findall(r"<td>(.*?)</td>", row) for row in rows]
+
+
+def edit_csv(path: Path, change: Callable[[pd.DataFrame], pd.DataFrame]) -> None:
+    change(pd.read_csv(path)).to_csv(path, index=False)
+
+
+def test_without_later_results_the_page_has_only_the_first_phase(
+    results: Path, tmp_path: Path
+) -> None:
+    page = render_phases(results)
+
+    assert headings(page) == ["Dashboard recording", "Results", "Plots"]
+    assert "<section" not in page
+    assert "  </div>\n\n  <footer>" in page
+    assert not (tmp_path / "_site" / "plots" / "static_vs_trace.png").exists()
+
+
+@pytest.mark.parametrize("name", PHASES)
+def test_each_phase_adds_its_own_section_and_changes_nothing_else(results: Path, name: str) -> None:
+    title, write = PHASES[name]
+    before = render_phases(results)
+    write(results / name)
+
+    page = render_phases(results)
+
+    assert headings(page) == ["Dashboard recording", "Results", "Plots", title]
+    assert re.sub(r"\n  <section>.*</section>\n", "", page, flags=re.DOTALL) == before
+
+
+def test_all_phases_appear_in_order_before_the_footer(results: Path) -> None:
+    for name, (_, write) in PHASES.items():
+        write(results / name)
+
+    page = render_phases(results)
+
+    assert headings(page)[3:] == [title for title, _ in PHASES.values()]
+    assert page.rindex("</section>") < page.index("<footer>")
+    assert page.count("<section>") == page.count("</section>") == 4
+
+
+def test_failover_shows_the_median_and_the_slowest_switch(results: Path) -> None:
+    write_failover(results / "published-failover")
+
+    part = section(render_phases(results), "Dual radio and failover")
+
+    switching = [["1200", "1300", "3200", "3300"], ["2200", "2300", "6200", "6300"]]
+    rest = ["41.0", "43.0", "0.987", "98.5", "3"]
+    assert table(part) == [
+        ["outage_clean", "tuned-dual", "0", "0", *switching[0], *rest],
+        ["outage_loss", "tuned-dual", "1", "5", *switching[1], *rest],
+    ]
+    assert "3 repetitions" in part
+
+
+def test_a_picture_that_never_came_is_shown_as_nan(results: Path) -> None:
+    folder = results / "published-failover"
+    write_failover(folder)
+    late = {"failover_ms": float("nan")}
+    edit_csv(folder / "summary_phase2.csv", lambda rows: rows.assign(**late))
+
+    part = section(render_phases(results), "Dual radio and failover")
+
+    assert [row[4:6] for row in table(part)] == [["nan", "nan"], ["nan", "nan"]]
+
+
+def test_error_correction_shows_every_variant_by_condition(results: Path) -> None:
+    write_fec(results / "published-fec")
+
+    part = section(render_phases(results), "Video error correction")
+
+    assert [(row[0], row[1], row[-1]) for row in table(part)] == [
+        ("l5_d100_r2000", "tuned:fec_off", "36.5"),
+        ("l5_d100_r2000", "tuned:fec_on", "17.5"),
+        ("l5_d100_r2000", "tuned:fec_small", "16.5"),
+        ("l10_d100_r2000", "tuned:fec_off", "41.5"),
+        ("l10_d100_r2000", "tuned:fec_on", "22.5"),
+        ("l10_d100_r2000", "tuned:fec_small", "21.5"),
+    ]
+    assert "smaller picture" in part
+
+
+def test_handoff_shows_the_printed_line_and_the_measurements(results: Path) -> None:
+    write_handoff(results / "published-handoff")
+
+    part = section(render_phases(results), "Autonomy handoff")
+
+    assert "in 37 s (T &lt;= 60); link restored" in part
+    assert [row[1:] for row in table(part)] == [["37.3 s", "60 s"], ["0.42 m", "1 m"]]
+
+
+def test_a_failed_handoff_is_shown_as_failed(results: Path) -> None:
+    line = "SCENARIO FAILED: no return within 60 s"
+    write_handoff(results / "published-handoff", passed=False, took_s=None, off_m=None, line=line)
+
+    part = section(render_phases(results), "Autonomy handoff")
+
+    assert line in part
+    assert [row[1] for row in table(part)] == ["–", "–"]
+
+
+def test_realism_shows_the_plot_and_the_errors_from_the_report(results: Path) -> None:
+    write_realism(results / "published-realism")
+
+    page = render_phases(results)
+    part = section(page, "Realism")
+
+    assert 'src="plots/static_vs_trace.png"' in part
+    copied = results.parent / "_site" / "plots" / "static_vs_trace.png"
+    assert copied.read_bytes() == b"made-up plot"
+    assert table(part) == [
+        ["baseline", "all", "6", "61 (5)", "72 (4)"],
+        ["baseline", "without an outage", "4", "31 (4)", "42 (4)"],
+        ["tuned", "all", "6", "23 (6)", "34 (5)"],
+        ["tuned", "without an outage", "4", "13 (4)", "24 (3)"],
+    ]
+    assert "2 recorded traces and 1 scenario" in part
+    assert "public LTE mobility traces, rescaled" in part
+    assert "Raca" in part and "creativecommons.org/licenses/by/4.0" in part
+
+
+def drop_last_row(path: Path) -> None:
+    edit_csv(path, lambda rows: rows.iloc[:-1])
+
+
+def set_first(path: Path, column: str, value: object) -> None:
+    def change(rows: pd.DataFrame) -> pd.DataFrame:
+        rows[column] = [value, *rows[column][1:]]
+        return rows
+
+    edit_csv(path, change)
+
+
+def replace_text(path: Path, old: str, new: str) -> None:
+    text = path.read_text()
+    assert old in text
+    path.write_text(text.replace(old, new))
+
+
+FAILOVER, FEC, HANDOFF, REALISM = PHASES
+BROKEN: dict[str, tuple[str, Callable[[Path], object], str]] = {
+    "failover: contended": (
+        FAILOVER,
+        lambda d: set_first(d / "summary.csv", "contended", True),
+        "contended is not False in 1 run: outage_clean/tuned-dual#1",
+    ),
+    "failover: unconfirmed link settings": (
+        FAILOVER,
+        lambda d: set_first(d / "summary.csv", "readback_ok", False),
+        "readback_ok is not True",
+    ),
+    "failover: no table about the outage": (
+        FAILOVER,
+        lambda d: (d / "summary_phase2.csv").unlink(),
+        "missing summary_phase2.csv",
+    ),
+    "failover: the two tables disagree": (
+        FAILOVER,
+        lambda d: drop_last_row(d / "summary_phase2.csv"),
+        "summary_phase2.csv and summary.csv are not about the same runs",
+    ),
+    "failover: a column is missing": (
+        FAILOVER,
+        lambda d: edit_csv(d / "summary_phase2.csv", lambda r: r.drop(columns="recovery_ms")),
+        "summary_phase2.csv has no recovery_ms",
+    ),
+    "fec: empty table": (
+        FEC,
+        lambda d: edit_csv(d / "summary.csv", lambda rows: rows.iloc[:0]),
+        "summary.csv has no rows",
+    ),
+    "fec: empty file": (FEC, lambda d: (d / "summary.csv").write_text(""), "No columns"),
+    "fec: one condition not measured": (
+        FEC,
+        lambda d: edit_csv(d / "summary.csv", lambda r: r[r.condition_id != "l10_d100_r2000"]),
+        "3 matrix cells are missing",
+    ),
+    "fec: one run missing": (
+        FEC,
+        lambda d: drop_last_row(d / "summary.csv"),
+        "meta.json says 18 runs, summary.csv has 17 rows",
+    ),
+    "fec: no counts": (
+        FEC,
+        lambda d: (d / "meta.json").write_text("{}"),
+        "meta.json has no run_count",
+    ),
+    "handoff: not JSON": (
+        HANDOFF,
+        lambda d: (d / "scenario.json").write_text("{"),
+        "scenario.json is not a JSON object",
+    ),
+    "handoff: another scenario": (
+        HANDOFF,
+        lambda d: replace_text(d / "scenario.json", "autonomy_handoff", "other"),
+        "scenario.json is about 'other'",
+    ),
+    "handoff: passed without a time": (
+        HANDOFF,
+        lambda d: replace_text(d / "scenario.json", "37.3", "null"),
+        "scenario.json has no number for took_s",
+    ),
+    "handoff: passed after the deadline": (
+        HANDOFF,
+        lambda d: replace_text(d / "scenario.json", "37.3", "61.5"),
+        "scenario.json says passed, but took_s is over deadline_s",
+    ),
+    "handoff: the line says something else": (
+        HANDOFF,
+        lambda d: replace_text(d / "scenario.json", "SCENARIO PASSED", "SCENARIO FAILED"),
+        "the line in scenario.json does not start with 'SCENARIO PASSED: '",
+    ),
+    "handoff: contended": (
+        HANDOFF,
+        lambda d: replace_text(d / "scenario.json", '"contended": false', '"contended": true'),
+        "does not say that the machine was idle",
+    ),
+    "handoff: nothing about the machine": (
+        HANDOFF,
+        lambda d: replace_text(d / "scenario.json", '"contended": false, ', ""),
+        "does not say that the machine was idle",
+    ),
+    "realism: contended": (
+        REALISM,
+        lambda d: set_first(d / "summary_realism.csv", "contended", True),
+        "contended is not False",
+    ),
+    "realism: a player was late": (
+        REALISM,
+        lambda d: set_first(d / "summary_realism.csv", "player_ok", False),
+        "player_ok is not True",
+    ),
+    "realism: a trace is missing": (
+        REALISM,
+        lambda d: edit_csv(
+            d / "summary_realism.csv", lambda rows: rows[rows.condition_id != "raca-train-1"]
+        ),
+        "raca-train-1/baseline=0",
+    ),
+    "realism: too few repetitions": (
+        REALISM,
+        lambda d: edit_csv(d / "summary_realism.csv", lambda rows: rows[rows.rep < 3]),
+        "needs 3 or more repetitions",
+    ),
+    "realism: no plot": (
+        REALISM,
+        lambda d: (d / "plots" / "static_vs_trace.png").unlink(),
+        "missing plots/static_vs_trace.png",
+    ),
+    "realism: the report has no comparison": (
+        REALISM,
+        lambda d: (d / "report.md").write_text("# Rover Link — sweep report\n"),
+        "report.md has no comparison with a static sweep",
+    ),
+    "realism: the report leaves out a profile": (
+        REALISM,
+        lambda d: replace_text(d / "report.md", "| tuned |", "| other |"),
+        "report.md has no error for tuned",
+    ),
+    "realism: the report is older than the results": (
+        REALISM,
+        lambda d: replace_text(d / "report.md", "| all | 6 |", "| all | 9 |"),
+        "report.md counts 9 windows for baseline, windows_realism.csv has 6",
+    ),
+    "realism: measured again, with as many windows as before": (
+        REALISM,
+        lambda d: edit_csv(d / "summary_realism.csv", lambda r: r.assign(teleop_p95_ms=140.0)),
+        "report.md is not about these results: teleop p95 ms of raca-car-1/baseline is 130 "
+        "there and 140 in summary_realism.csv",
+    ),
+    "realism: measured again, and the video did stall this time": (
+        REALISM,
+        lambda d: edit_csv(d / "summary_realism.csv", lambda r: r.assign(video_stall_pct=2.5)),
+        "video stall % of raca-car-1/baseline is – there and 2.5 in summary_realism.csv",
+    ),
+    "realism: measured again with more repetitions": (
+        REALISM,
+        lambda d: edit_csv(
+            d / "summary_realism.csv", lambda r: pd.concat([r, r[r.rep == 1].assign(rep=4)])
+        ),
+        "reps of raca-car-1/baseline is 3 there and 4 in summary_realism.csv",
+    ),
+    "realism: the report leaves out a trace": (
+        REALISM,
+        lambda d: replace_text(d / "report.md", "| raca-train-1 | tuned |", "| other | tuned |"),
+        "report.md has no results of raca-train-1/tuned",
+    ),
+    "realism: a report about spoiled runs, although the results are clean": (
+        REALISM,
+        lambda d: replace_text(
+            d / "report.md", "\n## Static", "\n**Do not quote these numbers.** 1 runs\n\n## Static"
+        ),
+        "report.md says that its numbers must not be quoted",
+    ),
+}
+
+
+@pytest.mark.parametrize(("name", "damage", "message"), BROKEN.values(), ids=BROKEN)
+def test_broken_later_results_are_an_error_and_write_no_page(
+    results: Path, tmp_path: Path, name: str, damage: Callable[[Path], object], message: str
+) -> None:
+    PHASES[name][1](results / name)
+    damage(results / name)
+
+    with pytest.raises(site.SiteError) as error:
+        render_phases(results)
+
+    assert name in str(error.value)
+    assert message in str(error.value)
+    assert not (tmp_path / "_site").exists()
+
+
+@pytest.mark.parametrize("name", PHASES)
+def test_an_empty_folder_of_a_later_phase_is_an_error(
+    results: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    (results / name).mkdir()
+
+    code = site.main([str(results / "published"), "--out", str(tmp_path / "_site")])
+
+    error = capsys.readouterr().err
+    assert code == 1
+    assert error.startswith("ERROR: ") and f"{name}: missing " in error
+
+
+# ------------------------------------------------ publishing the later phases
+
+
+def publish_later(results: Path, source: Path, name: str) -> publish.PublishResult:
+    return publish.publish_later(source, results / name, sweeps_dir=results.parent / "sweeps")
+
+
+@pytest.mark.parametrize("name", PHASES)
+def test_a_published_later_phase_is_what_its_section_needs(
+    results: Path, tmp_path: Path, name: str
+) -> None:
+    title, write = PHASES[name]
+    source = tmp_path / "measured"
+    write(source)
+    (source / "cells").mkdir()
+    (source / "cells" / "raw.jsonl").write_text("too big to publish")
+    if not (source / "report.md").exists():
+        (source / "report.md").write_text("every run")
+
+    result = publish_later(results, source, name)
+
+    assert headings(render_phases(results)).count(title) == 1
+    copied = {str(p.relative_to(result.out_dir)) for p in result.out_dir.rglob("*") if p.is_file()}
+    assert copied == set(result.files) and "report.md" in copied
+    assert "cells/raw.jsonl" not in copied
+
+
+@pytest.mark.parametrize(("name", "damage", "message"), BROKEN.values(), ids=BROKEN)
+def test_broken_later_results_are_not_published(
+    results: Path, tmp_path: Path, name: str, damage: Callable[[Path], object], message: str
+) -> None:
+    source = tmp_path / "measured"
+    PHASES[name][1](source)
+    damage(source)
+
+    with pytest.raises(publish.PublishError) as error:
+        publish_later(results, source, name)
+
+    assert "refusing to publish" in str(error.value) and message in str(error.value)
+    assert not (results / name).exists()
+
+
+def test_the_realism_report_can_be_made_again_from_the_published_copy(
+    results: Path, tmp_path: Path
+) -> None:
+    """``report --compare`` reads these, and nothing else of the sweep."""
+    write_realism(tmp_path / "measured")
+    result = publish_later(results, tmp_path / "measured", REALISM)
+    assert {"meta.json", "summary_realism.csv", "windows_realism.csv"} <= set(result.files)
+
+
+def test_an_older_report_does_not_stay_behind(results: Path, tmp_path: Path) -> None:
+    source = tmp_path / "measured"
+    write_fec(source)
+    write_fec(results / FEC)
+    (results / FEC / "report.md").write_text("from an older sweep")
+
+    publish_later(results, source, FEC)
+
+    assert not (results / FEC / "report.md").exists()
+
+
+def test_a_later_phase_needs_the_folder_that_the_page_reads(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_handoff(tmp_path / "measured")
+    code = publish.main(["later", str(tmp_path / "measured"), str(tmp_path / "published-hand")])
+
+    assert code == 1
+    assert "published-handoff" in capsys.readouterr().err
+    assert not (tmp_path / "published-hand").exists()
+
+
+def test_the_handoff_is_published_from_the_command_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_handoff(tmp_path / "measured")
+    out = tmp_path / HANDOFF
+
+    assert publish.main(["later", str(tmp_path / "measured"), str(out)]) == 0
+    assert capsys.readouterr().out == f"PUBLISHED: 1 files -> {out}\n"
