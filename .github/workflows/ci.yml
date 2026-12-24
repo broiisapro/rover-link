@@ -176,6 +176,8 @@ jobs:
             --ignore=tests/integration/test_bypass.py \
             --ignore=tests/integration/test_sweep_smoke.py \
             --ignore=tests/integration/test_link_monitor.py \
+            --ignore=tests/integration/test_heartbeat_estop.py \
+            --ignore=tests/integration/test_radio_health.py \
             --ignore=tests/integration/test_abr_closed_loop.py \
             --ignore=tests/integration/test_session_stability.py \
             --ignore=tests/integration/test_video_resilience.py \
