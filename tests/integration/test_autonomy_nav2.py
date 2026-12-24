@@ -13,9 +13,11 @@ import subprocess
 import time
 import uuid
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+import yaml
 from rover_link_harness.compose import Compose
 from test_autonomy_resume import stream, wait_for_mode
 from test_heartbeat_estop import interface, rover_state, wait_until_armed
@@ -41,8 +43,9 @@ class NavStack:
         return self._compose.compose_output(*args)
 
 
-@pytest.fixture(scope="module")
-def nav_stack() -> Iterator[NavStack]:
+@contextmanager
+def nav2_stack(params: dict | None = None) -> Iterator[NavStack]:
+    """The rover on the image with Nav2; ``params`` are settings per node."""
     run_name = f"it-nav-{uuid.uuid4().hex[:8]}"
     run_dir = REPO_ROOT / "runs" / run_name
     run_dir.mkdir(parents=True)
@@ -50,6 +53,10 @@ def nav_stack() -> Iterator[NavStack]:
     env.pop("RL_EXTRA_LAUNCH", None)
     env.setdefault("COMPOSE_PROJECT_NAME", f"rl-it-nav-{random.randrange(0, 1 << 32):08x}")
     env.update(RL_RUN_DIR=f"/runs/{run_name}", RL_RERUN_MODE="off")
+    if params is not None:
+        tree = {node: {"ros__parameters": values} for node, values in params.items()}
+        (run_dir / "params.yaml").write_text(yaml.safe_dump(tree), encoding="utf-8")
+        env["RL_PARAMS_OVERRIDE"] = f"/runs/{run_name}/params.yaml"
     compose = Compose(repo_root=REPO_ROOT, env=env, compose_files=["docker/compose.nav.yaml"])
     try:
         compose.up(profile="tuned", run_dir=env["RL_RUN_DIR"])
@@ -60,7 +67,13 @@ def nav_stack() -> Iterator[NavStack]:
         compose.down()
 
 
-def _wait_for_nav2(stack: NavStack, timeout_s: float = 60.0) -> None:
+@pytest.fixture(scope="module")
+def nav_stack() -> Iterator[NavStack]:
+    with nav2_stack() as stack:
+        yield stack
+
+
+def wait_for_nav2(stack: NavStack, timeout_s: float = 60.0) -> None:
     deadline = time.monotonic() + timeout_s
     said = ""
     while time.monotonic() < deadline:
@@ -71,7 +84,7 @@ def _wait_for_nav2(stack: NavStack, timeout_s: float = 60.0) -> None:
     raise AssertionError(f"Nav2 is not active: {said!r}")
 
 
-def _position(stack: NavStack) -> tuple[float, float]:
+def position(stack: NavStack) -> tuple[float, float]:
     state = rover_state(stack)
     return float(state["x"]), float(state["y"])
 
@@ -105,7 +118,7 @@ def _send_goal(stack: NavStack, action: str, kind: str, goal: str) -> str:
 
 def test_nav2_is_ready(nav_stack: NavStack) -> None:
     wait_until_armed(nav_stack)
-    _wait_for_nav2(nav_stack)
+    wait_for_nav2(nav_stack)
     actions = nav_stack.exec("rover", "ros2", "action", "list").stdout.split()
     assert "/navigate_to_pose" in actions
 
@@ -120,9 +133,9 @@ def test_the_rover_drives_back_after_a_blackout(nav_stack: NavStack) -> None:
         )
         assert cut.returncode == 0, cut.stderr
     wait_for_mode(nav_stack, "LINK_DEGRADED", timeout_s=20.0)
-    stopped_at = _position(nav_stack)
+    stopped_at = position(nav_stack)
     held = wait_for_mode(nav_stack, "AUTONOMY_HOLD", timeout_s=40.0)
-    returned_to = _position(nav_stack)
+    returned_to = position(nav_stack)
     for side, dev in devices.items():
         assert nav_stack.exec(side, "tc", "qdisc", "del", "dev", dev, "root").returncode == 0
 
@@ -146,11 +159,11 @@ def test_a_goal_sent_by_hand_is_reached(nav_stack: NavStack) -> None:
     announce = ("exec", "-d", "rover", "ros2", "topic", "pub", "-r", "5", *mode)
     assert nav_stack.compose(*announce).returncode == 0
 
-    x, y = _position(nav_stack)
+    x, y = position(nav_stack)
     goal = x - 8.0, y + 6.0  # 10 m away
     said = _send_goal(nav_stack, "/navigate_to_pose", "NavigateToPose", f"{{pose: {_pose(*goal)}}}")
     assert "Goal finished with status: SUCCEEDED" in said, said[-1500:]
-    assert math.dist(_position(nav_stack), goal) <= CLOSE_M
+    assert math.dist(position(nav_stack), goal) <= CLOSE_M
 
 
 def test_there_is_a_way_back_from_the_far_end_of_the_longest_drive(nav_stack: NavStack) -> None:
