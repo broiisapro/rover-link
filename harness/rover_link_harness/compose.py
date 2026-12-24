@@ -6,10 +6,13 @@ canonical invocation from decision K13::
     docker compose --project-directory <repo> -f <repo>/docker/compose.yaml ...
 
 so the root ``.env`` applies and relative paths resolve against the repo
-root. ``up`` exports ``RL_PROFILE`` and ``RL_RUN_DIR`` for the containers and
-waits for ``/opt/rl/ready.sh`` on both sides; ``down`` is SIGINT-safe and
-always removes the project; ``status`` prints the compose state and the
-impairment qdisc of each side.
+root. Extra compose files are layered after the base file, in the order given,
+on every call, so exec and down act on the same stack that up started.
+
+``up`` exports ``RL_PROFILE`` and ``RL_RUN_DIR`` for the containers and waits
+for ``/opt/rl/ready.sh`` on both sides; ``down`` is SIGINT-safe and always
+removes the project; ``status`` prints the compose state and the impairment
+qdisc of each side.
 
 All subprocess calls go through the injected ``run(argv, env)`` callable, so
 tests exercise the exact command lines with a fake runner.
@@ -27,9 +30,14 @@ from pathlib import Path
 from subprocess import CompletedProcess
 
 SIDES: tuple[str, ...] = ("rover", "base")
-PROFILES: tuple[str, ...] = ("baseline", "tuned")
+PROFILES: tuple[str, ...] = ("baseline", "tuned", "tuned-dual")
+# Overlays a profile cannot run without: tuned-dual needs both radio networks.
+PROFILE_COMPOSE_FILES: dict[str, tuple[str, ...]] = {
+    "tuned-dual": ("docker/compose.dual.yaml",),
+}
 DEFAULT_RUN_DIR = "/runs/dev"
 ROUTER_WAIT_S = 30.0
+CONFIG_FILES_LABEL = "com.docker.compose.project.config_files"
 ROUTER_PORT_RE = re.compile(r":7447\b")
 
 Run = Callable[[Sequence[str], dict[str, str] | None], CompletedProcess]
@@ -68,6 +76,7 @@ class Compose:
         env: dict[str, str] | None = None,
         start: Path | None = None,
         router_timeout_s: float = ROUTER_WAIT_S,
+        compose_files: Sequence[Path | str] = (),
     ) -> None:
         self.run = run
         root = Path(repo_root) if repo_root is not None else find_repo_root(start)
@@ -76,17 +85,34 @@ class Compose:
         self.repo_root = root
         self.env = dict(os.environ if env is None else env)
         self.router_timeout_s = router_timeout_s
+        self.compose_files = [root / file for file in compose_files]
+        for path in self.compose_files:
+            if not path.is_file():
+                raise ComposeError(f"compose file not found: {path}")
+        # Set by up(), so one instance can run stacks on different profiles.
+        self.profile_files: list[Path] = []
+        # Overlays of the stack that is being removed, see down().
+        self.running_files: list[Path] = []
+
+    def files(self) -> list[Path]:
+        """The compose files of this stack, base first, each of them once.
+
+        The profile's own overlay comes before the requested ones, so those
+        can build on it. If it was also requested, the requested order wins.
+        """
+        requested = {path.resolve() for path in self.compose_files}
+        implied = [path for path in self.profile_files if path.resolve() not in requested]
+        unique: dict[Path, Path] = {}
+        base = self.repo_root / "docker" / "compose.yaml"
+        for path in (base, *self.running_files, *implied, *self.compose_files):
+            unique.setdefault(path.resolve(), path)
+        return list(unique.values())
 
     def command(self, *args: str) -> list[str]:
-        return [
-            "docker",
-            "compose",
-            "--project-directory",
-            str(self.repo_root),
-            "-f",
-            str(self.repo_root / "docker" / "compose.yaml"),
-            *args,
-        ]
+        command = ["docker", "compose", "--project-directory", str(self.repo_root)]
+        for path in self.files():
+            command += ["-f", str(path)]
+        return [*command, *args]
 
     def run_compose(
         self,
@@ -146,12 +172,24 @@ class Compose:
                 )
             time.sleep(0.2)
 
-    def up(self, *, profile: str = "tuned", run_dir: str | None = None) -> None:
-        """Start both containers and wait until both sides report ready."""
+    def _profile_overlays(self, profile: str) -> list[Path]:
+        """The overlays a profile cannot run without; an error if one is missing."""
         if profile not in PROFILES:
             raise ComposeError(f"unknown profile: {profile!r}")
+        paths = [self.repo_root / file for file in PROFILE_COMPOSE_FILES.get(profile, ())]
+        for path in paths:
+            if not path.is_file():
+                raise ComposeError(
+                    f"compose file not found: {path} (needed by profile {profile!r})"
+                )
+        return paths
+
+    def up(self, *, profile: str = "tuned", run_dir: str | None = None) -> None:
+        """Start both containers and wait until both sides report ready."""
+        profile_files = self._profile_overlays(profile)
         run_dir = run_dir or self.env.get("RL_RUN_DIR") or DEFAULT_RUN_DIR
         self._require_docker()
+        self.profile_files = profile_files
         self.run_compose(
             "up",
             "-d",
@@ -168,7 +206,68 @@ class Compose:
                 except ComposeError:
                     pass
                 raise ComposeError(f"stack not ready on {side}: {reason}")
-        print(f"STACK UP: profile={profile} run_dir={run_dir}")
+        line = f"STACK UP: profile={profile} run_dir={run_dir}"
+        if self.env.get("RL_PARAMS_OVERRIDE"):
+            line += f" params_override={self.env['RL_PARAMS_OVERRIDE']}"
+        print(line)
+
+    def _recorded_overlays(self) -> list[Path]:
+        """The overlays the running stack was started with, as Compose recorded them.
+
+        Every container carries its own list. They can differ, because Compose
+        keeps a container that a second ``up`` did not change.
+        """
+        result = self.compose_output(
+            "ps", "-a", "--format", f'{{{{.Label "{CONFIG_FILES_LABEL}"}}}}'
+        )
+        if result.returncode != 0:
+            return []
+        # The first file of each stack is the base file.
+        names = dict.fromkeys(
+            name for line in result.stdout.splitlines() for name in line.split(",")[1:]
+        )
+        return [Path(name) for name in names]
+
+    def remove_other_stack(self, profile: str) -> None:
+        """Remove a running stack that has overlays this profile's does not have.
+
+        ``compose up`` would replace its containers and leave its networks. Call
+        it once before the first ``up`` of a command.
+        """
+        overlays = [*self._profile_overlays(profile), *self.compose_files]
+        wanted = {path.resolve() for path in overlays}
+        others = [p for p in self._recorded_overlays() if p.resolve() not in wanted]
+        if others:
+            names = ", ".join(path.name for path in others)
+            print(f"Removing the running stack first; it was started with {names}")
+            self.adopt_running_files()
+            self.down()
+
+    def adopt_running_files(self) -> None:
+        """Layer the running stack's overlays, so that its networks go too.
+
+        ``compose down`` removes orphaned containers but only the networks
+        named in its files. An overlay that cannot be used any more is left
+        out: it must not stop the rest from being removed.
+        """
+        self.running_files = []
+        try:
+            for path in self._recorded_overlays():
+                if not path.is_file():
+                    reason = "not found"
+                else:
+                    self.running_files.append(path)
+                    check = self.compose_output("config", "--quiet")
+                    if check.returncode == 0:
+                        continue
+                    self.running_files.pop()
+                    reason = one_line(check.stderr) or one_line(check.stdout) or "no output"
+                print(
+                    f"WARNING: {path} ignored, its networks may be left behind: {reason}",
+                    file=sys.stderr,
+                )
+        except KeyboardInterrupt:
+            pass
 
     def down(self) -> None:
         """Stop the stack and remove the project, even after an interrupt."""
@@ -190,6 +289,7 @@ class Compose:
                 f"WARNING: compose stop failed, project removed anyway: {stop_error}",
                 file=sys.stderr,
             )
+        self.running_files = []
         print("STACK DOWN")
 
     def status(self) -> int:
@@ -226,16 +326,22 @@ def main(
     repo_root: Path | str | None = None,
     env: dict[str, str] | None = None,
     start: Path | None = None,
+    compose_files: Sequence[Path | str] = (),
     **options: object,
 ) -> int:
-    compose = Compose(run=run, repo_root=repo_root, env=env, start=start)
+    compose = Compose(
+        run=run, repo_root=repo_root, env=env, start=start, compose_files=compose_files
+    )
     if action == "up":
+        profile = str(options.get("profile", "tuned"))
+        compose.remove_other_stack(profile)
         compose.up(
-            profile=str(options.get("profile", "tuned")),
+            profile=profile,
             run_dir=str(options["run_dir"]) if options.get("run_dir") else None,
         )
         return 0
     if action == "down":
+        compose.adopt_running_files()
         compose.down()
         return 0
     if action == "status":
