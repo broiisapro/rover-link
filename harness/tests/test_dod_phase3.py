@@ -43,6 +43,8 @@ def make_clone(folder: Path, bug_test: str = BUG_TEST) -> Path:
         folder,
         {
             "ros_ws/test_mode.py": f"def {bug_test}():\n    pass\n",
+            # Not the one that the step test_ros runs, so it must not count.
+            "tests/integration/test_resume.py": f"def {BUG_TEST}(stack):\n    pass\n",
             "docker/compose.yaml": services,
             "docker/compose.nav.yaml": services,
         },

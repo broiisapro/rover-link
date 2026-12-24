@@ -37,9 +37,10 @@ steps() {
   export RL_NAV_IMAGE="$nav_image"
   step clone "" "exit 0" git clone "$REPO" rover-link
   build_and_test_steps
-  # It ran in test_ros; this makes sure that it is still there.
-  step bug_test "test_ros" "exit 0, finds the test named in the definition of done" \
-    git grep -hE "def $BUG_TEST\(" -- '*.py'
+  # It ran in test_ros; this makes sure that it is still there. A test with the
+  # same name in tests/integration does not run there.
+  step bug_test "test_ros" "exit 0, finds the ROS test named in the definition of done" \
+    git grep -hE "def $BUG_TEST\(" -- 'ros_ws/*.py'
   step image_nav image "exit 0" \
     make image-nav "RL_IMAGE=$IMAGE" "RL_NAV_IMAGE=$nav_image" "COMPOSE_PROJECT_NAME=$PROJECT"
 
