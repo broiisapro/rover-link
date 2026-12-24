@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from test_heartbeat_estop import wait_until_armed
 
 pytestmark = pytest.mark.docker
 
@@ -46,8 +47,7 @@ def _heartbeats(stack) -> list[dict]:
 
 
 def test_copies_arrive_and_count_once(stack) -> None:
-    ready = stack.exec("rover", "/opt/rl/ready.sh")
-    assert ready.returncode == 0, ready.stdout + ready.stderr
+    wait_until_armed(stack)
 
     hz = stack.exec(
         "rover", "timeout", "-k", "3", "12", "ros2", "topic", "hz", "/rl/estop/heartbeat"
