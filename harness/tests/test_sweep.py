@@ -402,6 +402,23 @@ def test_nothing_in_the_containers_names_the_condition(tmp_path):
     ]
 
 
+def test_every_command_of_a_cell_gets_its_run_folder(tmp_path):
+    """Not only `up`: what is started later has to write to the same folder."""
+    factory = ContextFactory(tmp_path)
+    ctx = factory.context()
+    ctx.compose.env["RL_RUN_DIR"] = "/runs/left-over"
+    seen = []
+
+    class Backend(FakeBackend):
+        def apply(self, params):
+            seen.append(ctx.compose.env["RL_RUN_DIR"])
+            return super().apply(params)
+
+    ctx.backend_factory = Backend
+    assert run_cells(ctx, expand_cells(load_matrix(QUICK), reps=1)[:2]) == 2
+    assert seen == ["/runs/test-run/cell001", "/runs/test-run/cell002"]
+
+
 def test_each_cell_gets_a_fresh_backend(tmp_path):
     factory = ContextFactory(tmp_path)
     ctx = factory.context()

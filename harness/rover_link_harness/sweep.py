@@ -816,6 +816,7 @@ def _run_cell(ctx: CellContext, cell: CellSpec, private_dir: Path) -> tuple[bool
         if cell.params_override is not None:
             write_params_file(run_dir_host / PARAMS_FILE, cell.params_override)
             ctx.compose.env[PARAMS_ENV] = f"{run_dir_container}/{PARAMS_FILE}"
+        ctx.compose.env["RL_RUN_DIR"] = run_dir_container
         ctx.compose.up(profile=cell.profile, run_dir=run_dir_container)
         if cell.params_override is not None:
             reported = check_params(ctx.compose, ctx.clock, cell.params_override)
