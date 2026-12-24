@@ -48,6 +48,7 @@ topics:
     pub: rover
     pub_node: rover_video/encoder_node
     sub: [base]
+    wait_ready: false
 
   - name: /rl/video/receiver_report
     type: rover_link_msgs/msg/ReceiverReport

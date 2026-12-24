@@ -64,6 +64,10 @@ def test_trial(variant):
     try:
         stack.up(profile="tuned", run_dir=env["RL_RUN_DIR"])
         backend = NetemBackend(stack.exec_in)
+        deadline = time.monotonic() + 60
+        while sum(r["displayable"] for r in rows(run / "base/video_rx.jsonl")) < 30:
+            assert time.monotonic() < deadline, "no video"
+            time.sleep(1)
         for rate in RATES:
             time.sleep(10)
             assert backend.apply(
@@ -107,8 +111,8 @@ def test_trial(variant):
                 "rep": REP,
                 "rate": rate,
                 "variant": variant,
-                "stall": round(stall[0], 1),
-                "fps": round(stall[2], 1),
+                "stall": round(stall.pct, 1),
+                "fps": round(stall.displayable_fps, 1),
                 "target": round(statistics.mean(targets)) if targets else None,
                 "video_kbps": round(sum(sent) * 8 / 45000),
                 "science": round(science, 2),
