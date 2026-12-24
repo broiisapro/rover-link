@@ -107,6 +107,12 @@ def test_a_cycle_running_when_the_gap_happens_does_not_count() -> None:
     assert _feed(tracker, [2, 3, *range(5, 12)], starts=(2, 6, 10)) == [2, 3, 9, 10, 11]
 
 
+def test_a_running_cycle_does_not_count_when_the_next_one_is_far_off() -> None:
+    """An interval longer than the sweep leaves frames between two cycles."""
+    tracker = _refreshing_tracker()
+    assert _feed(tracker, [2, 3, *range(5, 15)], starts=(2, 10)) == [2, 3, 13, 14]
+
+
 def test_a_second_gap_restarts_the_wait() -> None:
     tracker = _refreshing_tracker()
     # 3 and then 8, inside the cycle that started at 6.
