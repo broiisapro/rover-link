@@ -1,4 +1,4 @@
-"""How the readiness check counts UDP links in a router's log."""
+"""What the readiness check waits for: messages, and UDP links in a router's log."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+import yaml
 
 READY = Path(__file__).resolve().parents[2] / "docker" / "ready.py"
 OLD, NEW, PEER = "b65d8f58", "77aa01cc", "31431f4e"
@@ -76,3 +77,29 @@ def test_only_links_that_are_up_now_count(ready, tmp_path, lines, expected) -> N
 
 def test_no_log_yet_means_no_links(ready, tmp_path) -> None:
     assert ready.udp_links_up(tmp_path / "zenohd.log") == 0
+
+
+FRAMES, SHARDS, STATE = "/rl/video/frames", "/rl/video/shard", "/rl/rover/state"
+
+
+@pytest.mark.parametrize(
+    ("seen", "missing"),
+    [
+        ({FRAMES, STATE}, set()),
+        ({SHARDS, STATE}, set()),  # error correction is on
+        ({STATE}, {FRAMES}),  # no video at all
+        ({SHARDS}, {STATE}),
+        (set(), {FRAMES, STATE}),
+    ],
+)
+def test_video_may_arrive_as_frames_or_as_shards(ready, seen, missing) -> None:
+    assert ready.still_missing({FRAMES, STATE}, seen) == missing
+
+
+def test_the_stand_ins_are_in_the_topic_table(ready) -> None:
+    table = yaml.safe_load((READY.parents[1] / "configs/topics.yaml").read_text(encoding="utf-8"))
+    topics = {topic["name"]: topic for topic in table["topics"]}
+    for name, instead in ready.INSTEAD.items():
+        assert topics[name]["sub"] == topics[instead]["sub"]
+        # Otherwise the check would wait for both, and only one is ever sent.
+        assert topics[instead]["wait_ready"] is False
