@@ -32,10 +32,9 @@ gates:
         value: 0
 
   - id: R3
-    title: the tuned failsafe never engages while the link works
+    title: the failsafe never engages while the link works
     checks:
       - scope: every_row
-        profile: tuned
         column: failsafe_false_trips
         op: "=="
         value: 0

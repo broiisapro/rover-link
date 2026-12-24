@@ -137,15 +137,15 @@ def test_without_a_long_outage_there_is_nothing_to_judge(tmp_path, capsys):
     assert "nothing to judge" in lines["R2"]
 
 
-def test_only_a_tuned_false_trip_fails(tmp_path, capsys):
+@pytest.mark.parametrize("profile", ["baseline", "tuned"])
+def test_a_trip_without_a_reason_fails_for_either_profile(tmp_path, capsys, profile):
     results(tmp_path)
+    ms = {"baseline": 200.0, "tuned": 120.0}[profile]
     trip = [(5.0, 6.5)]
-    write_cell(tmp_path, "t3", CALM, latency_ms=answer(200.0), profile="baseline", failsafe_s=trip)
-    assert outcome(tmp_path, capsys)[0] == 0
-    write_cell(tmp_path, "t3", CALM, latency_ms=answer(120.0), failsafe_s=trip)
+    write_cell(tmp_path, "t3", CALM, latency_ms=answer(ms), profile=profile, failsafe_s=trip)
     code, lines = outcome(tmp_path, capsys)
     assert (code, failed(lines)) == (1, ["R3"])
-    assert "t3 tuned rep01" in lines["R3"]
+    assert f"t3 {profile} rep01" in lines["R3"]
 
 
 @pytest.mark.parametrize("damage", ["player", "readback", "bag", "load"])
