@@ -295,8 +295,8 @@ def _watchable_window(video_rx: list[dict], capped_ns: int, dropped_ns: int) -> 
 
 def _check_watchable(
     video_rx: list[dict], video_tx: list[dict], capped_ns: int, dropped_ns: int
-) -> float:
-    """The capped stream became watchable in time; returns its stall percentage.
+) -> int:
+    """The capped stream became watchable in time; returns the end of that window.
 
     A machine that is too busy to encode or decode 12 frames per second fails
     here without any fault of the link. That cannot be judged away, because the
@@ -322,7 +322,18 @@ def _check_watchable(
             f"dropped below the cap; the receive log ends {(log_end_ns - capped_ns) / 1e9:.1f} s "
             "into the cap and later windows do not count"
         )
-    return _stall_pct(video_rx, end_ns)
+    return end_ns
+
+
+def _settled_end_ns(watchable_end_ns: int) -> int:
+    """End of the window in which the adapted stream is compared with the baseline.
+
+    It starts where the first watchable window ends. That window itself cannot
+    be used: being the first one that is good enough, it nearly always still
+    holds the end of the freeze from the way down, and the comparison would set
+    a stream that is adapting against a baseline that has long settled.
+    """
+    return watchable_end_ns + int(VIDEO_WINDOW_S * 1e9)
 
 
 def _check_baseline_stalls_more(
@@ -438,22 +449,33 @@ def test_abr_closed_loop_under_rate_cap(stack, request):
         )
         dropped_ns = _check_target_drop(bitrate(), first_capped_ns, capped_ns)["t_ns"]
 
-        # Measure what the viewer sees once the stream has recovered on the
-        # new target, and fail if it never does.
+        # The viewer gets a watchable stream again on the new target. The test
+        # fails if that never happens.
         _poll(
             lambda: _watchable_window(video_rx(), capped_ns, dropped_ns),
             CAPPED_FPS_DEADLINE_S + POLL_SLACK_S,
         )
-        tuned_stall_pct = _check_watchable(
+        watchable_end_ns = _check_watchable(
             video_rx(),
             _read_jsonl(stack.run_dir / "rover" / "video_tx.jsonl"),
             capped_ns,
             dropped_ns,
         )
+
+        # Then measure what the viewer sees from there on, still under the cap.
+        # A stream that freezes again logs no frame here; the wait then runs
+        # out and the freeze counts in full.
+        settled_end_ns = _settled_end_ns(watchable_end_ns)
+        _poll(
+            lambda: next((f for f in video_rx() if f["t_recv_ns"] >= settled_end_ns), None),
+            VIDEO_WINDOW_S + POLL_SLACK_S,
+        )
+        tuned_stall_pct = _stall_pct(video_rx(), settled_end_ns)
     finally:
         cap_backend.clear()
 
     first_cleared_ns, cleared_ns = tc.span_ns("del")
+    assert settled_end_ns <= first_cleared_ns, "the cap was removed before the tuned window ended"
     _poll(
         lambda: _first_target(bitrate(), cleared_ns, lambda kbps: kbps > RECOVERY_TARGET_KBPS),
         RECOVERY_DEADLINE_S + POLL_SLACK_S,
