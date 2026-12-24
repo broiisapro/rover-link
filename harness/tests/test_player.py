@@ -1,0 +1,828 @@
+"""Trace player behaviour with a fake tc and a fake clock.
+
+The player is a single file that runs inside a container, so it is loaded by
+path here. ``FakeTc`` follows the parts of iproute2 6.1.0 the player relies
+on: ``change`` keeps an omitted rate but resets an omitted limit, and the JSON
+output uses seconds, bytes per second and fractions. Two tests at the end run
+the real script against stub commands.
+"""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+from rover_link_harness.impair.netem import default_limit
+
+SCRIPT = Path(__file__).resolve().parents[2] / "docker" / "trace_player" / "rl_trace_player.py"
+MS = 1_000_000
+T_ZERO = 1_790_000_000_000_000_000
+GE = {"p": 0.01, "r": 0.1, "h": 0.3, "k": 0.999}
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("rl_trace_player", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+rl_trace_player = _load()
+
+
+def entry(t_ms, delay_ms=50, rate_kbit=1000, **loss):
+    return {"t_ms": t_ms, "delay_ms": delay_ms, "rate_kbit": rate_kbit, **(loss or {"loss_pct": 1})}
+
+
+class FakeClock:
+    """Wall clock that moves only when the player sleeps or a command runs."""
+
+    def __init__(self, now_ns: int) -> None:
+        self.now = now_ns
+        self.sleeps: list[float] = []
+        self.stop_at: int | None = None
+        self.on_stop = None
+
+    def now_ns(self) -> int:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        assert len(self.sleeps) < 200_000, "the player never stopped"
+        self.advance(round(seconds * 1e9))
+
+    def advance(self, ns: int) -> None:
+        self.now += ns
+        if self.stop_at is not None and self.now >= self.stop_at:
+            self.on_stop()
+
+
+def _tc_percent(text: str) -> float:
+    return float(text.removesuffix("%")) / 100
+
+
+def _tc_rate_bytes(text: str) -> int:
+    for suffix, factor in (("kbit", 125), ("kbps", 1000)):
+        if text.endswith(suffix):
+            return int(text.removesuffix(suffix)) * factor
+    raise AssertionError(f"unexpected rate {text}")
+
+
+class FakeTc:
+    """Stands in for tc, ip and getent, keeping one interface's root qdisc."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        self.clock = clock
+        self.calls: list[tuple[int, list[str]]] = []
+        self.options: dict | None = None
+        self.change_cost_ms: list[float] = []
+        self.show_cost_ms = 0.0
+        self.fail_changes: set[int] = set()
+        self.fail_add = False
+        self.on_change = None
+        self.corrupt = None
+        self.changes = 0
+
+    def verbs(self) -> list[str]:
+        return [call[2] if call[1] == "qdisc" else call[0] for _, call in self.calls]
+
+    def commands(self, verb: str) -> list[list[str]]:
+        return [c for _, c in self.calls if c[0] == "tc" and verb in c]
+
+    def __call__(self, argv):
+        argv = list(argv)
+        self.calls.append((self.clock.now, argv))
+        if argv[0] == "getent":
+            assert argv == ["getent", "hosts", "base"]
+            return self._done(argv, "172.24.0.2      base\n")
+        if argv[0] == "ip":
+            assert argv == ["ip", "-o", "route", "get", "172.24.0.2"]
+            return self._done(argv, "172.24.0.2 dev eth1 src 172.24.0.3 uid 0 \n    cache\n")
+        if argv[:2] == ["tc", "-j"]:
+            assert argv == ["tc", "-j", "qdisc", "show", "dev", "eth1"]
+            self.clock.advance(round(self.show_cost_ms * MS))
+            return self._done(argv, self._show())
+        assert argv[:2] == ["tc", "qdisc"] and argv[3:6] == ["dev", "eth1", "root"]
+        return getattr(self, f"_{argv[2]}")(argv)
+
+    def _done(self, argv, stdout="", code=0, stderr=""):
+        return subprocess.CompletedProcess(argv, code, stdout=stdout, stderr=stderr)
+
+    def _del(self, argv):
+        if self.options is None:
+            return self._done(
+                argv, code=2, stderr="Error: Cannot delete qdisc with handle of zero.\n"
+            )
+        self.options = None
+        return self._done(argv)
+
+    def _add(self, argv):
+        if self.fail_add:
+            return self._done(argv, code=2, stderr="RTNETLINK answers: Operation not permitted\n")
+        self.options = {}
+        self._set(argv)
+        return self._done(argv)
+
+    def _change(self, argv):
+        index = self.changes
+        self.changes += 1
+        if index < len(self.change_cost_ms):
+            self.clock.advance(round(self.change_cost_ms[index] * MS))
+        if self.on_change:
+            self.on_change(index)
+        if index in self.fail_changes:
+            return self._done(argv, code=2, stderr="RTNETLINK answers:\n Invalid argument\n")
+        if self.options is None:
+            return self._done(argv, code=2, stderr="RTNETLINK answers: No such file or directory\n")
+        self._set(argv)
+        return self._done(argv)
+
+    def _set(self, argv):
+        assert argv[6] == "netem"
+        words = argv[7:]
+        options = {"limit": 1000, "delay": {"delay": 0, "jitter": 0, "correlation": 0}}
+        if "rate" in self.options:
+            options["rate"] = self.options["rate"]
+        while words:
+            clause = words.pop(0)
+            if clause == "delay":
+                options["delay"]["delay"] = float(words.pop(0).removesuffix("ms")) / 1000
+            elif clause == "rate":
+                options["rate"] = {"rate": _tc_rate_bytes(words.pop(0))}
+            elif clause == "limit":
+                options["limit"] = int(words.pop(0))
+            elif clause == "loss" and words[0] == "gemodel":
+                values = [_tc_percent(word) for word in words[1:5]]
+                words = words[5:]
+                options["loss-gemodel"] = dict(zip(("p", "r", "1-h", "1-k"), values, strict=True))
+            elif clause == "loss":
+                fraction = _tc_percent(words.pop(0))
+                if fraction:
+                    options["loss-random"] = {"loss": fraction, "correlation": 0}
+            else:
+                raise AssertionError(f"unexpected clause {clause}")
+        self.options = options
+
+    def _show(self):
+        if self.options is None:
+            return '[{"kind":"noqueue","handle":"0:","root":true,"refcnt":2,"options":{}}]'
+        shown = json.loads(json.dumps(self.options))
+        if self.corrupt:
+            self.corrupt(shown)
+        return json.dumps([{"kind": "netem", "handle": "8001:", "root": True, "options": shown}])
+
+
+class Rig:
+    """One player wired to the fakes, started ``lead_ms`` before step 0."""
+
+    def __init__(self, tmp_path: Path, entries, *, lead_ms: float = 1000, start=True, **target):
+        schedule = tmp_path / "schedule.jsonl"
+        schedule.write_text("".join(json.dumps(e) + "\n" for e in entries))
+        self.start_file = tmp_path / "start.json"
+        if start:
+            self.start_file.write_text(json.dumps({"t_zero_ns": T_ZERO}))
+        self.clock = FakeClock(T_ZERO - round(lead_ms * MS))
+        self.tc = FakeTc(self.clock)
+        self.log = io.StringIO()
+        self.player = rl_trace_player.Player(
+            rl_trace_player.load_schedule(schedule),
+            start_file=self.start_file,
+            run=self.tc,
+            clock=self.clock,
+            **(target or {"interface": "eth1"}),
+        )
+        self.clock.on_stop = self.player.stop
+        self.stop_after(entries[-1]["t_ms"] + 5000)
+
+    def stop_after(self, t_ms: float) -> None:
+        self.clock.stop_at = T_ZERO + round(t_ms * MS)
+
+    def play(self) -> int:
+        return self.player.run(self.log)
+
+    def lines(self) -> list[dict]:
+        text = self.log.getvalue()
+        assert text.endswith("\n")
+        return [json.loads(line) for line in text.splitlines()]
+
+    @property
+    def steps(self) -> list[dict]:
+        return self.lines()[:-1]
+
+    @property
+    def summary(self) -> dict:
+        last = self.lines()[-1]
+        assert last["summary"] is True
+        return last
+
+
+# --- timing and validity ---------------------------------------------------
+
+
+def test_player_timing(tmp_path):
+    delays = [1.5, 12.0, 0.25, 80.0, 3.0]
+    rig = Rig(tmp_path, [entry(i * 200) for i in range(5)])
+    rig.tc.change_cost_ms = delays
+    rig.tc.show_cost_ms = 7
+    assert rig.play() == 0
+
+    assert [s["late_ms"] for s in rig.steps] == delays
+    assert [s["due_ns"] for s in rig.steps] == [T_ZERO + i * 200 * MS for i in range(5)]
+    assert [s["applied_ns"] - s["due_ns"] for s in rig.steps] == [round(d * MS) for d in delays]
+    assert rig.summary == {
+        "summary": True,
+        "steps_total": 5,
+        "steps_applied": 5,
+        "late_over_50ms": 1,
+        "late_p95_ms": pytest.approx(np.percentile(delays, 95)),
+        "failed": 0,
+        "player_ok": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("steps", "late", "late_ms", "over", "valid"),
+    [
+        (100, 2, 51, 2, True),  # exactly 2 %
+        (100, 3, 51, 3, False),
+        (99, 2, 51, 2, False),  # just above 2 %
+        (10, 10, 50, 0, True),  # exactly 50 ms is not over
+        (10, 1, 50.000001, 1, False),
+    ],
+)
+def test_validity_limits(tmp_path, steps, late, late_ms, over, valid):
+    rig = Rig(tmp_path, [entry(i * 200) for i in range(steps)])
+    rig.tc.change_cost_ms = [late_ms] * late
+    rig.play()
+    assert rig.summary["steps_applied"] == steps
+    assert rig.summary["late_over_50ms"] == over
+    assert rig.summary["player_ok"] is valid
+
+
+@pytest.mark.parametrize("count", [1, 2, 7, 20])
+def test_percentile_matches_numpy(count):
+    values = [float((i * 37) % 23) for i in range(count)]
+    assert rl_trace_player.percentile(values, 95) == pytest.approx(np.percentile(values, 95))
+
+
+def test_sleeps_are_short_and_follow_a_clock_step(tmp_path):
+    rig = Rig(tmp_path, [entry(0), entry(10_000)])
+    sleep = rig.clock.sleep
+
+    def jumping_sleep(seconds):
+        sleep(seconds)
+        if len(rig.clock.sleeps) == 100:
+            rig.clock.advance(4000 * MS)
+
+    rig.clock.sleep = jumping_sleep
+    rig.play()
+    assert max(rig.clock.sleeps) <= 0.05
+    assert [s["late_ms"] for s in rig.steps] == [0, 0]
+
+
+# --- what is sent ----------------------------------------------------------
+
+
+def test_every_step_sends_every_clause(tmp_path):
+    entries = [
+        entry(0, 50, 1000, loss_pct=1.5),
+        entry(100, 20.5, 8000, ge_params=GE),
+        entry(200, 0, 250, loss_pct=0),
+    ]
+    rig = Rig(tmp_path, entries)
+    rig.play()
+    prefix = ["tc", "qdisc", "change", "dev", "eth1", "root", "netem"]
+    assert rig.tc.commands("change") == [
+        [*prefix, *"delay 50ms loss 1.5% rate 1000kbit limit 10".split()],
+        [*prefix, *"delay 20.5ms loss gemodel 1% 10% 70% 0.1% rate 8000kbit limit 67".split()],
+        [*prefix, *"delay 0ms loss 0% rate 250kbit limit 10".split()],
+    ]
+    assert rig.summary["player_ok"] is True
+
+
+def test_rate_unit_is_only_ever_kbit(tmp_path):
+    rig = Rig(tmp_path, [entry(i * 100, rate_kbit=r) for i, r in enumerate((1, 999, 50_000))])
+    rig.play()
+    rates = [c[c.index("rate") + 1] for c in rig.tc.commands("add") + rig.tc.commands("change")]
+    assert rates == ["1kbit", "1kbit", "999kbit", "50000kbit"]
+
+
+def test_ge_is_sent_as_percentages(tmp_path):
+    tiny = {"p": 0.00001, "r": 1, "h": 0, "k": 1}
+    rig = Rig(tmp_path, [entry(0, ge_params=GE), entry(100, ge_params=tiny)])
+    rig.play()
+    sent = [c[c.index("gemodel") + 1 :][:4] for c in rig.tc.commands("change")]
+    assert sent == [["1%", "10%", "70%", "0.1%"], ["0.001%", "100%", "100%", "0%"]]
+
+
+def test_limit_matches_the_harness():
+    rates = [*range(1, 3000, 7), 1200, 1201, 12_000, 12_001, 50_000, 1_000_000]
+    assert [rl_trace_player.queue_limit(r) for r in rates] == [default_limit(r) for r in rates]
+
+
+# --- start and warm-up -----------------------------------------------------
+
+
+def test_warm_up_runs_under_step_zero(tmp_path):
+    rig = Rig(tmp_path, [entry(0, 33), entry(100, 66)], lead_ms=2000)
+    rig.tc.options = {"rate": {"rate": 1}}
+    rig.play()
+
+    assert rig.tc.verbs()[:3] == ["del", "add", "change"]
+    (added_at, add), (changed_at, change) = rig.tc.calls[1:3]
+    assert added_at == T_ZERO - 2000 * MS
+    assert changed_at == T_ZERO
+    assert add[7:] == change[7:]
+    assert "33ms" in add
+    assert [s["step"] for s in rig.steps] == [0, 1]
+
+
+def test_missing_root_qdisc_is_fine(tmp_path):
+    rig = Rig(tmp_path, [entry(0)])
+    assert rig.tc.options is None
+    assert rig.play() == 0
+    assert rig.summary["player_ok"] is True
+
+
+def test_interface_is_looked_up_from_the_peer(tmp_path):
+    rig = Rig(tmp_path, [entry(0)], peer="base")
+    assert rig.play() == 0
+    assert rig.tc.verbs()[:4] == ["getent", "ip", "del", "add"]
+
+
+def test_unknown_peer_stops_before_any_tc_call(tmp_path, capsys):
+    rig = Rig(tmp_path, [entry(0)], peer="base")
+    rig.player._run = lambda argv: subprocess.CompletedProcess(argv, 2, stdout="", stderr="")
+    assert rig.play() == 1
+    assert "base" in capsys.readouterr().err
+    assert rig.tc.calls == []
+    assert rig.summary["player_ok"] is False
+
+
+def test_half_written_start_file_is_read_again(tmp_path):
+    rig = Rig(tmp_path, [entry(0)], lead_ms=2000, start=False)
+    sleep = rig.clock.sleep
+    contents = {4: "", 8: '{"t_zero_ns": 17', 12: json.dumps({"t_zero_ns": T_ZERO})}
+
+    def writing_sleep(seconds):
+        sleep(seconds)
+        text = contents.get(len(rig.clock.sleeps))
+        if text is not None:
+            assert rig.tc.calls == []
+            rig.start_file.write_text(text)
+
+    rig.clock.sleep = writing_sleep
+    rig.play()
+    assert rig.clock.sleeps[:12] == [0.05] * 12
+    assert rig.tc.calls[0][0] == T_ZERO - 1400 * MS
+    assert rig.steps[0]["late_ms"] == 0
+
+
+@pytest.mark.parametrize("content", ["{}", "[]", '{"t_zero_ns": 1.5}', '{"t_zero_ns": true}'])
+def test_wrong_start_file_is_an_error(tmp_path, capsys, content):
+    rig = Rig(tmp_path, [entry(0)], start=False)
+    rig.start_file.write_text(content)
+    assert rig.play() == 1
+    assert "t_zero_ns" in capsys.readouterr().err
+    assert rig.tc.calls == []
+
+
+# --- late steps ------------------------------------------------------------
+
+
+def test_late_steps_are_applied_at_once_and_in_order(tmp_path):
+    rig = Rig(tmp_path, [entry(i * 100, delay_ms=10 + i) for i in range(6)])
+    rig.tc.change_cost_ms = [1, 350, 1, 1]
+    seen = []
+    rig.tc.on_change = lambda index: seen.append((index, len(rig.clock.sleeps)))
+    rig.play()
+
+    assert [s["step"] for s in rig.steps] == list(range(6))
+    assert [s["requested"]["delay_ms"] for s in rig.steps] == [10, 11, 12, 13, 14, 15]
+    assert [s["late_ms"] for s in rig.steps] == [1, 350, 251, 152, 52, 0]
+    slept = dict(seen)
+    assert slept[1] == slept[2] == slept[3] == slept[4] < slept[5]
+
+
+@pytest.mark.parametrize(("change_ms", "read"), [(94, True), (96, False)])
+def test_readback_leaves_room_before_the_next_step(tmp_path, change_ms, read):
+    rig = Rig(tmp_path, [entry(0), entry(100)])
+    rig.tc.change_cost_ms = [change_ms]
+    rig.tc.show_cost_ms = 3
+    rig.play()
+    assert (rig.steps[0]["applied"] is not None) is read
+    assert rig.steps[1]["late_ms"] == 0
+
+
+def test_readback_is_skipped_when_the_next_step_is_due(tmp_path):
+    rig = Rig(tmp_path, [entry(i * 100) for i in range(4)])
+    rig.tc.change_cost_ms = [1, 120, 1, 1]
+    rig.tc.show_cost_ms = 30
+    rig.play()
+    skipped = rig.steps[1]
+    assert (skipped["applied"], skipped["ok"], skipped["error"]) == (None, True, None)
+    assert [s["applied"] is None for s in rig.steps] == [False, True, False, False]
+    assert [s["late_ms"] for s in rig.steps] == [1, 120, 21, 1]
+    assert rig.summary["failed"] == 0
+
+
+# --- stopping --------------------------------------------------------------
+
+
+def test_stop_while_waiting_for_the_start_file(tmp_path):
+    rig = Rig(tmp_path, [entry(0)], lead_ms=1000, start=False)
+    rig.stop_after(-700)
+    assert rig.play() == 0
+    assert rig.tc.calls == []
+    assert rig.lines() == [
+        {
+            "summary": True,
+            "steps_total": 1,
+            "steps_applied": 0,
+            "late_over_50ms": 0,
+            "late_p95_ms": None,
+            "failed": 0,
+            "player_ok": False,
+        }
+    ]
+
+
+def test_stop_in_the_middle_does_not_count_later_steps(tmp_path):
+    rig = Rig(tmp_path, [entry(0), entry(1000), entry(9000)])
+    rig.stop_after(1500)
+    assert rig.play() == 0
+    assert [s["step"] for s in rig.steps] == [0, 1]
+    assert (rig.summary["steps_total"], rig.summary["steps_applied"]) == (3, 2)
+    assert rig.summary["player_ok"] is True
+    assert rig.tc.verbs()[-1] == "del"
+    assert rig.tc.options is None
+    assert rig.clock.now <= T_ZERO + 1550 * MS
+
+
+def test_stop_during_a_change_still_logs_that_step(tmp_path):
+    rig = Rig(tmp_path, [entry(0), entry(100), entry(200)])
+    rig.tc.on_change = lambda index: index == 1 and rig.player.stop()
+    assert rig.play() == 0
+    assert [s["step"] for s in rig.steps] == [0, 1]
+    assert rig.steps[1]["ok"] is True
+
+
+def test_last_step_is_held_until_stopped(tmp_path):
+    rig = Rig(tmp_path, [entry(0), entry(100)])
+    rig.stop_after(60_000)
+    assert rig.play() == 0
+    removed_at, last = rig.tc.calls[-1]
+    assert last == ["tc", "qdisc", "del", "dev", "eth1", "root"]
+    assert T_ZERO + 60_000 * MS <= removed_at <= T_ZERO + 60_050 * MS
+
+
+def test_qdisc_is_removed_when_the_log_cannot_be_written(tmp_path):
+    rig = Rig(tmp_path, [entry(0)])
+
+    def full(_text):
+        raise OSError("No space left on device")
+
+    rig.log.write = full
+    with pytest.raises(OSError, match="No space"):
+        rig.play()
+    assert rig.tc.verbs()[-1] == "del"
+    assert rig.tc.options is None
+
+
+# --- log contents ----------------------------------------------------------
+
+
+def test_log_uses_schedule_units(tmp_path):
+    rig = Rig(tmp_path, [entry(0, 50, 1000, loss_pct=2.5), entry(100, 20.5, 8000, ge_params=GE)])
+    rig.play()
+    first, second = rig.steps
+    assert list(first) == [
+        "step",
+        "t_ms",
+        "due_ns",
+        "applied_ns",
+        "late_ms",
+        "requested",
+        "applied",
+        "ok",
+        "error",
+    ]
+    assert first["requested"] == {
+        "delay_ms": 50,
+        "rate_kbit": 1000,
+        "loss_pct": 2.5,
+        "limit_pkts": 10,
+    }
+    assert first["applied"] == first["requested"]
+    assert second["requested"] == {
+        "delay_ms": 20.5,
+        "rate_kbit": 8000,
+        "ge_params": GE,
+        "limit_pkts": 67,
+    }
+    assert second["applied"] == second["requested"]
+    assert (second["t_ms"], second["ok"], second["error"]) == (100, True, None)
+
+
+def test_every_line_is_flushed(tmp_path):
+    rig = Rig(tmp_path, [entry(0), entry(100)])
+    pending = []
+    write = rig.log.write
+    rig.log.write = lambda text: (pending.append(text), write(text))[1]
+    rig.log.flush = pending.clear
+    rig.tc.on_change = lambda _index: pending and pytest.fail("unflushed log line")
+    rig.play()
+    assert pending == []
+
+
+@pytest.mark.parametrize(
+    ("loss", "corrupt", "ok"),
+    [
+        ({"loss_pct": 5}, lambda o: o["delay"].update(delay=0.0505), True),
+        ({"loss_pct": 5}, lambda o: o["delay"].update(delay=0.0507), False),
+        ({"loss_pct": 5}, lambda o: o["loss-random"].update(loss=0.0509), True),
+        ({"loss_pct": 5}, lambda o: o["loss-random"].update(loss=0.0512), False),
+        ({"loss_pct": 5}, lambda o: o.pop("loss-random"), False),
+        ({"loss_pct": 5}, lambda o: o.update(rate={"rate": 125_001}), False),
+        ({"loss_pct": 5}, lambda o: o.pop("rate"), False),
+        ({"loss_pct": 5}, lambda o: o.update(limit=1000), False),
+        ({"ge_params": GE}, lambda o: o["loss-gemodel"].update(p=0.0109), True),
+        ({"ge_params": GE}, lambda o: o["loss-gemodel"].update(p=0.0112), False),
+        ({"ge_params": GE}, lambda o: o["loss-gemodel"].update({"1-h": 0.3}), False),
+        ({"ge_params": GE}, lambda o: o["loss-gemodel"].update({"1-k": 0.999}), False),
+        ({"ge_params": GE}, lambda o: o.pop("loss-gemodel"), False),
+    ],
+)
+def test_readback_tolerances(tmp_path, loss, corrupt, ok):
+    rig = Rig(tmp_path, [entry(0, **loss)])
+    rig.tc.corrupt = corrupt
+    rig.play()
+    step = rig.steps[0]
+    assert step["ok"] is ok
+    assert step["applied"] is not None
+    assert (step["error"] is None) is ok
+    assert rig.summary["failed"] == (0 if ok else 1)
+    assert rig.summary["player_ok"] is ok
+
+
+# --- failing tc ------------------------------------------------------------
+
+
+def test_failing_tc_is_logged_and_the_player_carries_on(tmp_path):
+    rig = Rig(tmp_path, [entry(i * 100) for i in range(4)])
+    rig.tc.fail_changes = {1}
+    assert rig.play() == 0
+    assert [s["ok"] for s in rig.steps] == [True, False, True, True]
+    assert rig.steps[1]["applied"] is None
+    assert "RTNETLINK answers: Invalid argument" in rig.steps[1]["error"]
+    assert (rig.summary["steps_applied"], rig.summary["failed"]) == (3, 1)
+    assert rig.summary["player_ok"] is False
+
+
+def test_unreadable_readback_is_a_failure(tmp_path):
+    rig = Rig(tmp_path, [entry(0), entry(100)])
+    rig.tc._show = lambda: "not json"
+    assert rig.play() == 0
+    assert [(s["ok"], s["applied"]) for s in rig.steps] == [(False, None)] * 2
+    assert "readback" in rig.steps[0]["error"]
+
+
+def test_failed_warm_up_marks_step_zero_failed(tmp_path):
+    rig = Rig(tmp_path, [entry(0), entry(100)])
+    rig.tc.fail_add = True
+    rig.tc.options = None
+    assert rig.play() == 0
+    assert "Operation not permitted" in rig.steps[0]["error"]
+    assert len(rig.steps) == 2
+    assert rig.summary["steps_applied"] == 0
+    assert rig.summary["player_ok"] is False
+    assert rig.tc.verbs().count("del") == 1  # nothing was added, so nothing is removed at the end
+
+
+def test_missing_command_is_a_failed_call_not_a_crash():
+    result = rl_trace_player.run_command(["rl-no-such-command"])
+    assert result.returncode != 0
+    assert "rl-no-such-command" in result.stderr
+
+
+# --- bad input -------------------------------------------------------------
+
+
+@pytest.fixture
+def restore_signals():
+    saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+    yield
+    for number, handler in saved.items():
+        signal.signal(number, handler)
+
+
+def _without(key):
+    return {k: v for k, v in entry(0).items() if k != key}
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        [],
+        ["not json"],
+        ["[]"],
+        [_without("t_ms")],
+        [_without("delay_ms")],
+        [_without("rate_kbit")],
+        [_without("loss_pct")],
+        [{**entry(0), "ge_params": GE}],
+        [{**entry(0), "jitter_ms": 3}],
+        [entry(5)],
+        [entry(0), entry(0)],
+        [entry(0), entry(200), entry(100)],
+        [entry(0.0)],
+        [entry(True)],
+        [entry(0, delay_ms=-1)],
+        [entry(0, delay_ms="5")],
+        ['{"t_ms": 0, "delay_ms": NaN, "rate_kbit": 5, "loss_pct": 0}'],
+        ['{"t_ms": 0, "delay_ms": 1e999, "rate_kbit": 5, "loss_pct": 0}'],
+        [entry(0, rate_kbit=0)],
+        [entry(0, rate_kbit=1.5)],
+        [entry(0, rate_kbit=10**400)],
+        [entry(0, delay_ms=10**400)],
+        ['{"t_ms": ' + "1" * 5000 + "}"],
+        [entry(0, rate_kbit=True)],
+        [entry(0, loss_pct=100.1)],
+        [entry(0, loss_pct=-0.1)],
+        [entry(0, loss_pct=None)],
+        [entry(0, ge_params={"p": 0.1, "r": 0.1, "h": 0.1})],
+        [entry(0, ge_params={**GE, "x": 0.1})],
+        [entry(0, ge_params={**GE, "p": 1.1})],
+        [entry(0, ge_params=[0.1, 0.1, 0.1, 0.1])],
+        [entry(0), entry(100, rate_kbit=-5)],
+    ],
+)
+def test_bad_schedule_is_rejected_before_any_command(tmp_path, capsys, restore_signals, lines):
+    schedule = tmp_path / "schedule.jsonl"
+    texts = [line if isinstance(line, str) else json.dumps(line) for line in lines]
+    schedule.write_text("".join(text + "\n" for text in texts))
+    log = tmp_path / "player_log.jsonl"
+    clock = FakeClock(T_ZERO)
+    tc = FakeTc(clock)
+    argv = [str(schedule), "--start-file", str(tmp_path / "start.json"), "--log", str(log)]
+    code = rl_trace_player.main([*argv, "--interface", "eth1"], run=tc, clock=clock)
+
+    assert code != 0
+    assert tc.calls == []
+    assert not log.exists()
+    error = capsys.readouterr().err
+    assert len(error.splitlines()) == 1
+    assert str(schedule) in error
+    if lines:
+        assert f"line {len(lines)}" in error
+
+
+def test_missing_schedule_is_one_clear_line(tmp_path, capsys, restore_signals):
+    argv = [str(tmp_path / "none.jsonl"), "--start-file", "s", "--log", "l", "--peer", "base"]
+    assert rl_trace_player.main(argv, run=pytest.fail, clock=FakeClock(0)) != 0
+    assert len(capsys.readouterr().err.splitlines()) == 1
+
+
+# --- the script itself -----------------------------------------------------
+
+
+def test_imports_only_the_standard_library():
+    names = set()
+    for node in ast.walk(ast.parse(SCRIPT.read_text())):
+        if isinstance(node, ast.Import):
+            names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0
+            names.add(node.module.split(".")[0])
+    assert names
+    assert names <= sys.stdlib_module_names
+
+
+def test_help():
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--help"], capture_output=True, text=True, timeout=20
+    )
+    assert result.returncode == 0
+    for word in ("SCHEDULE", "--start-file", "--log", "--peer", "--interface"):
+        assert word in result.stdout
+
+
+SHOWN = [
+    {
+        "kind": "netem",
+        "root": True,
+        "options": {
+            "limit": 10,
+            "delay": {"delay": 0.05, "jitter": 0, "correlation": 0},
+            "loss-random": {"loss": 0.01, "correlation": 0},
+            "rate": {"rate": 125_000},
+        },
+    }
+]
+
+
+class RealRun:
+    """The real script with stub tc, ip and getent first on PATH."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.calls_file = tmp_path / "calls"
+        self.calls_file.touch()
+        (tmp_path / "shown.json").write_text(json.dumps(SHOWN))
+        stubs = tmp_path / "bin"
+        stubs.mkdir()
+        scripts = {
+            "tc": 'case "$*" in\n'
+            f'  "-j "*) cat "{tmp_path}/shown.json" ;;\n'
+            f'  *" change "*) sleep 0.3; echo "changed" >> "{self.calls_file}" ;;\n'
+            "esac\n",
+            "ip": 'echo "172.24.0.2 dev eth7 src 172.24.0.3 uid 0"\n',
+            "getent": 'echo "172.24.0.2      base"\n',
+        }
+        for name, body in scripts.items():
+            stub = stubs / name
+            record = f'echo "{name} $*" >> "{self.calls_file}"\n'
+            stub.write_text(f"#!/bin/sh\n{record}{body}")
+            stub.chmod(0o755)
+        self.schedule = tmp_path / "schedule.jsonl"
+        self.schedule.write_text(json.dumps(entry(0)) + "\n" + json.dumps(entry(60_000)) + "\n")
+        self.start_file = tmp_path / "start.json"
+        self.log = tmp_path / "player_log.jsonl"
+        options = ["--start-file", self.start_file, "--log", self.log, "--peer", "base"]
+        self.process = subprocess.Popen(
+            [sys.executable, str(SCRIPT), str(self.schedule), *map(str, options)],
+            env={**os.environ, "PATH": f"{stubs}:/usr/bin:/bin"},
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+
+    def calls(self) -> list[str]:
+        return self.calls_file.read_text().splitlines()
+
+    def wait_until(self, condition) -> None:
+        deadline = time.monotonic() + 20
+        while not condition():
+            assert self.process.poll() is None, self.process.stderr.read()
+            assert time.monotonic() < deadline, self.calls()
+            time.sleep(0.01)
+
+    def finish(self) -> list[dict]:
+        _, stderr = self.process.communicate(timeout=20)
+        assert (self.process.returncode, stderr) == (0, "")
+        text = self.log.read_text()
+        assert text.endswith("\n")
+        return [json.loads(line) for line in text.splitlines()]
+
+
+@pytest.fixture
+def real_run(tmp_path):
+    run = RealRun(tmp_path)
+    yield run
+    if run.process.poll() is None:
+        run.process.kill()
+        run.process.wait()
+    run.process.stderr.close()
+
+
+def test_sigterm_while_waiting_for_the_start_file(real_run):
+    real_run.wait_until(real_run.log.exists)
+    real_run.process.send_signal(signal.SIGTERM)
+    lines = real_run.finish()
+    assert [line["steps_applied"] for line in lines] == [0]
+    assert real_run.calls() == []
+
+
+def test_interrupt_during_a_running_tc_call(real_run):
+    """Ctrl-C reaches the whole process group, and tc must still finish."""
+    temporary = real_run.start_file.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"t_zero_ns": time.time_ns() + 200 * MS}))
+    temporary.rename(real_run.start_file)
+    real_run.wait_until(lambda: any(" change " in call for call in real_run.calls()))
+    os.killpg(real_run.process.pid, signal.SIGINT)
+    step, summary = real_run.finish()
+
+    assert (step["step"], step["ok"], step["error"]) == (0, True, None)
+    assert step["late_ms"] >= 300
+    assert (summary["steps_total"], summary["steps_applied"]) == (2, 1)
+    clauses = "dev eth7 root netem delay 50ms loss 1% rate 1000kbit limit 10"
+    assert real_run.calls() == [
+        "getent hosts base",
+        "ip -o route get 172.24.0.2",
+        "tc qdisc del dev eth7 root",
+        f"tc qdisc add {clauses}",
+        f"tc qdisc change {clauses}",
+        "changed",
+        "tc -j qdisc show dev eth7",
+        "tc qdisc del dev eth7 root",
+    ]
