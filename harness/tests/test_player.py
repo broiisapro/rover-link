@@ -245,6 +245,7 @@ def test_player_timing(tmp_path):
         "steps_total": 5,
         "steps_applied": 5,
         "late_over_50ms": 1,
+        "overdue": 0,
         "late_p95_ms": pytest.approx(np.percentile(delays, 95)),
         "failed": 0,
         "player_ok": False,
@@ -309,6 +310,13 @@ def test_every_step_sends_every_clause(tmp_path):
         [*prefix, *"delay 0ms loss 0% rate 250kbit limit 10".split()],
     ]
     assert rig.summary["player_ok"] is True
+
+
+def test_an_outage_is_sent_as_total_loss(tmp_path):
+    rig = Rig(tmp_path, [entry(0, loss_pct=100), entry(100, loss_pct=99.9)])
+    rig.play()
+    sent = [c[c.index("loss") + 1] for c in rig.tc.commands("add") + rig.tc.commands("change")]
+    assert sent == ["100%", "100%", "99.9%"]
 
 
 def test_rate_unit_is_only_ever_kbit(tmp_path):
@@ -451,6 +459,7 @@ def test_stop_while_waiting_for_the_start_file(tmp_path):
             "steps_total": 1,
             "steps_applied": 0,
             "late_over_50ms": 0,
+            "overdue": 0,
             "late_p95_ms": None,
             "failed": 0,
             "player_ok": False,
@@ -468,6 +477,35 @@ def test_stop_in_the_middle_does_not_count_later_steps(tmp_path):
     assert rig.tc.verbs()[-1] == "del"
     assert rig.tc.options is None
     assert rig.clock.now <= T_ZERO + 1550 * MS
+
+
+def test_steps_overdue_at_the_stop_count_as_late(tmp_path):
+    """A player that was behind must not look punctual because it was stopped."""
+    rig = Rig(tmp_path, [entry(i * 100) for i in range(200)])
+    rig.tc.change_cost_ms = [0] * 100 + [4960]
+    rig.tc.on_change = lambda index: index == 100 and rig.player.stop()
+    rig.play()
+    # At 14.96 s, steps 101 to 149 are due; all of them by more than 50 ms.
+    assert (rig.summary["steps_applied"], rig.summary["overdue"]) == (101, 49)
+    assert rig.summary["late_over_50ms"] == 50
+    assert rig.summary["player_ok"] is False
+
+
+def test_a_step_that_just_came_due_at_the_stop_is_not_late(tmp_path):
+    rig = Rig(tmp_path, [entry(0), entry(100), entry(200)])
+    rig.tc.change_cost_ms = [0, 150]
+    rig.tc.on_change = lambda index: index == 1 and rig.player.stop()
+    rig.play()
+    assert rig.summary["overdue"] == 0
+
+
+def test_the_late_share_is_of_the_steps_that_came_due(tmp_path):
+    rig = Rig(tmp_path, [entry(i * 200) for i in range(400)])
+    rig.tc.change_cost_ms = [51] * 3
+    rig.stop_after(100 * 200 - 100)
+    rig.play()
+    assert (rig.summary["steps_applied"], rig.summary["late_over_50ms"]) == (100, 3)
+    assert rig.summary["player_ok"] is False
 
 
 def test_stop_during_a_change_still_logs_that_step(tmp_path):
@@ -535,6 +573,14 @@ def test_log_uses_schedule_units(tmp_path):
     assert (second["t_ms"], second["ok"], second["error"]) == (100, True, None)
 
 
+def test_applied_is_what_tc_says_not_what_was_asked(tmp_path):
+    rig = Rig(tmp_path, [entry(0, 50)])
+    rig.tc.corrupt = lambda options: options["delay"].update(delay=0.0503)
+    rig.play()
+    step = rig.steps[0]
+    assert (step["requested"]["delay_ms"], step["applied"]["delay_ms"]) == (50, 50.3)
+
+
 def test_every_line_is_flushed(tmp_path):
     rig = Rig(tmp_path, [entry(0), entry(100)])
     pending = []
@@ -582,7 +628,7 @@ def test_readback_tolerances(tmp_path, loss, corrupt, ok):
 def test_failing_tc_is_logged_and_the_player_carries_on(tmp_path):
     rig = Rig(tmp_path, [entry(i * 100) for i in range(4)])
     rig.tc.fail_changes = {1}
-    assert rig.play() == 0
+    assert rig.play() == 1
     assert [s["ok"] for s in rig.steps] == [True, False, True, True]
     assert rig.steps[1]["applied"] is None
     assert "RTNETLINK answers: Invalid argument" in rig.steps[1]["error"]
@@ -593,7 +639,7 @@ def test_failing_tc_is_logged_and_the_player_carries_on(tmp_path):
 def test_unreadable_readback_is_a_failure(tmp_path):
     rig = Rig(tmp_path, [entry(0), entry(100)])
     rig.tc._show = lambda: "not json"
-    assert rig.play() == 0
+    assert rig.play() == 1
     assert [(s["ok"], s["applied"]) for s in rig.steps] == [(False, None)] * 2
     assert "readback" in rig.steps[0]["error"]
 
@@ -602,12 +648,53 @@ def test_failed_warm_up_marks_step_zero_failed(tmp_path):
     rig = Rig(tmp_path, [entry(0), entry(100)])
     rig.tc.fail_add = True
     rig.tc.options = None
-    assert rig.play() == 0
+    assert rig.play() == 1
     assert "Operation not permitted" in rig.steps[0]["error"]
     assert len(rig.steps) == 2
     assert rig.summary["steps_applied"] == 0
     assert rig.summary["player_ok"] is False
-    assert rig.tc.verbs().count("del") == 1  # nothing was added, so nothing is removed at the end
+
+
+def test_a_qdisc_whose_add_timed_out_is_removed(tmp_path):
+    """tc can be cut off after the kernel has done what it asked for."""
+    rig = Rig(tmp_path, [entry(0)])
+    add = rig.tc._add
+    rig.tc._add = lambda argv: subprocess.CompletedProcess(add(argv).args, 124, "", "no answer")
+    assert rig.play() == 1
+    assert "no answer" in rig.steps[0]["error"]
+    assert rig.tc.options is None
+
+
+def test_a_qdisc_left_behind_is_a_failure(tmp_path, capsys):
+    rig = Rig(tmp_path, [entry(0)])
+
+    def refuse(argv):
+        rig.tc._del = lambda argv: subprocess.CompletedProcess(argv, 2, "", "Device is busy")
+        return FakeTc._del(rig.tc, argv)
+
+    rig.tc._del = refuse
+    assert rig.play() == 1
+    assert "qdisc not removed: Device is busy" in capsys.readouterr().err
+
+
+def test_failing_readback_command_is_a_failure(tmp_path):
+    """Even when it printed something that looks right."""
+    rig = Rig(tmp_path, [entry(0)])
+    done = rig.tc._done
+
+    def failing(argv, stdout="", code=0, stderr=""):
+        return done(argv, stdout, 1 if argv[1] == "-j" else code, stderr)
+
+    rig.tc._done = failing
+    assert rig.play() == 1
+    assert (rig.steps[0]["ok"], rig.steps[0]["applied"]) == (False, None)
+
+
+def test_a_command_that_hangs_is_a_failed_call(monkeypatch):
+    monkeypatch.setattr(rl_trace_player, "COMMAND_TIMEOUT_S", 0.2)
+    result = rl_trace_player.run_command(["sleep", "20"])
+    assert result.returncode != 0
+    assert "no answer in 0.2 s" in result.stderr
 
 
 def test_missing_command_is_a_failed_call_not_a_crash():
@@ -686,6 +773,23 @@ def test_bad_schedule_is_rejected_before_any_command(tmp_path, capsys, restore_s
     assert str(schedule) in error
     if lines:
         assert f"line {len(lines)}" in error
+
+
+def test_a_stop_while_the_schedule_loads_is_not_lost(tmp_path, monkeypatch, restore_signals):
+    schedule = tmp_path / "schedule.jsonl"
+    schedule.write_text(json.dumps(entry(0)) + "\n")
+    load = rl_trace_player.load_schedule
+
+    def interrupted(path):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return load(path)
+
+    monkeypatch.setattr(rl_trace_player, "load_schedule", interrupted)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # what process 1 in a container has
+    clock = FakeClock(T_ZERO)
+    argv = [str(schedule), "--start-file", str(tmp_path / "never"), "--log", str(tmp_path / "log")]
+    assert rl_trace_player.main([*argv, "--interface", "eth1"], run=pytest.fail, clock=clock) == 0
+    assert clock.sleeps == []
 
 
 def test_missing_schedule_is_one_clear_line(tmp_path, capsys, restore_signals):
