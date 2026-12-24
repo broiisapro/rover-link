@@ -239,8 +239,14 @@ record() { # record <result> <note>
 
 write_summary() { # write_summary <headline>
   local name _
+  while IFS='|' read -r name _; do
+    notes_on "$name"
+  done <<<"$ROWS" >"$WORK/state/notes"
   {
     printf '# Quiet session: %s\n\n' "$1"
+    if [ -s "$WORK/state/notes" ]; then
+      printf '**Not everything is fine: see the list at the end.**\n\n'
+    fi
     printf 'Commit %s, image %s, %s.\n' "$COMMIT" "$IMAGE_ID" "$DOCKER_LINE"
     printf 'The load is the 1-minute average. Every attempt has its own line.\n\n'
     echo '| Block | Attempt | Result | Cells | Contended | Load before | Peak | After | Minutes | Gates |'
@@ -259,9 +265,6 @@ write_summary() { # write_summary <headline>
       printf '\nDocker changed during the session:\n\n'
       sed 's/^/- /' "$OUT/logs/docker-changed"
     fi
-    while IFS='|' read -r name _; do
-      notes_on "$name"
-    done <<<"$ROWS" >"$WORK/state/notes"
     if [ -s "$WORK/state/notes" ]; then
       printf '\n## Look at these\n\n'
       cat "$WORK/state/notes"
@@ -280,7 +283,7 @@ notes_on() { # notes_on <block>: everything about its last attempt that needs a 
   if [ "$result" != ok ] || [ "$note" != - ]; then
     printf -- '- %s: %s: %s\n' "$1" "$result" "$note"
   fi
-  sed -n 's/^ERROR: /  - /p' "$OUT/logs/$1.$attempt.log" 2>/dev/null
+  sed -n 's/^ERROR: cell /  - cell /p' "$OUT/logs/$1.$attempt.log" 2>/dev/null
   case "$contended" in
     - | 0) ;;
     *) printf -- '- %s: contended cells: %s (load above 8 while they ran), their numbers do not count\n' "$1" "$contended" ;;
