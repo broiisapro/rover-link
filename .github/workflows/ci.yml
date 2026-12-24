@@ -188,13 +188,25 @@ jobs:
         run: |
           set -o pipefail
           uv run rover-link bypass-check --out results/ci_smoke/bypass.json
-          for condition in c00_clean_d50 c03_l20_d100_r2000 c04_l5_d100_r800; do
+          # Video on the capped link varies most between runs, so it is always
+          # measured three times and the gate takes the median.
+          for cell in c00_clean_d50:1 c03_l20_d100_r2000:1 \
+              c04_l5_d100_r800:1 c04_l5_d100_r800:2 c04_l5_d100_r800:3; do
             uv run rover-link run-condition configs/sweeps/quick.yaml \
-              --condition "$condition" --profile tuned --out results/ci_smoke
+              --condition "${cell%:*}" --rep "${cell#*:}" --profile tuned --out results/ci_smoke
           done
           uv run rover-link analyze results/ci_smoke
           uv run rover-link gate results/ci_smoke --gates configs/gates/ci_smoke.yaml \
             | tee gate.txt
+      - name: keep the measurements of a failed gate
+        if: failure() && steps.gate.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-measurements
+          path: |
+            results/ci_smoke
+            runs/quick-*/**/*.jsonl
+          if-no-files-found: ignore
       # Written last, so that it says what happened and not what was planned.
       - name: summary
         if: always() && needs.changes.outputs.stack == 'true'
@@ -211,7 +223,7 @@ jobs:
             echo "|---|---|"
             echo "| All integration tests | $ALL_TESTS |"
             echo "| Only the tests that do not need netem | $SOME_TESTS |"
-            echo "| Bypass check, three measured cells and their gates | $GATE |"
+            echo "| Bypass check, the measured cells and their gates | $GATE |"
             if [ -f gate.txt ]; then
               echo
               echo '```'
