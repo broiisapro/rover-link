@@ -10,11 +10,12 @@ When the link stays down, the simulated rover drives itself back to the last pla
 
 ```mermaid
 stateDiagram-v2
-    [*] --> TELEOP
+    [*] --> TELEOP: first start
+    [*] --> AUTONOMY_HOLD: started again
     TELEOP --> LINK_DEGRADED: failsafe trips, or no answer from the base for 2.5 s
     LINK_DEGRADED --> TELEOP: link healthy again
-    LINK_DEGRADED --> AUTONOMY_RETURN: no answer either after 2 s
-    LINK_DEGRADED --> AUTONOMY_HOLD: the same, but no breadcrumb or operator stop
+    LINK_DEGRADED --> AUTONOMY_RETURN: no heartbeats and no answers after 2 s
+    LINK_DEGRADED --> AUTONOMY_HOLD: no answers after 2 s, but heartbeats, no breadcrumb or an operator stop
     AUTONOMY_RETURN --> AUTONOMY_HOLD: arrived, return failed, or operator stop
     AUTONOMY_RETURN --> TELEOP: operator resumes
     AUTONOMY_HOLD --> TELEOP: operator resumes
@@ -23,7 +24,9 @@ stateDiagram-v2
 - **Healthy** means that both directions work: the failsafe is not tripped, so heartbeats arrive, and the base has answered a probe within the last second. A link that has failed only on the way back counts as lost, because the operator then sees nothing.
 - **Two seconds without heartbeats are not enough to leave the operator.** The base must also have stopped answering probes. If only heartbeats are missing, the failsafe holds the rover in `LINK_DEGRADED` and it doesn't drive back.
 - **A link that never worked is not a blackout.** Until it was healthy once since the mode manager started, the rover stays in `TELEOP`. The failsafe holds it only if no heartbeats arrive. If just the way back to the base is broken, the operator can drive without seeing anything.
-- **Resuming** counts only if it was sent after the link came back and arrives when the link has been healthy for 2 s. A refused resume is forgotten, and one that took more than 4 s to arrive is refused. Otherwise control would change hands at a moment the operator didn't choose.
+- **If only the way back fails, the rover holds where it is.** Heartbeats still arrive, so the operator can stop it. A dead `link_monitor` looks the same, and driving away on a good link would be wrong. Should the heartbeats fail later too, the rover stays where it is and doesn't return any more.
+- **A mode manager that is started again holds** until the operator resumes, whatever the link does. It doesn't know what happened before. It notices by a file in the container's temporary folder.
+- **Resuming** counts only if it was sent after the link came back and arrives when the link has been healthy for 2 s. A refused resume is forgotten, and one that took more than 4 s to arrive, or is stamped in the future, is refused. Otherwise control would change hands at a moment the operator didn't choose.
 - `blackout_ms` and `healthy_ms` in `rover_autonomy/config/params.yaml` set the two waits of 2 s.
 
 ## Which command moves the rover
@@ -37,7 +40,7 @@ stateDiagram-v2
 | `AUTONOMY_RETURN` | Nav2 through `/cmd_vel_nav`, with or without a link |
 | `LINK_DEGRADED`, `AUTONOMY_HOLD`, anything unknown | nobody |
 
-- The operator's e-stop beats every mode, and only the operator lifts it. **But it has to reach the rover, and it travels only over the radio.** In a total blackout, which is when Nav2 drives, the operator cannot stop the return.
+- The operator's e-stop beats every mode, and only the operator lifts it. It also ends a return: lifting it doesn't send the rover off again. **But it has to reach the rover, and it travels only over the radio.** In a total blackout, which is when Nav2 drives, the operator cannot stop the return.
 - **If the mode manager dies**, the last mode counts. After `TELEOP` the operator goes on driving, without the protection of this epic. After any other mode nobody can drive, even with the link back, until it is started again. Nothing restarts it by itself, and `resume_node` then only says that the rover announces no mode.
 - Everything runs out: an operator command after 500 ms, Nav2's after 300 ms, an announced mode other than `TELEOP` after 3 s. An age that is negative, because the clock was set back, counts as too old.
 - **Old commands.** When control goes back to the operator, the simulator forgets every earlier command and accepts only commands sent after that moment. So a queue that built up during the blackout can't move the rover.
@@ -54,7 +57,7 @@ These two numbers notice a dead link too late: a lost probe is counted about 2 s
 
 - **No map file.** The world is empty, so the map is Nav2's global costmap: 800 m square around the start. Nav2 can't plan outside it. The longest scripted drive goes 300 m out.
 - **A raised limit.** Nav2 gives its own planner 20 ms to acknowledge a request and drops the goal otherwise. A busy computer missed that, and the rover would have stayed where it was. The limit is 1 s here.
-- **If Nav2 is missing, refuses for 5 s or fails**, the rover holds where it is and the reason is in the log.
+- **If Nav2 is missing, refuses for 5 s or fails**, the rover holds where it is and the reason is in the log. Before Nav2 gives up, its default behaviour tree may turn the rover on the spot and back it up a little.
 
 ## Try it
 
@@ -139,7 +142,7 @@ The image with Nav2 is about twice the size of the main one (6.4 GB against 3.2 
 
 ## Limits
 
-- **A restarted mode manager forgets.** If it is started again during an outage it begins in `TELEOP`. The failsafe still holds the rover, but once the link is back the operator's commands work without a resume, and the breadcrumbs are gone.
+- **A restarted node forgets.** A mode manager that is started again has no breadcrumbs, so the next blackout ends in a hold until it has dropped a new one. A restarted `sim_node` begins at (0, 0), so breadcrumbs from before point to the wrong places.
 - **The base doesn't see it happen.** Modes and breadcrumbs sent while the link is down are lost. The base learns the current mode when the link is back; the rest is only in the rover's logs.
 - **An empty, exact world.** The rover knows its position perfectly and there is nothing to run into. A real rover would need localisation and a sensor.
 - **More traffic at startup.** The base also sees Nav2's nodes, so their announcements cross the link: about 100 to 135 kB more in the first 30 s, in two pairs of runs on a busy development machine. They are sent again after an outage of more than 60 s, when the routers have given up their session, and not after a shorter one.

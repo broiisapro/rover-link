@@ -66,12 +66,13 @@ drives:
       - {duration_s: 20.0, linear_x: 2.0, angular_z: 0.0}
       - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}
 
-  # 120 m straight out, for configs/scenarios/autonomy_handoff.yaml: the link is
-  # cut on the way and the rover drives itself back. By the time the operator
-  # takes over again this drive has ended, so the rover then stands still.
+  # 300 m straight out, for configs/scenarios/autonomy_handoff.yaml: the link is
+  # cut on the way and the rover drives itself back. The commands go on all the
+  # while, so a rover that obeys them when it should not is noticed. Once the
+  # operator has taken over, the rover drives out again.
   out_of_range:
     jitter_duration_s: 0.5
     segments:
       - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}
-      - {duration_s: 60.0, linear_x: 2.0, angular_z: 0.0}
+      - {duration_s: 150.0, linear_x: 2.0, angular_z: 0.0}
       - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}

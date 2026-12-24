@@ -12,9 +12,16 @@ from pathlib import Path
 
 import pytest
 import yaml
-from test_autonomy_nav2 import NavStack, nav2_stack, position, wait_for_nav2
+from test_autonomy_nav2 import (
+    NavStack,
+    follow_the_state,
+    nav2_stack,
+    position,
+    recorded_states,
+    wait_for_nav2,
+)
 from test_autonomy_resume import stream, wait_for_mode
-from test_heartbeat_estop import interface, rover_state, wait_until_armed
+from test_heartbeat_estop import interface, wait_until_armed
 
 pytestmark = pytest.mark.nav
 
@@ -41,6 +48,15 @@ def _cut(stack: NavStack, devices: dict[str, str]) -> None:
 def _restore(stack: NavStack, devices: dict[str, str]) -> None:
     for side, dev in devices.items():
         assert stack.exec(side, "tc", "qdisc", "del", "dev", dev, "root").returncode == 0
+
+
+def _assert_stood_still(states: list[dict[str, float]], from_ns: int, to_ns: int) -> None:
+    """Nobody drives between these two times. The driver commands 2 m/s throughout."""
+    span = [s for s in states if from_ns <= s["t_sent_ns"] <= to_ns]
+    # At least one a second: a gap in the record would hide what this looks for.
+    assert len(span) >= max(1.0, (to_ns - from_ns) / 1e9), f"only {len(span)} states"
+    assert {(s["v"], s["w"]) for s in span} == {(0.0, 0.0)}
+    assert len({(s["x"], s["y"], s["yaw"]) for s in span}) == 1
 
 
 def _wait_for_a_steady_link(stack: NavStack, steady_s: float, timeout_s: float = 120.0) -> None:
@@ -93,6 +109,7 @@ def test_the_rover_comes_back_and_the_operator_takes_over() -> None:
         assert wait_for_mode(stack, "TELEOP", timeout_s=30.0)["reason"] == "start"
         devices = {side: interface(stack, side) for side in ("base", "rover")}
 
+        states_file = follow_the_state(stack)
         assert scenario["blackout"]["when"] == "distance_from_base_m_gt"
         _wait_until_farther_out_than(stack, scenario["blackout"]["value"])
         # The rover's own clock, like every time stamp in its logs.
@@ -125,6 +142,18 @@ def test_the_rover_comes_back_and_the_operator_takes_over() -> None:
         print(f"{control_s:.1f} s until the operator had control, {refused} refused")
         assert given["reason"] == "resumed by me"
 
-        assert rover_state(stack)["estop_state"] == "0"
+        # Obeying the operator again: this also shows that commands kept coming.
+        deadline = time.monotonic() + 10.0
+        while (state := recorded_states(states_file)[-1])["v"] != 2.0:
+            assert time.monotonic() < deadline, state
+            time.sleep(0.2)
+        assert state["estop_state"] == 0.0
+        degraded = stream(stack, "rover", "mode_events.jsonl")[1]
+        states = recorded_states(states_file)
+        # A mode takes a moment to reach the simulator, and one step to act.
+        settle_ns = 200_000_000
+        _assert_stood_still(states, degraded["t_ns"] + settle_ns, returning["t_ns"])
+        _assert_stood_still(states, held["t_ns"] + settle_ns, given["t_ns"])
+
         modes = [event["mode"] for event in stream(stack, "rover", "mode_events.jsonl")]
         assert modes == ["TELEOP", "LINK_DEGRADED", "AUTONOMY_RETURN", "AUTONOMY_HOLD", "TELEOP"]

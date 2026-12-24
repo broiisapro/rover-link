@@ -8,13 +8,20 @@ breadcrumbs, and drives back through Nav2's ``NavigateToPose``.
 
 The main image has no Nav2. The node runs there too: the rover then holds
 where it lost the link.
+
+Started a second time in the same container, it holds until the operator
+resumes. A file in the container's temporary folder says so; the run folder
+can't, because it may be left over from an earlier start of the stack.
 """
 
 from __future__ import annotations
 
 import os
+import tempfile
+from pathlib import Path
 
 import rclpy
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rover_link_common import events
@@ -43,6 +50,7 @@ MODE_TOPIC = "/rl/autonomy/mode"
 BREADCRUMB_TOPIC = "/rl/autonomy/breadcrumbs"
 NAV_ACTION = "/navigate_to_pose"
 GOAL_FRAME = "odom"
+STARTED_FILE = "rover_mode_manager_started"
 
 
 def _nav2(node: Node):
@@ -66,6 +74,14 @@ def _nav2(node: Node):
     return ActionClient(node, NavigateToPose, NAV_ACTION), make_goal
 
 
+def _started_before(folder: Path | None = None) -> bool:
+    """Whether a mode manager ran in this container already; remembers this one."""
+    marker = (folder or Path(tempfile.gettempdir())) / STARTED_FILE
+    before = marker.exists()
+    marker.touch()
+    return before
+
+
 def _positive_ns(node: Node, name: str, default_ns: int) -> int:
     node.declare_parameter(name, default_ns // 1_000_000)
     value_ns = int(node.get_parameter(name).value) * 1_000_000
@@ -87,6 +103,7 @@ def main() -> None:
         manager = ModeManager(
             blackout_ns=_positive_ns(node, "blackout_ms", BLACKOUT_NS),
             healthy_ns=_positive_ns(node, "healthy_ms", HEALTHY_NS),
+            restarted=_started_before(),
         )
 
         mode_writer = events.EventWriter(events.stream_path("mode_events"))
@@ -176,8 +193,10 @@ def main() -> None:
             (ResumeTeleop, RESUME_TOPIC, TopicClass.ESTOP, on_resume),
         ):
             node.create_subscription(kind, topic, callback, profile_for(cls, profile, topic))
-        node.create_timer(1.0 / UPDATE_HZ, update)
-        node.create_timer(ANNOUNCE_PERIOD_S, lambda: announce(events.now_ns()))
+        # A timer on the wall clock stands still for as long as that was set back.
+        steady = Clock(clock_type=ClockType.STEADY_TIME)
+        node.create_timer(1.0 / UPDATE_HZ, update, clock=steady)
+        node.create_timer(ANNOUNCE_PERIOD_S, lambda: announce(events.now_ns()), clock=steady)
         node.get_logger().info("watching the link")
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):

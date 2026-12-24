@@ -91,7 +91,7 @@ def position(stack: NavStack) -> tuple[float, float]:
     return float(state["x"]), float(state["y"])
 
 
-def _follow_the_state(stack: NavStack) -> Path:
+def follow_the_state(stack: NavStack) -> Path:
     """Have the rover write its state to a file, ten times a second.
 
     Asking for it takes a second or more each time, and what the blackout waits
@@ -106,7 +106,7 @@ def _follow_the_state(stack: NavStack) -> Path:
     return path
 
 
-def _states(path: Path) -> list[dict[str, float]]:
+def recorded_states(path: Path) -> list[dict[str, float]]:
     lines = path.read_text(encoding="utf-8").splitlines(keepends=True) if path.is_file() else []
     rows = [line.split(",") for line in lines if line.endswith("\n")]
     return [
@@ -140,7 +140,7 @@ def _wait_until_away_from_the_last_breadcrumb(
     deadline = time.monotonic() + timeout_s
     state = None
     while time.monotonic() < deadline:
-        state = (_states(states) or [None])[-1]
+        state = (recorded_states(states) or [None])[-1]
         crumbs = stream(stack, "rover", "breadcrumbs.jsonl")
         if state and crumbs and state["v"] >= 0.45:
             last = crumbs[-1]["x"], crumbs[-1]["y"]
@@ -171,7 +171,7 @@ def test_nav2_is_ready(nav_stack: NavStack) -> None:
 def test_the_rover_drives_back_after_a_blackout(nav_stack: NavStack) -> None:
     wait_for_mode(nav_stack, "TELEOP", timeout_s=30.0)
     devices = {side: interface(nav_stack, side) for side in ("base", "rover")}
-    states = _follow_the_state(nav_stack)
+    states = follow_the_state(nav_stack)
     signal = _prepare_the_cut(nav_stack, devices)
     _wait_until_away_from_the_last_breadcrumb(nav_stack, states)
     signal.touch()
@@ -192,7 +192,9 @@ def test_the_rover_drives_back_after_a_blackout(nav_stack: NavStack) -> None:
         "AUTONOMY_HOLD",
     ]
     target = events[2]["target_x"], events[2]["target_y"]
-    before = [state for state in _states(states) if state["t_sent_ns"] <= events[2]["t_ns"]][-1]
+    before = [
+        state for state in recorded_states(states) if state["t_sent_ns"] <= events[2]["t_ns"]
+    ][-1]
     stopped_at = before["x"], before["y"]
     assert math.dist(stopped_at, target) > CLOSE_M, "nothing to drive back, so this proves nothing"
     assert math.dist(returned_to, target) <= CLOSE_M

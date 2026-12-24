@@ -69,16 +69,17 @@ def test_nav2_stops_well_inside_the_tolerance(scenario: dict) -> None:
 
 
 @pytest.mark.parametrize("seed", [0, 1, 7, 42, 1234])
-def test_the_drive_goes_straight_out_past_the_blackout_and_ends_there(
-    scenario: dict, seed: int
-) -> None:
+def test_the_drive_goes_straight_out_and_outlasts_the_blackout(scenario: dict, seed: int) -> None:
     segments = expand(_drive(scenario), seed)
 
     assert all(segment.angular_z == 0.0 for segment in segments)
     reach = sum(segment.linear_x * segment.duration_s for segment in segments)
     assert reach >= scenario["blackout"]["value"] + 2 * OVERSHOOT_M
-    # Still at the end: whoever resumes gets a rover that stands.
-    assert _drive(scenario).loop is False
+    # The operator keeps commanding speed until long after the rover is back.
+    # Otherwise nobody would notice a rover that obeys them while it should hold.
+    speed = max(segment.linear_x for segment in segments)
+    commanding_s = sum(s.duration_s for s in segments if s.linear_x == speed)
+    assert commanding_s >= scenario["blackout"]["value"] / speed + scenario["deadline_s"] + 45.0
 
 
 def test_there_is_always_a_way_back_and_always_time_for_it(scenario: dict) -> None:

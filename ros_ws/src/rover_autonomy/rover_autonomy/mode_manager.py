@@ -14,10 +14,13 @@
   nothing proves that the link still worked there.
 - A link that answers again within 2 s goes back to the operator by itself.
   After 2 s of blackout the rover drives to its newest breadcrumb, or holds
-  if it has none.
+  if it has none. It also holds while heartbeats still arrive: then only the
+  way back is broken, or just the probes are, and the operator can stop it.
 - From then on only the operator ends autonomy, with a resume that was sent
   after the link came back and arrives when it has been healthy for 2 s. One
-  that took more than 4 s to arrive is refused.
+  that took more than 4 s to arrive, or comes from the future, is refused.
+- A manager that was started again holds until the operator resumes. It doesn't
+  know what happened before.
 - The operator's e-stop turns a return into a hold.
 
 Pure and ROS-free. Times are the rover's clock in ns; a resume also carries
@@ -52,6 +55,11 @@ MAX_ROUND_TRIP_NS = 2_000_000_000
 #: resume_node tells the operator after 5 s that a resume failed. One that hung
 #: on the way for longer must not hand over control after that.
 MAX_RESUME_AGE_NS = 4_000_000_000
+#: Clocks that differ by more than this make the age of a resume meaningless.
+MAX_AHEAD_NS = 100_000_000
+#: Updates come 10 times a second. After a longer gap the computer was paused, and
+#: answers may be waiting that would show a working link.
+PAUSE_NS = 1_000_000_000
 #: Link quality comes twice a second; older values don't make a breadcrumb.
 MAX_QUALITY_AGE_NS = 1_500_000_000
 
@@ -69,7 +77,15 @@ class ModeChange:
 class ModeManager:
     """The state machine. Feed it everything, then read ``mode`` and ``drain()``."""
 
-    def __init__(self, blackout_ns: int = BLACKOUT_NS, healthy_ns: int = HEALTHY_NS) -> None:
+    def __init__(
+        self,
+        blackout_ns: int = BLACKOUT_NS,
+        healthy_ns: int = HEALTHY_NS,
+        *,
+        restarted: bool = False,
+    ) -> None:
+        self._restarted = restarted
+        self._updated_ns = 0
         self._blackout_ns = blackout_ns
         self._healthy_ns = healthy_ns
         self._trail = BreadcrumbTrail()
@@ -145,7 +161,7 @@ class ModeManager:
             return False
         if t_sent_ns < since_ns or now_ns - since_ns < self._healthy_ns:
             return False
-        if now_ns - t_sent_ns > MAX_RESUME_AGE_NS:
+        if not -MAX_AHEAD_NS <= now_ns - t_sent_ns <= MAX_RESUME_AGE_NS:
             return False
         self._enter(now_ns, TELEOP, f"resumed by {operator}" if operator else "resumed")
         return True
@@ -159,10 +175,17 @@ class ModeManager:
         """Apply what time alone changes; call it at least 10 times a second."""
         if not self._started:
             self._started = True
-            self._enter(now_ns, TELEOP, "start")
+            self._updated_ns = now_ns
+            if self._restarted:
+                self._enter(now_ns, HOLD, "restarted")
+            else:
+                self._enter(now_ns, TELEOP, "start")
         # The clock may be set back; nothing can have happened in the future.
         self._since_ns = min(self._since_ns, now_ns)
         self._proven_ns = min(self._proven_ns, now_ns)
+        if now_ns - self._updated_ns > PAUSE_NS and self._mode == DEGRADED:
+            self._since_ns = now_ns
+        self._updated_ns = now_ns
         self._track_health(now_ns)
         if self._mode == TELEOP and self._was_healthy:
             if self._estop_state == LINK_LOSS:
@@ -185,6 +208,8 @@ class ModeManager:
         crumb = self._trail.latest()
         if self._estop_state == OPERATOR:
             self._enter(now_ns, HOLD, "operator stop")
+        elif self._estop_state != LINK_LOSS:
+            self._enter(now_ns, HOLD, "no answer from the base")
         elif crumb is None:
             self._enter(now_ns, HOLD, "no breadcrumb")
         else:
