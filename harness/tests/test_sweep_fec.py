@@ -48,6 +48,14 @@ def test_the_judged_variants_differ_only_in_error_correction() -> None:
         "fec_off": {"encoder_node": {"fec_enabled": False}},
         "fec_on": {"encoder_node": {"fec_enabled": True}},
         "fec_small": {"encoder_node": {"fec_enabled": True, "low_res_kbps": 150}},
+        "aware_off": {
+            "encoder_node": {"fec_enabled": False},
+            "governor_node": {"loss_aware": True},
+        },
+        "fec_aware": {
+            "encoder_node": {"fec_enabled": True},
+            "governor_node": {"loss_aware": True},
+        },
     }
     assert {variant.profile for variant in matrix.variants} == {"tuned"}
 
@@ -60,7 +68,7 @@ def test_the_conditions_are_those_of_the_full_sweep() -> None:
     conditions = load_matrix(MATRIX).conditions
     assert [condition.loss_pct for condition in conditions] == [5, 10, 20]
     assert all(condition == full[condition.id] for condition in conditions)
-    assert len(expand_cells(load_matrix(MATRIX), reps=3)) == 27
+    assert len(expand_cells(load_matrix(MATRIX), reps=3)) == 45
 
 
 def test_every_gate_names_a_cell_the_sweep_measures() -> None:
@@ -74,11 +82,12 @@ def test_every_gate_names_a_cell_the_sweep_measures() -> None:
             assert check.get("condition", "l10_d100_r2000") in conditions
 
 
-def test_no_gate_judges_the_small_picture(tmp_path: Path) -> None:
-    """It changes two settings at once, so its numbers can't stand for either."""
+@pytest.mark.parametrize("variant", ["fec_small", "aware_off", "fec_aware"])
+def test_no_gate_judges_the_other_variants(tmp_path: Path, variant) -> None:
+    """They change something else too, so their numbers can't stand for error correction."""
     data = rows(12.0, 30.0)
     for row in data:
-        if row["profile"] == "tuned:fec_small":
+        if row["profile"] == f"tuned:{variant}":
             row |= {"video_stall_pct": 100.0, "readback_ok": False, "contended": True}
     code, lines = evaluate(tmp_path, data)
     assert code == 0, lines
