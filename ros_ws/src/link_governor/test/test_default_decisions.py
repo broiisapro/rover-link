@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 from link_governor.capacity import load_capacity_config
 from link_governor.governor import GovernorCore
+from link_governor.settings import GovernorSettings
 from rover_link_common.budget import load_budget
 from rover_link_common.classes import TopicClass
 
@@ -66,6 +67,25 @@ def _assert_series_matches(core: GovernorCore) -> None:
 
 def test_default_governor_repeats_the_recorded_decisions():
     _assert_series_matches(_tuned_core())
+
+
+def test_switching_loss_awareness_off_repeats_the_recorded_decisions():
+    """The headroom has no effect either while the mode is off."""
+    _assert_series_matches(
+        _tuned_core(settings=GovernorSettings(loss_aware=False, reliable_headroom_frac=0.5))
+    )
+
+
+def test_recorded_series_tells_the_two_modes_apart():
+    """The inputs reach the rules the mode replaces, so the check above bites."""
+    core = _tuned_core(settings=GovernorSettings(loss_aware=True))
+    rows = _recorded()
+    decided = [_decide(core, row) for row in rows]
+    differs = [
+        any(values[name] != row[name] for name in values)
+        for values, row in zip(decided, rows, strict=True)
+    ]
+    assert sum(differs) > len(rows) / 2
 
 
 def test_recorded_series_is_varied_enough_to_notice_a_change():

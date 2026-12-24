@@ -5,6 +5,11 @@ budget allocation, bitrate command, telemetry tier and science rate.
 ``GovernorRunner`` applies a decision through small interfaces (publisher and
 parameter sinks) so the node can be unit-tested with fakes. The governor sees
 only topics; it never reads impairment parameters or run files.
+
+``GovernorSettings`` switches optional behaviour on. With ``loss_aware`` the
+core judges loss against what the link always loses, caps video below the
+capacity estimate (see ``_allocate``) and raises the estimate only while video
+fills its share. With the default settings none of this runs.
 """
 
 from __future__ import annotations
@@ -18,6 +23,8 @@ from rover_link_common.classes import TopicClass
 
 from link_governor.abr import DEFAULT_INITIAL_KBPS, MIN_KBPS, AbrController
 from link_governor.capacity import CapacityConfig, CapacityEstimator
+from link_governor.congestion import LossMonitor
+from link_governor.settings import GovernorSettings
 
 if TYPE_CHECKING:
     from rover_link_msgs.msg import LinkQuality, ReceiverReport
@@ -74,6 +81,7 @@ class GovernorCore:
         cfg: BudgetConfig,
         initial_kbps: int = DEFAULT_INITIAL_KBPS,
         capacity_cfg: CapacityConfig | None = None,
+        settings: GovernorSettings | None = None,
     ) -> None:
         self.cfg = cfg
         # The bitrate starts from the same conservative value as the capacity
@@ -92,6 +100,35 @@ class GovernorCore:
             if capacity_cfg is not None
             else CapacityEstimator(initial_kbps=start_kbps)
         )
+        self.settings = settings if settings is not None else GovernorSettings()
+        self.loss_monitor = (
+            LossMonitor(
+                loss_threshold_pct=self.capacity.loss_threshold_pct,
+                rtt_inflation_ratio=self.capacity.rtt_inflation_ratio,
+                rtt_window_s=self.capacity.rtt_window_s,
+            )
+            if self.settings.loss_aware
+            else None
+        )
+        self._video_share_kbps = 0.0
+
+    def _allocate(self, capacity_kbps: float) -> dict[TopicClass, float]:
+        """Split the capacity, and in loss-aware mode hold video below its share.
+
+        The allocator gives video everything the reserves leave. That is safe
+        while any loss cuts the target. A mode that tolerates loss would let
+        video fill the link, and the reliable class would have no room to send
+        lost packets again. Video is therefore limited to the capacity minus
+        the headroom minus what the other classes were granted, but not below
+        its minimum rate.
+        """
+        allocation = allocate(capacity_kbps, self.cfg)
+        if self.settings.loss_aware:
+            video = allocation[TopicClass.VIDEO]
+            others = sum(kbps for cls, kbps in allocation.items() if cls is not TopicClass.VIDEO)
+            ceiling = capacity_kbps * (1.0 - self.settings.reliable_headroom_frac) - others
+            allocation[TopicClass.VIDEO] = min(video, max(ceiling, self.cfg.video_min_kbps))
+        return allocation
 
     def _baseline_decision(self) -> GovernorDecision:
         return GovernorDecision(
@@ -116,7 +153,7 @@ class GovernorCore:
         if not self.cfg.enabled:
             return self._baseline_decision()
         capacity_kbps = self.capacity.capacity_kbps
-        allocation = allocate(capacity_kbps, self.cfg)
+        allocation = self._allocate(capacity_kbps)
         # The bitrate may not exceed the video share of this conservative
         # capacity, so the first command is the allocation at the start
         # estimate (the 150 kbit/s floor when the share is below it).
@@ -143,9 +180,20 @@ class GovernorCore:
             # zero allocation and the fixed pin are returned every tick.
             return self._baseline_decision()
 
-        capacity_kbps = self.capacity.update(report, link, now_s, report_age_s=report_age_s)
-        allocation = allocate(capacity_kbps, self.cfg)
-        self.abr.step(report, link, allocation[TopicClass.VIDEO], now_s)
+        signals = None
+        probe = True
+        if self.loss_monitor is not None:
+            signals = self.loss_monitor.update(report, link, now_s, report_age_s=report_age_s)
+            # Loss that is tolerated also keeps the target from climbing. The
+            # estimate would then rise unopposed, and a ceiling taken from it
+            # would leave no headroom on the real link.
+            probe = self.abr.current_kbps >= int(self._video_share_kbps)
+        capacity_kbps = self.capacity.update(
+            report, link, now_s, report_age_s=report_age_s, signals=signals, probe=probe
+        )
+        allocation = self._allocate(capacity_kbps)
+        self._video_share_kbps = allocation[TopicClass.VIDEO]
+        self.abr.step(report, link, allocation[TopicClass.VIDEO], now_s, signals=signals)
         tier_hz = tier_hz_for(allocation[TopicClass.TELEMETRY], self.cfg.telemetry_tiers)
         science_rate_kbps = max(allocation[TopicClass.SCIENCE], MIN_SCIENCE_KBPS)
         return GovernorDecision(
