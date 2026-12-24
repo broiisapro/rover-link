@@ -11,6 +11,10 @@ nodes are logged once and retried on later ticks. On the baseline profile the
 governor stays passive: no allocation, no bitrate commands, no parameter
 writes.
 
+On a profile with two radios the node also publishes ``VideoMode``: on every
+change, and once a second so that a restarted encoder learns it. Changes are
+logged to ``video_mode.jsonl``.
+
 The fields of ``GovernorSettings`` are this node's parameters, set in
 ``config/params.yaml``.
 """
@@ -29,15 +33,17 @@ from rclpy.parameter import Parameter
 from rclpy.parameter_client import AsyncParameterClient
 from rover_link_common.budget import load_budget
 from rover_link_common.classes import TopicClass
-from rover_link_common.events import now_ns
+from rover_link_common.events import EventWriter, now_ns, stream_path
 from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import (
     BitrateCommand,
     BudgetAllocation,
     LinkQuality,
+    RadioHealth,
     ReceiverReport,
     ScienceSample,
+    VideoMode,
 )
 
 from link_governor.capacity import load_capacity_config
@@ -50,6 +56,9 @@ QUALITY_TOPIC = "/rl/link/quality/rover"
 REPORT_TOPIC = "/rl/video/receiver_report"
 BASE_QUALITY_TOPIC = "/rl/link/quality/base"
 SCIENCE_TOPIC = "/rl/science/sample"
+RADIO_HEALTH_TOPIC = "/rl/link/radio_health"
+MODE_TOPIC = "/rl/video/mode"
+MODE_LOG = "video_mode"
 TICK_PERIOD_S = 1.0
 STARTUP_PERIOD_S = 0.2
 SIM_NODE = "sim_node"
@@ -196,18 +205,30 @@ class GovernorNode(Node):
         self.create_subscription(ReceiverReport, REPORT_TOPIC, self._on_report, qos)
         self.create_subscription(LinkQuality, QUALITY_TOPIC, self._on_link, qos)
         if self.runner.core.science is not None:
-            # Only the size of a sample matters, so it is not decoded.
             self.create_subscription(
                 ScienceSample,
                 SCIENCE_TOPIC,
                 self._on_science,
                 profile_for(TopicClass.SCIENCE, profile, SCIENCE_TOPIC),
-                raw=True,
             )
             # topics.yaml lists only the base as a reader of this topic: the
             # readiness check waits for every listed one, and with the setting
             # off nobody on the rover reads it.
             self.create_subscription(LinkQuality, BASE_QUALITY_TOPIC, self._on_base_link, qos)
+        self._mode_writer: EventWriter | None = None
+        if self.runner.core.failover is not None:
+            self._mode_pub = self.create_publisher(
+                VideoMode, MODE_TOPIC, profile_for(TopicClass.LINK, profile, MODE_TOPIC)
+            )
+            self._mode_writer = EventWriter(stream_path(MODE_LOG))
+            self._publish_mode(now_ns(), log=True)
+            self.create_subscription(
+                RadioHealth,
+                RADIO_HEALTH_TOPIC,
+                self._on_radio_health,
+                profile_for(TopicClass.LINK, profile, RADIO_HEALTH_TOPIC),
+            )
+            self.create_timer(TICK_PERIOD_S, lambda: self._publish_mode(now_ns()))
         self.create_timer(TICK_PERIOD_S, self._tick)
 
         # The encoder starts from its own parameter default, and the first
@@ -245,11 +266,34 @@ class GovernorNode(Node):
     def _on_link(self, msg: LinkQuality) -> None:
         self._link = msg
 
-    def _on_science(self, serialized: bytes) -> None:
-        self.runner.core.science.note_sample(len(serialized), now_ns() / 1e9)
+    def _on_science(self, msg: ScienceSample) -> None:
+        self.runner.core.science.note_sample(len(msg.payload), msg.t_sent_ns / 1e9, now_ns() / 1e9)
 
     def _on_base_link(self, msg: LinkQuality) -> None:
         self.runner.core.science.note_arrivals(float(msg.rx_kbps), now_ns() / 1e9)
+
+    def _on_radio_health(self, msg: RadioHealth) -> None:
+        stamp = now_ns()
+        failover = self.runner.core.failover
+        if failover.on_health(str(msg.radio), bool(msg.up), float(msg.rtt_ms), stamp / 1e9):
+            self._publish_mode(stamp, log=True)
+            self.get_logger().info(f"video mode {failover.mode}: {failover.reason}")
+
+    def _publish_mode(self, t_ns: int, log: bool = False) -> None:
+        failover = self.runner.core.failover
+        msg = VideoMode()
+        msg.t_ns = int(t_ns)
+        msg.mode = failover.mode
+        msg.reason = failover.reason
+        self._mode_pub.publish(msg)
+        if log:
+            self._mode_writer.write(
+                {"t_ns": int(t_ns), "mode": failover.mode, "reason": failover.reason}
+            )
+
+    def close_log(self) -> None:
+        if self._mode_writer is not None:
+            self._mode_writer.close()
 
     def _tick(self) -> None:
         if self._report is None or self._link is None:
@@ -276,6 +320,7 @@ def main() -> None:
         pass
     finally:
         if node is not None:
+            node.close_log()
             node.destroy_node()
         try_shutdown()
 

@@ -233,6 +233,9 @@ def test_two_radio_budget_fits_the_slow_radio():
     assert sum(cfg.classes[cls].reserve_kbps for cls in slow.classes) <= 0.6 * 250.0
     assert cfg.classes[TopicClass.VIDEO_THUMB].max_kbps == 60.0
     assert cfg.sharing_with(TopicClass.VIDEO) == (TopicClass.SCIENCE, TopicClass.VIDEO)
+    assert cfg.radio_of(TopicClass.VIDEO) == "radio24"
+    assert cfg.radio_of(TopicClass.ESTOP) == "radio900"
+    assert load_budget("tuned").radio_of(TopicClass.VIDEO) is None
 
 
 def test_a_radio_cuts_its_classes_from_the_end_of_its_list():

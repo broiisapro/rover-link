@@ -55,10 +55,12 @@ class BudgetConfig:
 
     def sharing_with(self, cls: TopicClass) -> tuple[TopicClass, ...]:
         """Every class on the same radio as ``cls``, itself included."""
-        for radio in self.radios.values():
-            if cls in radio.classes:
-                return radio.classes
-        return tuple(TopicClass)
+        radio = self.radio_of(cls)
+        return tuple(TopicClass) if radio is None else self.radios[radio].classes
+
+    def radio_of(self, cls: TopicClass) -> str | None:
+        """The radio that carries a class, or None on a one-radio profile."""
+        return next((name for name, radio in self.radios.items() if cls in radio.classes), None)
 
 
 def load_budget(profile: str) -> BudgetConfig:

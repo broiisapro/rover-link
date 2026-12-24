@@ -7,6 +7,7 @@ router; the parameter names, defaults and types are the ones the node uses.
 from __future__ import annotations
 
 import dataclasses
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -83,15 +84,62 @@ def test_the_science_floor_listens_only_when_it_is_on(ros):
     node = governor_node.GovernorNode()
     assert extra <= set(ros.heard)
     assert any("science reserve" in line for line in ros.infos)
-    # Samples come in undecoded: only their size counts.
-    callback, options = ros.heard[governor_node.SCIENCE_TOPIC]
-    assert options == {"raw": True}
-    callback(bytes(32796))
+    stamp = governor_node.now_ns()
+    ros.heard[governor_node.SCIENCE_TOPIC][0](
+        SimpleNamespace(payload=bytes(32768), t_sent_ns=stamp - 100_000_000)
+    )
     ros.heard[governor_node.BASE_QUALITY_TOPIC][0](SimpleNamespace(rx_kbps=400.0))
     now_s = governor_node.now_ns() / 1e9
     hold = node.runner.core.science.update(100.0, now_s, rate_kbps=275.0)
     assert hold.waiting
     assert hold.floor_kbps == 275.0
+    # One that took five seconds to get here waited behind a full router.
+    ros.heard[governor_node.SCIENCE_TOPIC][0](
+        SimpleNamespace(payload=bytes(32768), t_sent_ns=stamp - 5_000_000_000)
+    )
+    hold = node.runner.core.science.update(100.0, now_s + 1.0, rate_kbps=275.0)
+    assert hold.floor_kbps < 100.0
+
+
+def test_two_radios_publish_and_log_every_change_of_the_video_mode(ros, monkeypatch, tmp_path):
+    monkeypatch.setenv("RL_PROFILE", "tuned-dual")
+    monkeypatch.setenv("RL_RUN_DIR", str(tmp_path))
+    monkeypatch.setenv("RL_SIDE", "rover")
+    clock = SimpleNamespace(ns=1_000_000_000_000)
+    monkeypatch.setattr(governor_node, "now_ns", lambda: clock.ns)
+    node = governor_node.GovernorNode()
+    health = ros.heard[governor_node.RADIO_HEALTH_TOPIC][0]
+
+    def modes():
+        return [msg.mode for msg in ros.published if hasattr(msg, "mode")]
+
+    def report(up, seconds):
+        for _ in range(round(seconds / 0.2)):
+            clock.ns += 200_000_000
+            health(SimpleNamespace(radio="radio24", up=up, rtt_ms=20.0))
+
+    report(True, 1.0)
+    assert modes() == ["full"]
+    report(False, 1.0)
+    assert modes() == ["full", "thumbnail"]
+    node._publish_mode(clock.ns)  # the repeat, which is not a change
+    report(True, 2.0)
+    assert modes() == ["full", "thumbnail", "thumbnail", "full"]
+    node.close_log()
+    lines = (tmp_path / "rover" / "video_mode.jsonl").read_text().splitlines()
+    rows = [json.loads(line) for line in lines]
+    assert [(row["mode"], row["reason"]) for row in rows] == [
+        ("full", "start"),
+        ("thumbnail", "radio24 down"),
+        ("full", "radio24 up"),
+    ]
+    assert all(set(row) == {"t_ns", "mode", "reason"} for row in rows)
+
+
+def test_one_radio_has_no_video_mode(ros):
+    governor_node.GovernorNode()
+    assert governor_node.RADIO_HEALTH_TOPIC not in ros.heard
+    assert not any(hasattr(msg, "mode") for msg in ros.published)
 
 
 def test_the_science_floor_listens_to_nothing_on_baseline(ros, monkeypatch):
@@ -110,6 +158,8 @@ def test_the_science_floor_listens_to_nothing_on_baseline(ros, monkeypatch):
         ("reliable_headroom_frac", 1),
         ("loss_aware", "yes"),
         ("science_floor", 1),
+        ("recover_hold_ms", -1),
+        ("recover_hold_ms", True),
     ],
 )
 def test_a_bad_value_stops_the_node_and_names_the_parameter(ros, name, value):
