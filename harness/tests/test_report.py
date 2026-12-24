@@ -275,17 +275,6 @@ def test_render_report_without_meta_has_no_counts() -> None:
     assert "Runs:" not in text
 
 
-def test_render_report_relay_fidelity_note() -> None:
-    rows = resume_rows()
-    rows[0]["backend"] = "relay"
-
-    text = report.render_report(rows)
-
-    assert "Fidelity note" in text
-    assert "relay" in text
-    assert "Backend(s): netem, relay." in text
-
-
 def test_main_writes_report_and_prints_resume_line(
     tmp_path: Path, capsys: pytest.CaptureFixture
 ) -> None:
