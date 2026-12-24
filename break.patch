@@ -1,0 +1,13 @@
+diff --git a/configs/profiles/tuned/zenoh_router.json5 b/configs/profiles/tuned/zenoh_router.json5
+index 42bc99d..3823902 100644
+--- a/configs/profiles/tuned/zenoh_router.json5
++++ b/configs/profiles/tuned/zenoh_router.json5
+@@ -685,7 +685,7 @@
+               /// costs every class several seconds of delivery. Under a real
+               /// outage the rover watchdog engages the failsafe after 500 ms,
+               /// so a slow reliable push must not be mistaken for a dead link.
+-              wait_before_close: 60000000,
++              wait_before_close: 5000000,
+             },
+           },
+           /// Perform batching of messages if they are smaller of the batch_size
