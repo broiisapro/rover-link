@@ -1,4 +1,4 @@
-# Scripted teleop profile for driver_node (FR-1.6).
+# Scripted teleop profile for driver_node.
 #
 # The nominal segments below repeat forever. Segment lengths are expanded with
 # a seeded, bounded jitter so a run is deterministic given RL_SEED but repeated
@@ -45,8 +45,9 @@ drives:
       - {duration_s: 150.0, linear_x: 2.0, angular_z: 0.0}
       - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}
 
-  # 160 m straight out. The ridge blocks the 40 m between x = 60 and x = 100,
-  # which are crossed at a steady 2 m/s: 20 s, whatever the seed.
+  # 160 m straight out, past a ridge that blocks the link for a while. Where it
+  # does is not said here: the rover can read this file, and must not know what
+  # will happen to its link. docs/epic-01-rover-nodes.md has the positions.
   ridge_occlusion:
     jitter_duration_s: 0.5
     segments:
@@ -54,9 +55,8 @@ drives:
       - {duration_s: 80.0, linear_x: 2.0, angular_z: 0.0}
       - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}
 
-  # 40 m of approach, slowly down, across and up the crater, then 40 m on. The
-  # floor lies between x = 60 and x = 66 and is crossed at a steady 1 m/s: 6 s,
-  # whatever the seed.
+  # 40 m of approach, slowly down, across and up the crater, then 40 m on. Where
+  # the floor lies is in docs/epic-01-rover-nodes.md, for the same reason.
   crater_descent:
     jitter_duration_s: 0.5
     segments:
@@ -64,4 +64,17 @@ drives:
       - {duration_s: 20.0, linear_x: 2.0, angular_z: 0.0}
       - {duration_s: 46.0, linear_x: 1.0, angular_z: 0.0}
       - {duration_s: 20.0, linear_x: 2.0, angular_z: 0.0}
+      - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}
+
+  # For configs/scenarios/autonomy_handoff.yaml: straight out until the link is
+  # cut, then the rover drives itself back. The commands go on for five minutes,
+  # so a rover that obeys them when it should not is noticed, also after a slow
+  # recovery. They turn round after 300 m because Nav2's map ends at 400 m.
+  out_of_range:
+    jitter_duration_s: 0.5
+    segments:
+      - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}
+      - {duration_s: 150.0, linear_x: 2.0, angular_z: 0.0}
+      - {duration_s: 4.0, linear_x: 0.0, angular_z: 0.7853981633974483}
+      - {duration_s: 150.0, linear_x: 2.0, angular_z: 0.0}
       - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}

@@ -1,4 +1,4 @@
-"""Base-side Rerun dashboard node (FR-1.21).
+"""Base-side Rerun dashboard node.
 
 Subscribes to every topic base receives per ``configs/topics.yaml`` and logs
 the 12 required entities through :mod:`rover_dashboard.mapping`, with QoS from
