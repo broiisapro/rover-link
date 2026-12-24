@@ -194,6 +194,24 @@ def test_a_trace_cell_is_measured_like_a_static_one(rig, capsys):
     )
 
 
+def test_offset_and_scaling_reach_the_schedule(rig):
+    cell = rig.factory.out_root / "raca-car-1" / "tuned" / "rep01"
+
+    def played(offset_s, **scaling):
+        ids.append(len(ids))
+        assert (
+            rig({"traces": [{"id": "raca-car-1", "offset_s": offset_s}], "schedule": scaling}) == 0
+        )
+        return read_schedule(cell / "schedule.jsonl")
+
+    ids: list[int] = []
+    rig.factory.clock.run_id = lambda: f"run-{len(ids)}"
+    early, late = played(100), played(105)
+    assert [step.rate_kbit for step in late[:15]] == [step.rate_kbit for step in early[5:]]
+    assert early != late
+    assert {step.delay_ms for step in played(100, delay_ms=30)} == {30}
+
+
 def test_the_schedule_is_never_where_the_nodes_can_read_it(rig):
     assert rig({"scenarios": ["crater_descent"]}) == 0
     schedules = rig.factory.repo / "schedules"
