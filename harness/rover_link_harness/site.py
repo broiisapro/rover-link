@@ -71,7 +71,7 @@ class SiteResult:
     index: Path
     version: str
     viewer_src: str
-    rows: int
+    runs: int
     repo_slug: str | None
 
 
@@ -243,7 +243,7 @@ def render_page(
     _require_published(directory)
     rows = publish.read_summary(directory)
     bypass = report.read_bypass(directory)
-    meta = report.read_meta(directory) or {}
+    reps = report.meta_count(report.read_meta(directory), "reps")
     try:
         resume = report.render_resume_line(rows, bypass)
     except ValueError as exc:
@@ -251,7 +251,6 @@ def render_page(
 
     resolved_version = version or sdk_version()
     viewer_src = viewer_url(base_url, resolved_version)
-    reps = int(meta.get("reps") or 1)
     table_note = (
         f"Medians over {reps} repetition{'s' if reps != 1 else ''} per cell, "
         "for every condition in the published sweep. Every row is emulated."
@@ -314,7 +313,7 @@ def site(
         template_path=template_path,
         slug=slug,
     )
-    rows = publish.read_summary(directory)
+    runs = report.meta_count(report.read_meta(directory), "run_count")
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "plots").mkdir(parents=True, exist_ok=True)
     for name in publish.PLOT_FILES:
@@ -331,7 +330,7 @@ def site(
         index=index,
         version=version or sdk_version(),
         viewer_src=viewer_url(resolved_base, version or sdk_version()),
-        rows=len(rows),
+        runs=runs,
         repo_slug=slug,
     )
 
@@ -373,7 +372,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {' '.join(str(exc).split())}", file=sys.stderr)
         return 1
     print(
-        f"SITE: {result.index} ({result.rows} cells, viewer {result.version}, "
+        f"SITE: {result.index} ({result.runs} runs, viewer {result.version}, "
         f"repo {result.repo_slug or 'unknown'})"
     )
     return 0

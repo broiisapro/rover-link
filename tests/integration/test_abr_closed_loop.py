@@ -50,7 +50,12 @@ RECOVERY_TARGET_KBPS = 1500
 MIN_DISPLAYABLE_FPS = 12.0
 VIDEO_WINDOW_S = 8.0
 VIDEO_WINDOW_STEP_S = 2.0
-BASELINE_SETTLE_S = 20.0
+BASELINE_SETTLE_S = 12.0
+# How long each stream is measured for the comparison of their stalls. Over 20
+# runs, 8 s gave the tuned stream up to 30 % and the baseline as little as 27 %,
+# so chance could decide it. Over 24 s the same runs gave at most 31 % and at
+# least 47 %.
+COMPARISON_WINDOW_S = 24.0
 # The controller overshoots on the way down: while the queue is congested the
 # receiver reports are lost with the video, the stale-evidence rule
 # decays the estimate to the floor, and the target recovers only once the
@@ -223,7 +228,12 @@ def _check_target_drop(bitrate: list[dict], first_capped_ns: int, capped_ns: int
     return dropped
 
 
-def _check_target_recovery(bitrate: list[dict], cleared_ns: int) -> None:
+def _check_target_recovery(bitrate: list[dict], first_cleared_ns: int, cleared_ns: int) -> None:
+    # A target that ignores the cap would "recover" before the cap is even gone.
+    capped = _target_at(bitrate, first_cleared_ns)
+    assert capped is not None and capped["bitrate_kbps"] <= RECOVERY_TARGET_KBPS, (
+        f"target was not held down until the cap was removed: {capped}"
+    )
     found = _first_target(bitrate, cleared_ns, lambda kbps: kbps > RECOVERY_TARGET_KBPS)
     failure = (
         f"bitrate target did not climb above {RECOVERY_TARGET_KBPS} kbit/s within "
@@ -242,7 +252,7 @@ def _frame_rate(frames: list[dict], key: str, end_ns: int) -> float:
 
 
 def _stall_pct(video_rx: list[dict], end_ns: int) -> float:
-    """Stalled share of the video window ending at ``end_ns``, edges included.
+    """Stalled share of the comparison window ending at ``end_ns``, edges included.
 
     ``stall_stats`` sees only gaps between two displayable frames: a freeze
     that runs over the edge of the window is missed, and a window without any
@@ -250,7 +260,7 @@ def _stall_pct(video_rx: list[dict], end_ns: int) -> float:
     lose a "stalls more" comparison. A marker frame at each edge makes the same
     rule count those gaps too.
     """
-    start_ns = end_ns - int(VIDEO_WINDOW_S * 1e9)
+    start_ns = end_ns - int(COMPARISON_WINDOW_S * 1e9)
     edges = [
         {"frame_seq": -1, "t_recv_ns": start_ns, "displayable": True},
         {"frame_seq": -2, "t_recv_ns": end_ns, "displayable": True},
@@ -290,8 +300,8 @@ def _watchable_window(video_rx: list[dict], capped_ns: int, dropped_ns: int) -> 
 
 def _check_watchable(
     video_rx: list[dict], video_tx: list[dict], capped_ns: int, dropped_ns: int
-) -> float:
-    """The capped stream became watchable in time; returns its stall percentage.
+) -> int:
+    """The capped stream became watchable in time; returns the end of that window.
 
     A machine that is too busy to encode or decode 12 frames per second fails
     here without any fault of the link. That cannot be judged away, because the
@@ -317,7 +327,18 @@ def _check_watchable(
             f"dropped below the cap; the receive log ends {(log_end_ns - capped_ns) / 1e9:.1f} s "
             "into the cap and later windows do not count"
         )
-    return _stall_pct(video_rx, end_ns)
+    return end_ns
+
+
+def _settled_end_ns(watchable_end_ns: int) -> int:
+    """End of the window in which the adapted stream is compared with the baseline.
+
+    It starts where the first watchable window ends. That window itself cannot
+    be used: being the first one that is good enough, it nearly always still
+    holds the end of the freeze from the way down, and the comparison would set
+    a stream that is adapting against a baseline that has long settled.
+    """
+    return watchable_end_ns + int(COMPARISON_WINDOW_S * 1e9)
 
 
 def _check_baseline_stalls_more(
@@ -333,7 +354,7 @@ def _check_baseline_stalls_more(
     stack on the machine they can come from CPU contention, and they must not
     win the comparison for the tuned profile.
     """
-    start_ns = end_ns - int(VIDEO_WINDOW_S * 1e9)
+    start_ns = end_ns - int(COMPARISON_WINDOW_S * 1e9)
     pinned = _target_at(bitrate, start_ns)
     assert pinned is not None, "no baseline target in force under the cap"
     targets = [pinned] + [record for record in bitrate if start_ns < record["t_ns"] <= end_ns]
@@ -433,27 +454,38 @@ def test_abr_closed_loop_under_rate_cap(stack, request):
         )
         dropped_ns = _check_target_drop(bitrate(), first_capped_ns, capped_ns)["t_ns"]
 
-        # Measure what the viewer sees once the stream has recovered on the
-        # new target, and fail if it never does.
+        # The viewer gets a watchable stream again on the new target. The test
+        # fails if that never happens.
         _poll(
             lambda: _watchable_window(video_rx(), capped_ns, dropped_ns),
             CAPPED_FPS_DEADLINE_S + POLL_SLACK_S,
         )
-        tuned_stall_pct = _check_watchable(
+        watchable_end_ns = _check_watchable(
             video_rx(),
             _read_jsonl(stack.run_dir / "rover" / "video_tx.jsonl"),
             capped_ns,
             dropped_ns,
         )
+
+        # Then measure what the viewer sees from there on, still under the cap.
+        # A stream that freezes again logs no frame here; the wait then runs
+        # out and the freeze counts in full.
+        settled_end_ns = _settled_end_ns(watchable_end_ns)
+        _poll(
+            lambda: next((f for f in video_rx() if f["t_recv_ns"] >= settled_end_ns), None),
+            COMPARISON_WINDOW_S + POLL_SLACK_S,
+        )
+        tuned_stall_pct = _stall_pct(video_rx(), settled_end_ns)
     finally:
         cap_backend.clear()
 
-    _, cleared_ns = tc.span_ns("del")
+    first_cleared_ns, cleared_ns = tc.span_ns("del")
+    assert settled_end_ns <= first_cleared_ns, "the cap was removed before the tuned window ended"
     _poll(
         lambda: _first_target(bitrate(), cleared_ns, lambda kbps: kbps > RECOVERY_TARGET_KBPS),
         RECOVERY_DEADLINE_S + POLL_SLACK_S,
     )
-    _check_target_recovery(bitrate(), cleared_ns)
+    _check_target_recovery(bitrate(), first_cleared_ns, cleared_ns)
 
     baseline_stack = request.getfixturevalue("baseline_stack")
     _wait_for_ready(baseline_stack.env)
@@ -461,7 +493,7 @@ def test_abr_closed_loop_under_rate_cap(stack, request):
     baseline_backend = _apply_rate_cap(baseline_tc)
     try:
         _, baseline_capped_ns = baseline_tc.span_ns("add")
-        time.sleep(BASELINE_SETTLE_S)
+        time.sleep(BASELINE_SETTLE_S + COMPARISON_WINDOW_S)
         # bitrate.jsonl records applied changes only; read the live command to
         # prove the governor is still pinning 2000 with the baseline reason.
         # The long timeout covers a slow start of the ros2 command line.
@@ -480,11 +512,11 @@ def test_abr_closed_loop_under_rate_cap(stack, request):
     finally:
         baseline_backend.clear()
 
-    # The measured window ends 20 s into the cap. Frames arrive again once the
+    # The measured window ends 36 s into the cap. Frames arrive again once the
     # cap is gone, so waiting for one tells a frozen stream from a dead receiver.
-    end_ns = baseline_capped_ns + int(BASELINE_SETTLE_S * 1e9)
-    first_cleared_ns, _ = baseline_tc.span_ns("del")
-    assert end_ns <= first_cleared_ns, "the cap was removed before the baseline window ended"
+    end_ns = baseline_capped_ns + int((BASELINE_SETTLE_S + COMPARISON_WINDOW_S) * 1e9)
+    baseline_cleared_ns, _ = baseline_tc.span_ns("del")
+    assert end_ns <= baseline_cleared_ns, "the cap was removed before the baseline window ended"
     run_dir = baseline_stack.run_dir
 
     def frame_after_window() -> dict | None:

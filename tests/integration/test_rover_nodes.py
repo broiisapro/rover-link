@@ -180,36 +180,17 @@ def _set_param(stack, name: str, value: str) -> str:
     return result.stdout + result.stderr
 
 
-def _wait_for_motion(stack, moving: bool, timeout_s: float = 20.0) -> dict[str, str]:
-    """Rover state once it drives, or once it stands still, with the link up."""
+def _wait_for_motion(stack, moving: bool, timeout_s: float) -> dict[str, str]:
+    """Rover state once it drives, or once it stands still."""
     deadline = time.monotonic() + timeout_s
     fields: dict[str, str] = {}
     while time.monotonic() < deadline:
         fields = _state_fields(stack, "rover")
-        if fields.get("estop_state") == "0":
-            if moving == (float(fields["v"]) != 0.0 or float(fields["w"]) != 0.0):
-                return fields
+        still = float(fields.get("v", "nan")) == 0.0 and float(fields.get("w", "nan")) == 0.0
+        if fields.get("estop_state") == "0" and still is not moving:
+            return fields
         time.sleep(0.5)
     raise AssertionError(f"rover is not {'moving' if moving else 'still'}: {fields}")
-
-
-@pytest.mark.docker
-def test_rover_stands_still_without_commands_while_heartbeats_arrive(stack):
-    _wait_for_estop_state(stack, "rover", expected=0, timeout_s=20.0)
-    _wait_for_motion(stack, moving=True)
-
-    paused = stack.exec("base", "pkill", "-STOP", "-f", "driver_node")
-    assert paused.returncode == 0, paused.stderr
-    try:
-        _wait_for_motion(stack, moving=False)
-        for _ in range(4):
-            fields = _state_fields(stack, "rover")
-            assert float(fields["v"]) == float(fields["w"]) == 0.0, fields
-            assert fields["estop_state"] == "0", fields
-    finally:
-        stack.exec("base", "pkill", "-CONT", "-f", "driver_node")
-
-    _wait_for_motion(stack, moving=True)
 
 
 @pytest.mark.docker
@@ -246,6 +227,25 @@ def test_drive_is_chosen_at_startup_only(stack):
     )
     assert unknown.returncode != 0
     assert "unknown drive 'nowhere'" in unknown.stdout + unknown.stderr
+
+
+@pytest.mark.docker
+def test_rover_stands_still_without_commands_while_heartbeats_arrive(stack):
+    _wait_for_estop_state(stack, "rover", expected=0, timeout_s=20.0)
+    _wait_for_motion(stack, moving=True, timeout_s=20.0)
+
+    paused = stack.exec("base", "pkill", "-STOP", "-f", "driver_node")
+    assert paused.returncode == 0, paused.stderr
+    try:
+        _wait_for_motion(stack, moving=False, timeout_s=20.0)
+        for _ in range(4):
+            fields = _state_fields(stack, "rover")
+            assert float(fields["v"]) == float(fields["w"]) == 0.0, fields
+            assert fields["estop_state"] == "0", fields
+    finally:
+        stack.exec("base", "pkill", "-CONT", "-f", "driver_node")
+
+    _wait_for_motion(stack, moving=True, timeout_s=20.0)
 
 
 @pytest.mark.docker

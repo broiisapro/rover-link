@@ -178,11 +178,12 @@ def test_stall_pct_known_sequence() -> None:
     ]
 
     stall_gap_ns = int(8 * frame_interval_ns) - int(3 * frame_interval_ns)
-    stats = metrics.stall_stats(video_rx, 0, 10_000_000_000)
+    # The window ends right after the last frame, so there is no gap behind it.
+    stats = metrics.stall_stats(video_rx, 0, 600_000_000)
 
-    assert stats.pct == 100.0 * (stall_gap_ns - frame_interval_ns) / 10_000_000_000
-    assert stats.per_min == 6.0
-    assert stats.displayable_fps == 0.5
+    assert stats.pct == 100.0 * (stall_gap_ns - frame_interval_ns) / 600_000_000
+    assert stats.per_min == 100.0
+    assert stats.displayable_fps == pytest.approx(5 / 0.6)
 
 
 def test_stall_stats_deduplicates_frames_and_ignores_decode_time() -> None:
@@ -197,17 +198,51 @@ def test_stall_stats_deduplicates_frames_and_ignores_decode_time() -> None:
         },
     ]
 
-    stats = metrics.stall_stats(video_rx, 0, 2_000_000_000)
+    stats = metrics.stall_stats(video_rx, 0, 200_000_000)
 
-    assert stats.displayable_fps == 1.0
+    assert stats.displayable_fps == 10.0
     assert stats.pct == 0.0
     assert stats.per_min == 0.0
 
 
-def test_stall_stats_nan_without_displayable_frames() -> None:
-    video_rx = [{"frame_seq": 0, "t_recv_ns": 0, "displayable": False}]
+def frames_at(*seconds: float, displayable: bool = True) -> list[dict]:
+    return [
+        {"frame_seq": seq, "t_recv_ns": round(t * 1e9), "displayable": displayable}
+        for seq, t in enumerate(seconds)
+    ]
 
-    stats = metrics.stall_stats(video_rx, 0, 1_000_000_000)
+
+@pytest.mark.parametrize(
+    ("seconds", "stalled_s", "stalls"),
+    [
+        # Two pictures in 30 s used to count as 0 % stalled.
+        ((14.0, 14.1), 14.0 + 15.9, 2),
+        ((29.9,), 29.9, 1),
+        ((0.1,), 29.9, 1),
+        # Up to three frame intervals at an edge are as normal as in the middle.
+        ((0.19, *(0.25 + i / 15 for i in range(444)), 29.81), 0.0, 0),
+    ],
+)
+def test_the_time_before_the_first_and_after_the_last_frame_counts(
+    seconds, stalled_s, stalls
+) -> None:
+    stats = metrics.stall_stats(frames_at(*seconds), 0, 30_000_000_000)
+    assert stats.pct == pytest.approx(100 * (stalled_s - stalls / 15) / 30)
+    assert stats.per_min == 2 * stalls
+
+
+def test_nothing_displayable_is_one_long_stall() -> None:
+    stuck = frames_at(1.0, 2.0, displayable=False)
+    before = frames_at(-2.0, -1.0)  # good pictures, but only during the warm-up
+    for video_rx in (stuck, before):
+        stats = metrics.stall_stats(video_rx, 0, 30_000_000_000)
+        assert stats.pct == pytest.approx(100 * (30 - 1 / 15) / 30)
+        assert (stats.per_min, stats.displayable_fps) == (2.0, 0.0)
+
+
+def test_stall_stats_nan_when_the_receiver_logged_nothing() -> None:
+    """Then nobody knows whether there was a picture: the receiver may not have run."""
+    stats = metrics.stall_stats([], 0, 1_000_000_000)
 
     assert math.isnan(stats.pct)
     assert math.isnan(stats.per_min)
