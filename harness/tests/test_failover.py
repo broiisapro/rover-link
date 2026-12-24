@@ -95,7 +95,8 @@ class Cell:
                 "stream": stream,
             }
 
-        frames = [frame(i, t, "full") for i, t in enumerate(self.full)]
+        # The warm-up has used the first 75 numbers; thumbnails start at 0.
+        frames = [frame(i, t, "full") for i, t in enumerate(self.full, start=5 * FPS)]
         frames += [frame(i, t, "thumbnail") for i, t in enumerate(self.thumbs)]
         jsonl("base/video_rx.jsonl", sorted(frames, key=lambda f: f["t_recv_ns"]))
         jsonl("base/teleop_tx.jsonl", [{"seq": n, "t_sent_ns": at(t)} for n, t, _ in self.teleop])
