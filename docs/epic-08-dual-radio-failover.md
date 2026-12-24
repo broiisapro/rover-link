@@ -102,7 +102,7 @@ The sweep cuts `radio24` for 5 s, once on clean radios and once with normal loss
 
 ## Known limits
 
-- **A dead `radio900` has no replacement.** Control does not move to `radio24` by design. About 60 s into such an outage Zenoh does send it there. Until then the rover's own failsafe stops it after 500 ms without a heartbeat.
+- **A dead `radio900` stops the rover for about a minute.** Its own failsafe stops it after 500 ms without a heartbeat. Zenoh moves control to `radio24` only once it has given up the dead link, which took 50 to 65 s in tests.
 - **Science is not caught up.** Samples due during an outage are delayed or lost.
 - **Only the rover judges the radios.** With the way back dead, no health message reaches the base, so a reader there has to check the age of the last one.
 - **Two networks on one machine share its load.** A busy machine delays both radios at once, which real radios would not do.
