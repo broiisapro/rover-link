@@ -117,6 +117,21 @@ def test_every_node_loads_the_file_after_its_own(tmp_path, monkeypatch, launch_f
         assert asked["parameters"] == [_own_file(asked["package"]), override, *side]
 
 
+def test_the_file_may_name_every_node_of_both_sides(monkeypatch):
+    monkeypatch.delenv("RL_PARAMS_OVERRIDE", raising=False)
+    started = {name for file in LAUNCH_FILES for name in _describe(monkeypatch, file)}
+    assert len(started) > 10
+    assert started <= nodes.known_nodes()
+    assert "monitor_node" not in nodes.known_nodes()
+
+
+@pytest.mark.parametrize("launch_file", LAUNCH_FILES)
+def test_a_misspelt_node_stops_the_launch(tmp_path, monkeypatch, launch_file):
+    _override(tmp_path, monkeypatch, "encoder: {ros__parameters: {key_int_max: 7}}\n")
+    with pytest.raises(ParamsOverrideError, match="no such node"):
+        _describe(monkeypatch, launch_file)
+
+
 @pytest.mark.parametrize("launch_file", LAUNCH_FILES)
 def test_a_missing_file_stops_the_launch(tmp_path, monkeypatch, launch_file):
     monkeypatch.setenv("RL_PARAMS_OVERRIDE", str(tmp_path / "gone.yaml"))

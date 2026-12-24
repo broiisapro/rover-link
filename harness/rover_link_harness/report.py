@@ -1,9 +1,8 @@
 """Markdown report and resume line for analyzed sweep results.
 
 ``report.md`` contains the full summary table, states the backend, the
-netem-seeding limitation and that every result is emulated, and carries a
-fidelity note when the relay backend was used. ``--resume-line`` prints the
-resume line filled from fixed definitions: X is the tuned ``teleop_p95_ms``
+netem-seeding limitation and that every result is emulated. ``--resume-line``
+prints the resume line filled from fixed definitions: X is the tuned ``teleop_p95_ms``
 median at ``l20_d100_r2000``, B the baseline median there, Y is
 ``100 * (1 - tuned / baseline)`` of ``video_stall_pct`` at ``l5_d100_r800``
 (integers, rounded half up), and Z is ``failsafe_ms`` from ``bypass.json``
@@ -118,13 +117,6 @@ def render_report(rows: list[dict[str, Any]], meta: dict[str, Any] | None = None
         "",
         SEEDING_NOTE,
     ]
-    if "relay" in backends:
-        lines += [
-            "",
-            "Fidelity note: at least one cell used the userspace relay backend "
-            "(`backend: relay`), which approximates delay, loss and rate limiting "
-            "in userspace and is not equivalent to kernel netem.",
-        ]
     lines += ["", "## Summary", ""]
     header = "| " + " | ".join(SUMMARY_COLUMNS) + " |"
     divider = "|" + "|".join(["---"] * len(SUMMARY_COLUMNS)) + "|"

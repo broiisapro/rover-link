@@ -1,0 +1,13 @@
+# Example list for scripts/quiet-session.sh, which describes the format:
+#   scripts/quiet-session.sh configs/sweeps/quiet/example.yaml --out ~/quiet-example
+#
+# It measures the quick sweep with its gates. The bypass check comes first
+# because one of the gates reads its result from the folder of the sweep.
+blocks:
+  - name: bypass
+    command: uv run rover-link bypass-check --out "$RESULTS_DIR/quick/bypass.json"
+    minutes: 2
+  - name: quick
+    sweep: configs/sweeps/quick.yaml
+    reps: 1
+    gates: configs/gates/phase1.yaml

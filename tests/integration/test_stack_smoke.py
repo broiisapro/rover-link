@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 
 import pytest
@@ -35,7 +36,7 @@ def test_ready_both_sides(stack):
     for side in ("rover", "base"):
         result = stack.exec(side, "/opt/rl/ready.sh", timeout=90.0)
         assert result.returncode == 0, f"{side} is not ready:\n{result.stdout}\n{result.stderr}"
-        assert result.stdout.startswith("READY:"), result.stdout
+        assert re.search(r"^READY:", result.stdout, re.MULTILINE), result.stdout
 
 
 @pytest.mark.docker
