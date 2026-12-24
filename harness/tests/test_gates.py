@@ -269,7 +269,7 @@ def test_main_returns_one_and_prints_fail(tmp_path: Path, capsys: pytest.Capture
 
 
 def test_undeliverable_baseline_counts_as_worse(tmp_path: Path) -> None:
-    """A baseline too lossy to sample latency loses the comparison (K46)."""
+    """A baseline too lossy to sample latency loses the comparison."""
     rows = base_rows()
     baseline = get_row(rows, "c03_l20_d100_r2000", "baseline")
     baseline["teleop_p95_ms"] = float("nan")

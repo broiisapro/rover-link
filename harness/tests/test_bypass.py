@@ -1,11 +1,14 @@
-"""Unit tests for the bypass and failsafe check (FR-1.22)."""
+"""Unit tests for the bypass and failsafe check."""
 
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
+import pytest
 from rover_link_harness import bypass
+from rover_link_harness.impair.base import ImpairError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -192,6 +195,101 @@ def test_main_with_a_delivered_command_fails(tmp_path, capsys):
     assert code == 1
     assert "BYPASS CHECK FAILED" in captured.err
     assert json.loads(out.read_text())["passed"] is False
+
+
+class SlowDocker:
+    """A stack whose ``docker exec`` answers long after the command has run.
+
+    The rover engages its failsafe 550 ms after the base goes silent, and re-arms
+    1100 ms after it is heard again.
+    """
+
+    MS = 1_000_000
+
+    def __init__(self, io, answer_ms: int, readback_loss: float = 1) -> None:
+        self.io, self.answer_ms, self.readback_loss = io, answer_ms, readback_loss
+        self.now = T_START
+        self.silent = {"rover": False, "base": False}
+        self.log: list[tuple[str, str]] = []
+        self.write("rover/heartbeat_rx.jsonl", [{"t_recv_ns": self.now - 20 * self.MS}])
+        self.sent: list[dict] = []
+        self.got: list[dict] = []
+        self.events: list[dict] = []
+
+    def write(self, name, records):
+        path = self.io.run_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+    def time_ns(self):
+        return self.now
+
+    def sleep(self, seconds):
+        """Commands go out every 50 ms and arrive only while the base can be heard."""
+        end = self.now + int(seconds * 1e9)
+        while self.now < end:
+            self.now = min(end, self.now + 50 * self.MS)
+            command = {"seq": len(self.sent), "t_sent_ns": self.now}
+            self.sent.append(command)
+            if not self.silent["base"]:
+                self.got.append(command | {"t_recv_ns": self.now + 5 * self.MS})
+        self.write("base/teleop_tx.jsonl", self.sent)
+        self.write("rover/teleop_rx.jsonl", self.got)
+        self.write("rover/estop_events.jsonl", self.events)
+
+    def exec_in(self, side, argv, **_):
+        text = " ".join(argv)
+        out = ""
+        for verb, silent in ((" replace ", True), (" add ", True), (" del ", False)):
+            if verb in text and self.silent[side] != silent:
+                self.log.append((side, verb.strip()))
+                self.silent[side] = silent
+                if side == "base":
+                    name, after = ("engaged", 550) if silent else ("rearmed", 1100)
+                    event = {"event": f"failsafe_{name}", "t_ns": self.now + after * self.MS}
+                    self.events.append(event)
+        if "date" in text:
+            out = f"{self.now}\n"
+        if " show " in text:
+            options = {"loss-random": {"loss": self.readback_loss, "correlation": 0}}
+            out = json.dumps([{"kind": "netem", "root": True, "options": options}])
+        self.sleep(self.answer_ms / 1000)
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+
+def slow_check(tmp_path, monkeypatch, **options):
+    io = bypass.ComposeBypassIO(repo_root=tmp_path, run_id="slow")
+    docker = SlowDocker(io, **options)
+    io._clock = docker
+    io.backend._interfaces = {"rover": "eth0", "base": "eth0"}
+    monkeypatch.setattr(io.compose, "exec_in", docker.exec_in)
+    monkeypatch.setattr(io.backend, "_exec_in", docker.exec_in)
+    for step in ("start", "wait_for_teleop", "stop"):
+        monkeypatch.setattr(io, step, lambda: None)
+    return docker, lambda: bypass.run_check(io, tmp_path / "bypass.json")
+
+
+@pytest.mark.parametrize("answer_ms", [10, 200, 1500])
+def test_a_slow_docker_does_not_change_the_result(tmp_path, monkeypatch, answer_ms):
+    """The times come from the container, as the events do, not from when it answered.
+
+    Before, 200 ms per call made the failsafe look faster than it is, and at 1.5 s
+    it engaged "before" the blackout and the check said never.
+    """
+    docker, check = slow_check(tmp_path, monkeypatch, answer_ms=answer_ms)
+    result = check()
+    assert result.failsafe_ms == 550
+    assert result.rearm_ms == 1100
+    assert result.blackout_delivered == 0
+    assert result.passed
+    # The base first: its silence is what starts the watchdog.
+    assert docker.log[0] == ("base", "replace")
+
+
+def test_a_blackout_that_was_not_applied_is_an_error(tmp_path, monkeypatch):
+    _, check = slow_check(tmp_path, monkeypatch, answer_ms=10, readback_loss=0.5)
+    with pytest.raises((bypass.BypassError, ImpairError), match="readback does not match"):
+        check()
 
 
 def test_bypass_matrix_is_the_check_source_of_truth():

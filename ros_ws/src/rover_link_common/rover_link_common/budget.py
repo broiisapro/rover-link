@@ -1,7 +1,7 @@
-"""Bandwidth budget: final signatures. Only the loader is implemented.
+"""Bandwidth budget: the profile loader, the allocator and the token bucket.
 
-The allocator and the token bucket are completed by the link-governor
-workstream; the rules they must satisfy (FR-1.9) are in their docstrings.
+The rules the allocator and the bucket satisfy (FR-1.9) are in their
+docstrings.
 """
 
 from __future__ import annotations
