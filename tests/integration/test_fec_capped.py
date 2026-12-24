@@ -120,5 +120,8 @@ def test_trial(variant):
                 "dropped": queues,
             }
             print("CELL", json.dumps(result), flush=True)
+            for row in rows(run / "rover/governor_trace.jsonl"):
+                if t0 - 20e9 <= row["t"] * 1e9 <= t1:
+                    print("TRACE", rate, variant, json.dumps(row), flush=True)
     finally:
         stack.down()

@@ -282,7 +282,32 @@ class GovernorCore:
             )
         allocation = self._allocate(capacity_kbps, hold)
         self._video_share_kbps = allocation[TopicClass.VIDEO]
+        _before, _slow = self.abr.current_kbps, self.abr._slow_start
         self.abr.step(report, link, allocation[TopicClass.VIDEO], now_s, signals=signals)
+        import json as _json
+        import os as _os
+
+        _base = self.loss_monitor.baseline.loss_pct if self.loss_monitor else None
+        with open(_os.environ["RL_RUN_DIR"] + "/rover/governor_trace.jsonl", "a") as _f:
+            _f.write(
+                _json.dumps(
+                    {
+                        "t": now_s,
+                        "was": _before,
+                        "now": self.abr.current_kbps,
+                        "slow": _slow,
+                        "rx": round(float(report.video_rx_kbps)),
+                        "frame": round(float(report.frame_loss_pct), 1),
+                        "packet": round(float(getattr(report, "packet_loss_pct", -1)), 1),
+                        "base": _base and round(_base, 1),
+                        "rising": signals and signals.loss_rising,
+                        "rtt": round(float(link.rtt_p50_ms)),
+                        "share": round(allocation[TopicClass.VIDEO]),
+                        "cap": round(capacity_kbps),
+                    }
+                )
+                + "\n"
+            )
         tier_hz = tier_hz_for(allocation[TopicClass.TELEMETRY], self.cfg.telemetry_tiers)
         science_kbps = allocation[TopicClass.SCIENCE]
         if hold is not None and not hold.waiting:

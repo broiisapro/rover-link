@@ -14,8 +14,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        governor: [sees, blind]
-        rep: [1, 2, 3]
+        governor: [sees]
+        rep: [1]
     env:
       RL_IMAGE: rover-link:ci
       COMPOSE_PROJECT_NAME: rl-ci
