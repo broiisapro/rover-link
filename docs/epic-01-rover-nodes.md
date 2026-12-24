@@ -90,6 +90,11 @@ outage stays behind the plan by the distance it missed.
   the simulator refuses to act on a command older than 300 ms, logging each
   discard. A command exactly at 300 ms is still accepted; the tests pin that
   boundary independently of the module constant.
+- **Commands expire.** An accepted command drives the rover for 500 ms after it
+  was sent (`cmd_timeout_ms`, 0 for no limit); then the rover stands still until
+  the next one. Heartbeats can arrive while commands don't, and until this rule
+  the rover then kept following its last command. It is not a failsafe: nothing
+  is logged as one and nothing has to be re-armed.
 - **The failsafe engages on startup silence.** Silence is measured from
   `start_ns` until the first heartbeat, so a rover whose heartbeat path is dead
   from the start reports `LINK_LOSS` and never acts on teleop commands. A stack

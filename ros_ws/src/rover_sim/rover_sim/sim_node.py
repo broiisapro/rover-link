@@ -39,7 +39,7 @@ from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import EStop, Heartbeat, LinkMode, RoverState, TeleopCommand
 
-from rover_sim.commands import CommandFilter
+from rover_sim.commands import DEFAULT_TIMEOUT_NS, CommandFilter
 from rover_sim.drive_source import DriveSource
 from rover_sim.estop_gate import EstopGate
 from rover_sim.heartbeats import HeartbeatFilter
@@ -78,6 +78,11 @@ def main() -> None:
         )
 
         node.declare_parameter("tier_hz", DEFAULT_TIER_HZ)
+        node.declare_parameter("cmd_timeout_ms", DEFAULT_TIMEOUT_NS // 1_000_000)
+        cmd_timeout_ns = int(node.get_parameter("cmd_timeout_ms").value) * 1_000_000
+        if cmd_timeout_ns < 0:
+            node.get_logger().error("cmd_timeout_ms must be 0 (no limit) or more")
+            raise SystemExit(2)
         watchdog = Watchdog(start_ns=events.now_ns())
         estop_gate = EstopGate()
         heartbeats = HeartbeatFilter()
@@ -85,7 +90,7 @@ def main() -> None:
         odometry = OdometryPublisher(node)
         state = {
             "pose": Pose(),
-            "filter": CommandFilter(),
+            "filter": CommandFilter(timeout_ns=cmd_timeout_ns),
             "elapsed_s": 0.0,
             "seq": 0,
             "tier_hz": float(node.get_parameter("tier_hz").value),
@@ -136,7 +141,7 @@ def main() -> None:
             state["elapsed_s"] += dt
             watchdog.update(now_ns)
             log_estop_events()
-            teleop = (state["filter"].linear_x, state["filter"].angular_z)
+            teleop = state["filter"].velocity(now_ns)
             state["applied_v"], state["applied_w"] = drive.velocity(now_ns, watchdog.state, teleop)
             state["pose"] = step(state["pose"], state["applied_v"], state["applied_w"], dt)
             odometry.publish(state["pose"], state["applied_v"], state["applied_w"])
@@ -145,7 +150,7 @@ def main() -> None:
             before = drive.mode
             if drive.on_mode(events.now_ns(), message.mode):
                 # The last command from before the outage must not come back.
-                state["filter"] = CommandFilter()
+                state["filter"] = CommandFilter(timeout_ns=cmd_timeout_ns)
             if drive.mode != before:
                 node.get_logger().info(f"mode: {before} -> {drive.mode}")
 
