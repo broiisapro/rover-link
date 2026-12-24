@@ -36,6 +36,12 @@ def tracked_files() -> list[str]:
     return [name for name in result.stdout.decode().split("\0") if name]
 
 
+def test_mobility_is_the_folder_the_trace_came_from():
+    """The files don't say how the phone moved; only the archive's folders do."""
+    raca = [trace for trace in MANIFEST.traces if trace.kind == "raca4g"]
+    assert raca and all(trace.member.split("/")[1] == trace.mobility for trace in raca)
+
+
 def test_enough_traces_from_each_source():
     kinds = Counter(trace.kind for trace in MANIFEST.traces)
     assert kinds["mahimahi"] >= 6
