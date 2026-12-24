@@ -147,6 +147,11 @@ def test_details(details, tmp_path, capsys):
         samples = [{"seq": n, "t_sent_ns": 50 if n == 0 else 150} for n in range(science + 1)]
         samples.append(samples[-1])  # a duplicate
         (folder / "base" / "science_rx.jsonl").write_text("\n".join(map(json.dumps, samples)))
+        for side, restarts in (("rover", rep - 1), ("base", 1)):
+            events = [{"event": "session_lost", "t_ns": 20}]
+            events += [{"event": "router_restarted", "t_ns": 30}] * restarts
+            text = "".join(json.dumps(event) + "\n" for event in events)
+            (folder / side / "zenoh_events.jsonl").write_text(text)
         return {
             "condition_id": "c04_l5_d100_r800",
             "profile": setting,
@@ -175,6 +180,7 @@ def test_details(details, tmp_path, capsys):
     second = cells[1]
     assert (second["video_low_300_pct"], second["video_low_400_pct"]) == ("50.0", "60.0")
     assert second["science_arrived"] == "7"
+    assert [c["router_restarts"] for c in cells[:3]] == ["1", "2", "3"]
     assert (second["load_before"], second["load_max"]) == ("2.5", "9.0")
     assert second["video_stall_pct"] == "10"
 

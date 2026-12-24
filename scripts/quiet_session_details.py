@@ -6,7 +6,9 @@ Reads every sweep in the folder and writes two tables to ``details/`` in it:
 
 - ``cells.csv``: summary.csv of all sweeps, plus the load just before and the
   highest during the cell, the shares of video frames sent at 300 and at 400
-  kbit/s or less with the median bitrate, and how many science samples arrived.
+  kbit/s or less with the median bitrate, how often a router had to be restarted
+  (at any time in the cell: such a cell says little about the setting), and how
+  many science samples arrived.
   (``science_delivery`` is a share of what was sent, and some settings change
   how much is sent.)
 - ``medians.csv``: one line per condition and setting, with the median of its
@@ -38,6 +40,15 @@ def records(path: Path, lo: int, hi: int) -> list[dict]:
     return [row for row in rows if lo <= row["t_sent_ns"] <= hi]
 
 
+def router_restarts(folder: Path) -> int:
+    count = 0
+    for side in ("rover", "base"):
+        path = folder / side / "zenoh_events.jsonl"
+        lines = path.read_text().splitlines() if path.exists() else []
+        count += sum(json.loads(line)["event"] == "router_restarted" for line in lines if line)
+    return count
+
+
 def cell_details(folder: Path) -> dict:
     condition = json.loads((folder / "condition.json").read_text())
     stats = json.loads((folder / "host_stats.json").read_text())
@@ -59,6 +70,7 @@ def cell_details(folder: Path) -> dict:
             f"video_low_{limit}_pct": round(100 * (rates <= limit).mean(), 1)
             for limit in LOW_RATES_KBPS
         },
+        "router_restarts": router_restarts(folder),
         "science_arrived": len(science),
     }
 
