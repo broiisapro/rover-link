@@ -223,7 +223,7 @@ def _mean(values: list[float]) -> float:
 
 
 def summarize_cell(cell_dir: Path) -> SummaryRow:
-    """Read one cell's streams and return the FR-1.19 summary row.
+    """Read one cell's streams and return its ``summary.csv`` row.
 
     Latency values are NaN when delivery is below 0.05; gates treat NaN as FAIL.
     Missing streams yield NaN (or 0 for the integer counters) instead of an
@@ -232,7 +232,7 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
     ``readback_ok`` requires a matching ``tc -j`` readback for both
     sides, ``bag_ok`` requires both bags to be readable with a non-empty
     ``/rl/rover/state`` and ``/rl/link/quality/rover``, and ``contended`` is
-    ``load_avg_max > 8`` from ``host_stats.json`` (decision K26).
+    ``load_avg_max > 8`` from ``host_stats.json``.
     """
     condition = ConditionJson.model_validate_json((cell_dir / "condition.json").read_text())
     t_lo_ns = condition.t_warm_ns

@@ -1,4 +1,4 @@
-"""Markdown report and resume line for analyzed sweep results (FR-1.19, FR-1.24).
+"""Markdown report and resume line for analyzed sweep results.
 
 ``report.md`` contains the full summary table, states the backend, the
 netem-seeding limitation and that every result is emulated, and carries a
@@ -9,7 +9,7 @@ median at ``l20_d100_r2000``, B the baseline median there, Y is
 (integers, rounded half up), and Z is ``failsafe_ms`` from ``bypass.json``
 when the file is present. A contended row, or a NaN on the tuned side, refuses
 the line with an error. A baseline teleop NaN is accepted only when the
-baseline delivery is below :data:`UNDELIVERABLE_DELIVERY` (decision K46); the
+baseline delivery is below :data:`UNDELIVERABLE_DELIVERY`; the
 stock clause then reads ``stock: under 5% delivered`` instead of a number.
 """
 
@@ -167,7 +167,7 @@ def _aggregate(
 
 
 def _is_undeliverable(rows: list[dict[str, Any]], column: str) -> bool:
-    """True when a NaN metric is explained by delivery below 0.05 (K46)."""
+    """True when a NaN metric is explained by delivery below 0.05."""
     delivery_column = DELIVERY_FOR_METRIC.get(column)
     if delivery_column is None:
         return False

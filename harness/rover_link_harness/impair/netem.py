@@ -7,14 +7,14 @@ The module is split so the interesting logic is pure and unit-testable:
 - ``parse_readback(tc_json)`` normalises the JSON from ``tc -j qdisc show``
   into the same units the condition is expressed in.
 - ``readback_matches(params, readback)`` is the single implementation of
-  "does this readback match the requested condition" (decision K29); the
+  "does this readback match the requested condition"; the
   analysis imports it for ``readback_ok``.
 - ``NetemBackend`` runs the commands in both containers through an injected
   ``ContainerExec`` callable, resolves each side's radio interface with
   ``ip -o route get <peer-ip>`` and raises :class:`ImpairError` on any
   readback mismatch.
 
-Units follow decision K19, copied from the kickoff ``tc -j`` fixtures:
+Units follow what ``tc -j`` was recorded printing (see the test fixtures):
 
 - delay and jitter are reported in **seconds** by ``tc``;
 - rate is reported in **bytes per second**;
@@ -76,7 +76,7 @@ def _number(value: float) -> str:
 def build_netem_args(params: ConditionParams) -> list[str]:
     """Render the arguments after ``netem`` for ``tc qdisc replace``.
 
-    Order matches FR-1.17: ``delay <d>ms [<j>ms distribution normal]
+    The order is fixed: ``delay <d>ms [<j>ms distribution normal]
     loss <p>% | loss gemodel <p> <r> <1-h> <1-k> rate <r>kbit limit <n>``.
     """
     args = ["delay", f"{params.delay_ms}ms"]
@@ -174,7 +174,7 @@ def parse_readback(tc_json: list | dict) -> dict:
 def readback_matches(params: ConditionParams, readback: list | dict) -> bool:
     """True when a parsed ``tc -j`` readback matches the requested condition.
 
-    Tolerances (decision K19): delay and jitter within ±0.5 ms, Bernoulli loss
+    Tolerances: delay and jitter within ±0.5 ms, Bernoulli loss
     within ±0.001, rates exact after unit conversion, GE parameters within
     ±0.001. For gemodel conditions the average ``loss_pct`` is not compared;
     the model parameters are. When no rate is requested, a rate clause in the

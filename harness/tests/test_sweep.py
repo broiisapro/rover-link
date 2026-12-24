@@ -128,7 +128,7 @@ class FakeRun:
             return _completed(
                 commands,
                 stdout=(
-                    '{"Name":"rl-agent-d-rover-1","CPUPerc":"12.50%",'
+                    '{"Name":"rover-link-rover-1","CPUPerc":"12.50%",'
                     '"MemUsage":"120.0MiB / 15.6GiB"}\n'
                 ),
             )
@@ -552,7 +552,7 @@ def test_host_stats_collector_parses_uptime_and_stats(tmp_path):
     assert collector.load_samples == [3.5]
     assert len(collector.docker_stats) == 1
     entry = collector.docker_stats[0]
-    assert entry["name"] == "rl-agent-d-rover-1"
+    assert entry["name"] == "rover-link-rover-1"
     assert entry["cpu_pct"] == pytest.approx(12.5)
     assert entry["mem_mib"] == pytest.approx(120.0)
 
