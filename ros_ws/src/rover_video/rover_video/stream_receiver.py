@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from rover_video.keyframe import KeyframeRequest, KeyframeRequester
-from rover_video.nal import is_keyframe
+from rover_video.nal import is_keyframe, recovery_frame_cnt
 from rover_video.receiver import (
     DuplicateFilter,
     ReceiverCore,
@@ -37,6 +37,7 @@ class _Pending:
     frame_seq: int
     keyframe: bool
     t_recv_ns: int
+    recovery_frame_cnt: int | None
 
 
 class StreamReceiver:
@@ -83,10 +84,13 @@ class StreamReceiver:
         codec = str(msg.codec) or "h264"
         data = bytes(msg.data)
         keyframe = is_keyframe(codec, data)
+        recovery = recovery_frame_cnt(codec, data)
         if self._dedupe.is_restart(frame_seq):
             self._restart(frame_seq)
         self._stats.note_frame(frame_seq, t_recv_ns, len(data))
-        self._request(self._requester.on_frame(frame_seq, keyframe, t_recv_ns))
+        # The start of a refresh cycle answers a request just like a keyframe.
+        answer = keyframe or recovery is not None
+        self._request(self._requester.on_frame(frame_seq, answer, t_recv_ns))
 
         # The second copy of a frame is dropped before decoding (the keyframe
         # requester already ignores it and keeps its gap state).
@@ -96,7 +100,7 @@ class StreamReceiver:
                 self._log_info(f"duplicate video frame_seq={frame_seq}; ignoring the copy")
             return
 
-        pending = _Pending(frame_seq, keyframe, int(t_recv_ns))
+        pending = _Pending(frame_seq, keyframe, int(t_recv_ns), recovery)
         if not self._ensure_decoder(codec):
             self._complete(pending, decode_ok=False, t_decoded_ns=None)
             return
@@ -179,6 +183,7 @@ class StreamReceiver:
             pending.keyframe,
             decode_ok,
             t_decoded_ns,
+            pending.recovery_frame_cnt,
         )
         self._write_record(record.to_json())
 

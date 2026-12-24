@@ -7,6 +7,10 @@ frames are thrown away, so a switch never waits for an encoder to start.
 Each stream numbers the frames it sends. Frames that were never sent take no
 number, because the receiver reads a missing number as a loss. The full stream
 comes back with a keyframe: frames before one could not be displayed anyway.
+With intra refresh there is none to come, so it comes back at the start of a
+refresh cycle and leaves out one number. The first frames of the cycle still
+refer to pictures that were never sent, and the gap makes the base wait until
+the cycle is complete.
 
 No ROS or GStreamer here; the encoder node passes in the encoders and the
 function that publishes a frame.
@@ -19,6 +23,7 @@ from collections.abc import Callable
 from typing import Any
 
 from rover_video.duplicate import DuplicateCopy, FrameDuplicator
+from rover_video.nal import recovery_frame_cnt
 
 FULL = "full"
 THUMBNAIL = "thumbnail"
@@ -99,12 +104,14 @@ class VideoSender:
             self._send_full(unit)
 
     def _send_full(self, unit: Any) -> None:
+        codec, bitrate_kbps = self._full.codec, self._full.bitrate_kbps
         if self._waiting_for_keyframe:
             if not unit.keyframe:
-                return
+                if recovery_frame_cnt(codec, unit.data) is None:
+                    return
+                self._full_seq += 1
             self._waiting_for_keyframe = False
         self._full_seq += 1
-        codec, bitrate_kbps = self._full.codec, self._full.bitrate_kbps
         t_sent_ns = self._send(FULL, unit, self._full_seq, codec, bitrate_kbps)
         if self._duplicator.should_duplicate(bitrate_kbps):
             self._duplicator.schedule(

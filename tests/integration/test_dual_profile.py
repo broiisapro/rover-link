@@ -87,6 +87,29 @@ def _wait_for_rate(stack: Compose, radio: str, wanted: float) -> tuple[float, fl
             return rate, took
 
 
+@pytest.fixture(scope="module")
+def normal(dual) -> dict[str, float]:
+    """What each radio carries before any outage, in bytes a second.
+
+    Measured once and not at the start of each test: for a while after an outage
+    a radio can still carry traffic of the other one. The smallest of a few
+    values, because the nodes announce themselves at the start.
+    """
+    stack, _ = dual
+    rates = {radio: min(_rate(stack, radio) for _ in range(5)) for radio in ("radio900", "radio24")}
+    print(f"normal B/s: {rates}")
+    return rates
+
+
+def _wait_until_quiet(stack: Compose, radio: str, limit: float) -> tuple[float, float]:
+    start = time.monotonic()
+    while True:
+        rate = _rate(stack, radio)
+        took = time.monotonic() - start
+        if rate <= limit or took > BACK_WITHIN_S:
+            return rate, took
+
+
 def _longest_gap_ms(path: Path, start_ns: int, end_ns: int) -> float:
     times = [start_ns]
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -123,10 +146,10 @@ def test_routers_open_four_links_in_order(dual):
 
 
 @pytest.mark.docker
-def test_a_long_outage_of_the_video_radio_does_not_reach_control(dual):
+def test_a_long_outage_of_the_video_radio_does_not_reach_control(dual, normal):
     """Every link shares one Zenoh session, so a dead radio can stop the other one."""
     stack, run_dir = dual
-    before = _rate(stack, "radio24")
+    before = normal["radio24"]
     assert before > 20_000
 
     start_ns = time.time_ns()
@@ -135,22 +158,26 @@ def test_a_long_outage_of_the_video_radio_does_not_reach_control(dual):
     end_ns = time.time_ns()
     _restore(stack, "radio24")
     rate, took = _wait_for_rate(stack, "radio24", before / 2)
+    control, control_took = _wait_until_quiet(stack, "radio900", normal["radio900"] * 2)
 
     gaps = {
         name: _longest_gap_ms(run_dir / "rover" / f"{name}_rx.jsonl", start_ns, end_ns)
         for name in ("heartbeat", "teleop")
     }
     print(
-        f"longest gap in ms: {gaps}; radio24 {before:.0f} B/s, then {rate:.0f} after {took:.0f} s"
+        f"longest gap in ms: {gaps}; radio24 {before:.0f} B/s, then {rate:.0f} after {took:.0f} s; "
+        f"radio900 {control:.0f} B/s another {control_took:.0f} s later"
     )
     assert max(gaps.values()) < FAILSAFE_MS
     assert rate >= before / 2, "radio24 is back, but nothing uses it"
+    assert control <= normal["radio900"] * 2, "radio24 is back, but radio900 still has its traffic"
 
 
 @pytest.mark.docker
-def test_the_control_radio_is_used_again_after_an_outage(dual):
+def test_the_control_radio_is_used_again_after_an_outage(dual, normal):
     stack, _ = dual
-    before = _rate(stack, "radio900")
+    before = normal["radio900"]
+    assert before > 1_000
     _cut(stack, "radio900")
     time.sleep(OUTAGE_S)
     _restore(stack, "radio900")

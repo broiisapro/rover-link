@@ -158,3 +158,9 @@ def test_optional_fields_have_defaults(tmp_path):
 def test_bad_optional_fields_raise(tmp_path, fields, message):
     with pytest.raises(ValueError, match=message):
         topics.load(_write_table(tmp_path, **fields))
+
+
+def test_heartbeat_carries_the_estop_state():
+    # Off by default, so a sender that does not know the field yet stops nothing.
+    heartbeat = topics.msg_class(topics.by_name()["/rl/estop/heartbeat"])()
+    assert heartbeat.estop_engaged is False

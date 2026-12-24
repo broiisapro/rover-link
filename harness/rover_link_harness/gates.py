@@ -1,14 +1,17 @@
-"""Declarative gate evaluation for analyzed sweep results (FR-1.20).
+"""Declarative gate evaluation for analyzed sweep results.
 
 A gates file (``configs/gates/phase1.yaml``) lists gates; each gate is either a
 list of checks against ``summary.csv`` or a ``bypass`` block read from
-``bypass.json`` (decision K28). Checks select rows by condition and/or profile,
+``bypass.json``. Checks select rows by condition and/or profile,
 aggregate a column over reps (median) or apply the comparison to every selected
 row, and optionally compare against another profile. NaN anywhere in the data a
 check uses fails that check; gates print one line each and the run exits 0 only
 when every gate passes.
 
-One exception, for profile comparisons only (decision K46): when a gate asks
+Rows of variants (``tuned:key3``) are experiments: a check sees them only when it
+names one as its profile, so trying a setting can neither pass nor fail a gate.
+
+One exception, for profile comparisons only: when a gate asks
 whether a lower-is-better metric is smaller than another profile's, and that
 other profile's value is NaN because its delivery for the same rows is below
 the latency threshold, the other profile is reported as undeliverable and the
@@ -31,7 +34,7 @@ SUMMARY_FILE = "summary.csv"
 BYPASS_FILE = "bypass.json"
 
 # Below this delivery ratio a cell's latency is undefined and the analysis
-# writes NaN (rover_link_harness.metrics, PRD section 5).
+# writes NaN (rover_link_harness.metrics).
 UNDELIVERABLE_DELIVERY = 0.05
 
 # Delivery column that decides whether a latency column can be compared at
@@ -88,6 +91,8 @@ def _compare(value: Any, op: str, target: Any) -> bool:
 def _select_rows(rows: list[dict], condition: str | None, profile: str | None) -> list[dict]:
     selected = []
     for row in rows:
+        if profile is None and ":" in str(row.get("profile")):
+            continue
         if condition is not None and str(row.get("condition_id")) != condition:
             continue
         if profile is not None and str(row.get("profile")) != profile:
@@ -112,7 +117,7 @@ def _row_label(condition: str | None, profile: str | None) -> str:
 def _undeliverable_comparison(
     check: dict, other_rows: list[dict], left: float, agg: str
 ) -> tuple[bool, str] | None:
-    """Apply the undeliverable-comparator rule (K46).
+    """Apply the undeliverable-comparator rule.
 
     Returns the result when the comparator's NaN is explained by a delivery
     ratio below :data:`UNDELIVERABLE_DELIVERY` in a lower-is-better
