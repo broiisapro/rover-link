@@ -3,7 +3,9 @@
 The module is split so the interesting logic is pure and unit-testable:
 
 - ``build_netem_args(params)`` renders a :class:`ConditionParams` into the
-  arguments that follow ``netem`` in a ``tc qdisc replace`` command.
+  arguments that follow ``netem`` in a ``tc qdisc`` command.
+- ``build_queue_args(params)`` renders the rate limit and the queue in front of
+  it, a ``tbf`` below netem.
 - ``parse_readback(tc_json)`` normalises the JSON from ``tc -j qdisc show``
   into the same units the condition is expressed in.
 - ``readback_matches(params, readback)`` is the single implementation of
@@ -13,6 +15,12 @@ The module is split so the interesting logic is pure and unit-testable:
   ``ContainerExec`` callable, resolves each side's radio interface with
   ``ip -o route get <peer-ip>`` and raises :class:`ImpairError` on any
   readback mismatch.
+
+Why the rate is not netem's own: netem's ``limit`` counts packets, and among them
+those that only wait out their delay. A limit of 10 with 300 ms of delay passes
+33 packets a second, so a link with 90 % of its capacity free lost most of them.
+``tbf`` counts only bytes that wait for the link. An explicit ``limit_pkts``
+still means netem's own rate and limit.
 
 Units follow what ``tc -j`` was recorded printing (see the test fixtures):
 
@@ -42,8 +50,14 @@ SIDES: tuple[str, ...] = ("rover", "base")
 PEER: dict[str, str] = {"rover": "base", "base": "rover"}
 
 MSS_BYTES = 1500
+FRAME_BYTES = 1514  # with its Ethernet header, as the kernel counts it
 BUFFER_FRACTION = 0.1
 MIN_LIMIT_PKTS = 10
+# The smallest burst that lets a full packet pass keeps the rate steady.
+BURST_BYTES = 1600
+# Room for every packet under way; netem's default of 1000 is one more limit.
+DELAY_LINE_PKTS = 10_000
+QUEUE_TOLERANCE_BYTES = 16
 
 DELAY_TOLERANCE_MS = 0.5
 LOSS_TOLERANCE = 0.001
@@ -58,10 +72,9 @@ _NO_QDISC_MARKERS = (
 
 
 def default_limit(rate_kbit: int | float | None) -> int | None:
-    """Default netem ``limit``: about 100 ms of full-size packets.
+    """Length of the queue in full-size packets: about 100 ms, at least 10.
 
-    Returns ``None`` when there is no rate clause, so the builder omits the
-    option and netem's own default applies.
+    Returns ``None`` when there is no rate, because then nothing queues.
     """
     if not rate_kbit:
         return None
@@ -69,15 +82,52 @@ def default_limit(rate_kbit: int | float | None) -> int | None:
     return max(MIN_LIMIT_PKTS, packets)
 
 
+def queue_bytes(rate_kbit: int | float) -> int:
+    """Size of the queue in front of a rate limit."""
+    return (default_limit(rate_kbit) or MIN_LIMIT_PKTS) * FRAME_BYTES
+
+
+def has_byte_queue(params: ConditionParams) -> bool:
+    return bool(params.rate_kbit) and params.limit_pkts is None
+
+
+def build_queue_args(params: ConditionParams) -> list[str] | None:
+    """Render the ``tbf`` below netem, or None when the condition needs none."""
+    if not has_byte_queue(params):
+        return None
+    rate = int(params.rate_kbit)
+    limit = queue_bytes(rate)
+    return ["tbf", "rate", f"{rate}kbit", "burst", str(BURST_BYTES), "limit", str(limit)]
+
+
+def qdisc_commands(
+    interface: str, params: ConditionParams, *, verb: str = "add", handle: str = "1:"
+) -> list[list[str]]:
+    """The ``tc`` commands that put a condition on an interface, in order."""
+    root = ["tc", "qdisc", verb, "dev", interface, "root", "handle", handle]
+    commands = [[*root, "netem", *build_netem_args(params)]]
+    queue = build_queue_args(params)
+    if queue is not None:
+        below = ["parent", f"{handle}1", "handle", "10:"]
+        commands.append(["tc", "qdisc", "add", "dev", interface, *below, *queue])
+    return commands
+
+
 def _number(value: float) -> str:
     return f"{value:g}"
 
 
+def _percent(fraction: float) -> str:
+    """A probability as tc wants it: a bare number would be read as a percentage."""
+    return f"{_number(fraction * 100)}%"
+
+
 def build_netem_args(params: ConditionParams) -> list[str]:
-    """Render the arguments after ``netem`` for ``tc qdisc replace``.
+    """Render the arguments after ``netem`` for ``tc qdisc``.
 
     The order is fixed: ``delay <d>ms [<j>ms distribution normal]
-    loss <p>% | loss gemodel <p> <r> <1-h> <1-k> rate <r>kbit limit <n>``.
+    loss <p>% | loss gemodel <p>% <r>% <1-h>% <1-k>% [rate <r>kbit] [limit <n>]``.
+    The rate is only here when the condition asks for a limit in packets.
     """
     args = ["delay", f"{params.delay_ms}ms"]
     if params.jitter_ms:
@@ -89,18 +139,19 @@ def build_netem_args(params: ConditionParams) -> list[str]:
         args += [
             "loss",
             "gemodel",
-            _number(ge.p),
-            _number(ge.r),
-            _number(1 - ge.h),
-            _number(1 - ge.k),
+            _percent(ge.p),
+            _percent(ge.r),
+            _percent(1 - ge.h),
+            _percent(1 - ge.k),
         ]
     else:
         args += ["loss", f"{_number(params.loss_pct)}%"]
+    if has_byte_queue(params):
+        return [*args, "limit", str(DELAY_LINE_PKTS)]
     if params.rate_kbit:
         args += ["rate", f"{int(params.rate_kbit)}kbit"]
-    limit = params.limit_pkts if params.limit_pkts is not None else default_limit(params.rate_kbit)
-    if limit is not None:
-        args += ["limit", str(int(limit))]
+    if params.limit_pkts is not None:
+        args += ["limit", str(int(params.limit_pkts))]
     return args
 
 
@@ -139,6 +190,7 @@ def parse_readback(tc_json: list | dict) -> dict:
         "ge": None,
         "rate_kbit": None,
         "limit_pkts": None,
+        "queue_bytes": None,
     }
     if entry is None:
         return parsed
@@ -168,6 +220,14 @@ def parse_readback(tc_json: list | dict) -> dict:
     limit = options.get("limit")
     if limit is not None:
         parsed["limit_pkts"] = int(limit)
+
+    for queue in tc_json:
+        if isinstance(queue, dict) and queue.get("kind") == "tbf":
+            shown = queue["options"]
+            # tc shows the limit as the time the queue takes to drain, in us.
+            waiting = float(shown["lat"]) / 1e6 * float(shown["rate"])
+            parsed["rate_kbit"] = float(shown["rate"]) * 8.0 / 1000.0
+            parsed["queue_bytes"] = round(waiting + float(shown["burst"]))
     return parsed
 
 
@@ -178,8 +238,10 @@ def readback_matches(params: ConditionParams, readback: list | dict) -> bool:
     within ±0.001, rates exact after unit conversion, GE parameters within
     ±0.001. For gemodel conditions the average ``loss_pct`` is not compared;
     the model parameters are. When no rate is requested, a rate clause in the
-    readback is a mismatch. ``limit`` is compared only when the request
-    produces one (an explicit ``limit_pkts`` or a default from the rate).
+    readback is a mismatch. With a rate, the queue has to be the one in bytes, or
+    netem's own when the request has a ``limit_pkts``: cells that were measured
+    with netem's default limit do not match, because it dropped packets that the
+    condition does not ask for.
     """
     data = parse_readback(readback)
     if not data.get("present"):
@@ -213,12 +275,14 @@ def readback_matches(params: ConditionParams, readback: list | dict) -> bool:
     elif readback_rate:
         return False
 
-    expected_limit = (
-        params.limit_pkts if params.limit_pkts is not None else default_limit(params.rate_kbit)
-    )
-    if expected_limit is not None and data.get("limit_pkts") != int(expected_limit):
+    shown_queue = data.get("queue_bytes")
+    if has_byte_queue(params):
+        if shown_queue is None:
+            return False
+        return abs(shown_queue - queue_bytes(params.rate_kbit)) <= QUEUE_TOLERANCE_BYTES
+    if shown_queue is not None:
         return False
-    return True
+    return params.limit_pkts is None or data.get("limit_pkts") == int(params.limit_pkts)
 
 
 def _one_line(text: str) -> str:
@@ -301,25 +365,13 @@ class NetemBackend:
 
     def apply(self, cond: ConditionParams) -> Readback:
         """Apply the condition to both radio egress paths and verify readback."""
-        args = build_netem_args(cond)
         interfaces = {side: self.interface(side) for side in self._sides}
         for side in self._sides:
             # replace/change keep clauses the new specification omits, so the
             # qdisc is rebuilt from scratch for every condition.
             self._delete_root_qdisc(side, interfaces[side])
-            self._run(
-                side,
-                [
-                    "tc",
-                    "qdisc",
-                    "add",
-                    "dev",
-                    interfaces[side],
-                    "root",
-                    "netem",
-                    *args,
-                ],
-            )
+            for command in qdisc_commands(interfaces[side], cond):
+                self._run(side, command)
         return self.verify(cond)
 
     def verify(self, cond: ConditionParams) -> Readback:

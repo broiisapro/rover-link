@@ -15,7 +15,10 @@ ComposeFiles = Annotated[
     typer.Option(
         "--compose",
         metavar="FILE",
-        help="Compose file to layer over docker/compose.yaml. Repeat it to add more, in order.",
+        help=(
+            "Compose file to layer over docker/compose.yaml, relative to the repository. "
+            "Repeat it to add more, in order."
+        ),
     ),
 ]
 

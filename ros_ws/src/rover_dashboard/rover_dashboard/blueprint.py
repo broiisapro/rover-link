@@ -1,8 +1,9 @@
 """The committed 2x3 dashboard blueprint (FR-1.21).
 
 Six views in a three-column grid, so the viewer lays them out as two rows:
-trajectory and pose, link scalars, class rates, video bitrate, decoded video,
-and stall plus e-stop. Sent as the default blueprint of every recording.
+trajectory and pose with breadcrumbs and goal, link scalars, class rates, video
+bitrate, decoded video, and the states and modes that change. Sent as the
+default blueprint of every recording.
 """
 
 from __future__ import annotations
@@ -17,7 +18,12 @@ def views() -> list[rrb.View]:
     return [
         rrb.Spatial2DView(
             origin="/rover",
-            contents=["/rover/trajectory", "/rover/pose"],
+            contents=[
+                "/rover/trajectory",
+                "/rover/pose",
+                "/rover/breadcrumbs",
+                "/rover/nav_goal",
+            ],
             name="Trajectory and pose",
         ),
         rrb.TimeSeriesView(origin="/link", name="Link scalars"),
@@ -26,8 +32,8 @@ def views() -> list[rrb.View]:
         rrb.Spatial2DView(origin="/video/decoded", name="Decoded video"),
         rrb.TextLogView(
             origin="/",
-            contents=["/video/stall", "/rover/estop_state"],
-            name="Stall and e-stop",
+            contents=["/video/stall", "/rover/estop_state", "/video/mode", "/rover/mode"],
+            name="States and modes",
         ),
     ]
 

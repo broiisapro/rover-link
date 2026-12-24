@@ -11,7 +11,7 @@ Create every shared file and freeze every contract before parallel work starts, 
 - **Container side.** One `linux/arm64` image, pinned by digest to `ros:jazzy-ros-base-noble`, installs every Phase 1 apt package in one layer, records installed versions in `/opt/rl/dpkg.txt` and `/opt/rl/pip.txt`, and builds the ROS workspace at image build time. `ros2` works directly in `docker compose exec` through a small wrapper.
 - **ROS packages.** `rover_link_msgs` holds the twelve messages. `rover_link_common` provides `TopicClass`, the topic table loader, `qos.profile_for` (the only place a QoS profile is built), the wall-clock event writer, a byte counter and the budget signatures. Every node of both launch files exists and, until its workstream lands, publishes placeholder messages at 1 Hz on the topics it owns, which already exercises discovery and the radio path.
 - **Topology.** `docker compose --project-directory . -f docker/compose.yaml` starts `rover` (only on the internal `radio` network) and `base` (`radio` + `ground`). Each container runs its own Zenoh router; nodes are clients of the local router; scouting is off; the base router connects to the rover router, so the router link is the only path across the radio. The entrypoint builds the router's endpoints from `configs/profiles/<profile>/endpoints.yaml`, and `/opt/rl/ready.sh` waits until every subscribed topic has delivered a message.
-- **CI.** `host-tests`, `ros-build-test` and `integration-smoke` run on self-hosted macOS ARM64 runners for every pull request and every push to `main`.
+- **CI.** `host-tests`, `ros-build-test` and `integration-smoke` run on GitHub's own ARM64 machines for every pull request and every push to `main`. (This epic first used a self-hosted runner; that ended when the repository became public.)
 
 ## Key decisions and reasoning
 
@@ -30,7 +30,7 @@ Create every shared file and freeze every contract before parallel work starts, 
 ## Deviations from the plan
 
 - Compose is always run with `--project-directory .` from the repository root so the root `.env` and relative paths apply.
-- The netem probe prints `netem: available` or `netem: unavailable -> backend=relay` on its first line and the detail on the second.
+- The netem probe prints `netem: available` or `netem: unavailable` on its first line and the detail on the second. The userspace relay that was planned for kernels without netem was never built.
 - `qos_profiles.yaml` supports per-topic overrides (needed for the e-stop heartbeat).
 - The CI integration job runs in parallel across runners with per-run project names instead of one global queue.
 

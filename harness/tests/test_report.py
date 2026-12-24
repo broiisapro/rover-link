@@ -166,6 +166,16 @@ def test_resume_line_refuses_contended_data() -> None:
         report.render_resume_line(rows, None)
 
 
+def test_resume_line_ignores_variants_of_a_profile() -> None:
+    rows = resume_rows()
+    for row in resume_rows():
+        if row["profile"] == "tuned":
+            variant = {"teleop_p95_ms": 1.0, "video_stall_pct": 0.0, "contended": True}
+            rows.append(row | variant | {"profile": "tuned:no_fec"})
+
+    assert report.render_resume_line(rows, {"failsafe_ms": 520.0}) == EXPECTED_LINE
+
+
 def test_resume_line_refuses_nan() -> None:
     rows = resume_rows()
     rows[0]["teleop_p95_ms"] = float("nan")
@@ -253,21 +263,16 @@ def test_render_report_takes_counts_from_meta() -> None:
     assert "Runs: 102; conditions: 17; repetitions per profile and condition: 3." in text
 
 
-def test_render_report_without_meta_has_no_counts() -> None:
-    text = report.render_report(resume_rows())
+def test_render_report_never_makes_up_a_missing_count() -> None:
+    text = report.render_report(resume_rows(), {"run_count": 102, "condition_count": 17})
 
     assert "Runs:" not in text
 
 
-def test_render_report_relay_fidelity_note() -> None:
-    rows = resume_rows()
-    rows[0]["backend"] = "relay"
+def test_render_report_without_meta_has_no_counts() -> None:
+    text = report.render_report(resume_rows())
 
-    text = report.render_report(rows)
-
-    assert "Fidelity note" in text
-    assert "relay" in text
-    assert "Backend(s): netem, relay." in text
+    assert "Runs:" not in text
 
 
 def test_main_writes_report_and_prints_resume_line(

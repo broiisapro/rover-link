@@ -7,7 +7,7 @@
     "delay_ms": 100,
     "ge": null,
     "jitter_ms": 0,
-    "limit_pkts": 17,
+    "limit_pkts": null,
     "loss_model": "bernoulli",
     "loss_pct": 20.0,
     "rate_kbit": 2000
