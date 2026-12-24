@@ -7,6 +7,8 @@ MCAP counts in ``bags.json`` and a ``meta.json`` with the git SHAs, date,
 backends, reps, run count (``run_count``, also kept as ``cell_count``),
 unique condition count, worst load average and a ``docker stats`` summary.
 Cells with two radios also get a row in ``summary_phase2.csv`` (see ``failover``).
+The command also writes the tables of ``realism.analysis`` when there are cells of
+a trace or scenario.
 """
 
 from __future__ import annotations
@@ -152,5 +154,9 @@ def analyze(directory: Path) -> dict[str, Any]:
 def main(**options: object) -> int:
     directory = Path(str(options["directory"]))
     result = analyze(directory)
+    if any((cell / "realism.json").is_file() for cell in find_cells(directory)):
+        from rover_link_harness.realism import analysis as realism  # it builds on this module
+
+        realism.analyze(directory)
     print(f"ANALYZE COMPLETE: {len(result['rows'])} cells -> {directory / SUMMARY_FILE}")
     return 0
