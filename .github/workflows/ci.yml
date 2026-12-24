@@ -1,7 +1,8 @@
 name: CI
 
 # Runs for every pull request to main, for every push to main, and by hand.
-# Drafts are not checked until they are marked ready for review.
+# Drafts are not checked until they are marked ready for review; until then
+# `required` fails on them.
 #
 # Every job uses GitHub's ARM machines, because the image is built for
 # linux/arm64 only. Merging waits for one job, `required`, which passes only
@@ -9,7 +10,8 @@ name: CI
 #
 # A pull request that changes only documents skips the image and the stack. The
 # two jobs still run and report, but their steps are skipped, because a merge
-# waits for them by name. Anything else, and every run on main, tests it all.
+# waits for them by name. Steps are skipped only on a clear "false", so a mistake
+# in this file runs too much and not too little. Anything else, and every run on main, tests it all.
 #
 # The image is built from scratch in both jobs. A cache of its layers was timed:
 # 20 s faster when nothing in the image changed, 10 s slower when ROS code did.
@@ -61,6 +63,7 @@ jobs:
             printf '%s\n' "$files"
             if [ -n "$files" ] && ! grep -qvE '^(docs/.*|[^/]*\.md|LICENSE)$' <<< "$files"; then
               stack=false
+              echo "Only documents changed, so the image was not built and the stack was not tested." >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
           echo "stack=$stack" >> "$GITHUB_OUTPUT"
@@ -92,12 +95,12 @@ jobs:
       RL_IMAGE: rover-link:ci
     steps:
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.stack == 'true'
+        if: needs.changes.outputs.stack != 'false'
       - name: build image
-        if: needs.changes.outputs.stack == 'true'
+        if: needs.changes.outputs.stack != 'false'
         run: make image
       - name: test the ROS packages
-        if: needs.changes.outputs.stack == 'true'
+        if: needs.changes.outputs.stack != 'false'
         run: docker run --rm --platform linux/arm64 "$RL_IMAGE" /opt/rl/test-ros.sh
 
   integration-smoke:
@@ -111,45 +114,30 @@ jobs:
       COMPOSE_PROJECT_NAME: rl-ci
     steps:
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.stack == 'true'
+        if: needs.changes.outputs.stack != 'false'
       - uses: astral-sh/setup-uv@v7
-        if: needs.changes.outputs.stack == 'true'
+        if: needs.changes.outputs.stack != 'false'
         with:
           version: "0.13.1"
       - name: sync
-        if: needs.changes.outputs.stack == 'true'
+        if: needs.changes.outputs.stack != 'false'
         run: uv sync --frozen
       - name: build image
-        if: needs.changes.outputs.stack == 'true'
+        if: needs.changes.outputs.stack != 'false'
         run: make image
       - name: probe netem
         id: probe
-        if: needs.changes.outputs.stack == 'true'
-        run: |
-          # 2 means no netem here; anything else but 0 is a broken probe.
-          out=$(uv run rover-link probe) || [ $? -eq 2 ]
-          printf '%s\n' "$out"
-          if grep -q '^netem: available$' <<< "$out"; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-          fi
+        if: needs.changes.outputs.stack != 'false'
+        run: .github/probe-netem.sh
       - name: load sch_netem and probe again
         id: modprobe
         if: steps.probe.outputs.available == 'false'
         run: |
           sudo modprobe sch_netem || true
-          # 2 means no netem here; anything else but 0 is a broken probe.
-          out=$(uv run rover-link probe) || [ $? -eq 2 ]
-          printf '%s\n' "$out"
-          if grep -q '^netem: available$' <<< "$out"; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-          fi
+          .github/probe-netem.sh
       - name: report netem
         id: netem
-        if: needs.changes.outputs.stack == 'true'
+        if: needs.changes.outputs.stack != 'false'
         env:
           AT_START: ${{ steps.probe.outputs.available }}
           AFTER_MODPROBE: ${{ steps.modprobe.outputs.available }}
@@ -166,7 +154,7 @@ jobs:
             echo "::warning::netem is not available on this runner; only the integration tests that do not need it run"
           fi
       - name: integration tests
-        if: steps.netem.outputs.available == 'true'
+        if: needs.changes.outputs.stack != 'false' && steps.netem.outputs.available != 'false'
         run: make test-integration
       - name: integration tests that do not need netem
         if: steps.netem.outputs.available == 'false'
@@ -178,12 +166,14 @@ jobs:
             --ignore=tests/integration/test_bypass.py \
             --ignore=tests/integration/test_sweep_smoke.py \
             --ignore=tests/integration/test_link_monitor.py \
+            --ignore=tests/integration/test_heartbeat_estop.py \
+            --ignore=tests/integration/test_radio_health.py \
             --ignore=tests/integration/test_abr_closed_loop.py \
             --ignore=tests/integration/test_session_stability.py \
             --ignore=tests/integration/test_video_resilience.py \
             --ignore=tests/integration/test_zenoh_priority.py
       - name: smoke gate
-        if: steps.netem.outputs.available == 'true'
+        if: needs.changes.outputs.stack != 'false' && steps.netem.outputs.available != 'false'
         run: |
           uv run rover-link bypass-check --out results/ci_smoke/bypass.json
           for condition in c00_clean_d50 c03_l20_d100_r2000 c04_l5_d100_r800; do
@@ -196,7 +186,9 @@ jobs:
   required:
     name: required
     needs: [changes, host-tests, ros-build-test, integration-smoke]
-    if: always() && github.event.pull_request.draft != true
+    # On a draft too. The other jobs are skipped there, so this one fails. If it
+    # were skipped as well, GitHub would count it as passed.
+    if: always()
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
