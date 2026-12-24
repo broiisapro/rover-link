@@ -63,7 +63,7 @@ make image-nav
 uv run rover-link up --profile tuned --compose docker/compose.nav.yaml
 ```
 
-Drive for half a minute, then cut the link. The rover stops, and after 2 s it drives itself back:
+Let it drive for half a minute, then cut the link. The rover stops, and after 2 s it drives itself back. The default drive stays close to the start, so that is a metre or two at most and may be over at once:
 
 ```bash
 uv run rover-link apply --loss 100
