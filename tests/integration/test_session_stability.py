@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import subprocess
 import time
 import uuid
@@ -118,7 +119,7 @@ def _wait_for_ready(env: dict[str, str], timeout_s: float = 120.0) -> None:
             result = _exec(env, side, "/opt/rl/ready.sh", timeout=60.0)
             # Zenoh 1.8 occasionally raises while closing the probe session
             # after printing READY; the topics are ready, so accept that race.
-            if result.returncode == 0 or result.stdout.startswith("READY:"):
+            if result.returncode == 0 or re.search(r"^READY:", result.stdout, re.MULTILINE):
                 break
             time.sleep(1.0)
         else:
