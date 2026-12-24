@@ -13,8 +13,10 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 from mcap.reader import make_reader
 from rover_link_harness import sweep
+from rover_link_harness.metrics import BAG_REQUIRED_TOPICS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONDITION_ID = "smoke_d100"
@@ -99,6 +101,16 @@ def test_run_condition_produces_full_cell(stack, tmp_path):
         total, topics = _bag_messages(cell / f"bag_{side}")
         assert total > 0, f"bag_{side} has no messages"
         assert any(topic.startswith("/rl/") for topic in topics), topics
+        # Recording anything else would pull it over the link being measured.
+        unused = {
+            spec["name"]
+            for spec in yaml.safe_load((REPO_ROOT / "configs" / "topics.yaml").read_text())[
+                "topics"
+            ]
+            if side != spec["pub"] and side not in spec["sub"]
+        }
+        assert not topics & unused
+        assert set(BAG_REQUIRED_TOPICS) <= topics
 
     remaining = stack.compose("ps", "-q", timeout=30.0)
     assert remaining.returncode == 0, remaining.stderr
