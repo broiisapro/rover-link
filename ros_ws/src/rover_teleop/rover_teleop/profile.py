@@ -188,9 +188,10 @@ def command_at(segments: tuple[Segment, ...], t_s: float, loop: bool = True) -> 
     """The segment active at time ``t_s``.
 
     A looping drive wraps around; any other commands :data:`STOP` once it is over.
+    Before its start, a negative time, no drive commands anything.
     """
     total = loop_duration(segments)
-    if not loop and t_s >= total:
+    if t_s < 0 or (not loop and t_s >= total):
         return STOP
     offset = t_s % total
     for segment in segments:

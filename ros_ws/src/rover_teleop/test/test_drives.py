@@ -214,3 +214,12 @@ def test_holding_mid_drive_stops_and_the_next_release_starts_over() -> None:
 
     clock.set_held(False, 10 * SECOND)
     assert clock.command(10 * SECOND) == SHORT[0]
+
+
+@pytest.mark.parametrize("name", ["", *NAMED])
+def test_nothing_is_driven_before_the_start(name: str) -> None:
+    spec = load_profile(drive=name)
+    segments = expand(spec, 42)
+
+    for t_s in (-0.001, -5.0, -1000.0):
+        assert command_at(segments, t_s, loop=spec.loop) == STOP
