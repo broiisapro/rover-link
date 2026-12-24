@@ -16,8 +16,9 @@ heartbeat_node:
     # The operator's e-stop. true stops the rover and false lets it drive again;
     # meant to be changed at runtime.
     estop_engaged: false
-    # Heartbeats per second, 5 to 50. The rover stops after 500 ms without one,
-    # so a higher rate leaves more chances on a lossy link. Read at startup.
+    # Heartbeats per second, 6 to 50. The rover stops after 500 ms without one,
+    # so a higher rate leaves more chances on a lossy link. The harness's outage
+    # check needs 10 or more. Read at startup.
     heartbeat_hz: 10.0
     # true sends every heartbeat twice, 5 ms apart. The rover counts it once.
     # Read at startup.
