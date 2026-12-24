@@ -5,11 +5,15 @@ stack that the file names, starts the drive when Nav2 is ready, waits until the 
 is farther from the base than ``blackout.value``, and loses every packet in both
 directions. The rover has ``deadline_s`` from then on to stand within ``tolerance_m``
 of its last breadcrumb. Only then is the link restored. Once it has been healthy for
-``resume_after_healthy_s`` the operator takes over again. Until then the rover has to
-stay within ``tolerance_m``; ``off_m`` is the farthest it was seen. An operator who
-is refused tries again, for up to 90 s: after a long blackout TCP waits many seconds
-before it sends anything, and the resume travels over TCP. ``resume_tries`` and
+``resume_after_healthy_s`` the operator takes over again. An operator who is refused
+tries again, for up to 90 s: after a long blackout TCP waits many seconds before it
+sends anything, and the resume travels over TCP. ``resume_tries`` and
 ``resumed_after_s`` (from the restored link on) show what that cost.
+
+In LINK_DEGRADED and AUTONOMY_HOLD nobody may drive, although the operator's commands
+can go on. The rover writes down its own state from before the drive on (``state.csv``
+in its run folder), and that record has to show it standing still for as long as either
+mode lasts. ``off_m`` is the farthest that it was from the breadcrumb while it held.
 
 The last line says ``SCENARIO PASSED: ...`` (exit code 0) or, with the reason,
 ``SCENARIO FAILED: ...`` (exit code 1). ``DIR/scenario.json`` has the numbers, the
@@ -58,6 +62,9 @@ from rover_link_harness.sweep import (
 RESULT_FILE = "scenario.json"
 STATS_FILE = "host_stats.json"
 PARAMS_FILE = "params_override.yaml"
+STATE_FILE = "state.csv"
+# RoverState, in the order of its message file.
+STATE_FIELDS = ("seq", "t_sent_ns", "x", "y", "yaw", "v", "w", "battery_pct", "estop_state")
 BLACKOUT = ConditionParams(loss_pct=100.0, loss_model="bernoulli", delay_ms=0, jitter_ms=0)
 ARMED = "0"
 
@@ -74,6 +81,9 @@ POLL_S = 0.2
 HEALTHY_MARGIN_S = 2.0
 # A breadcrumb this fresh at the blackout may still be taken back by the rover.
 SETTLED_NS = 1_000_000_000
+# A mode takes a moment to reach the simulator, and one step to act.
+MODE_ACTS_NS = 200_000_000
+RECORD_WAIT_S = 10.0
 
 
 class ScenarioError(Exception):
@@ -145,6 +155,14 @@ class ScenarioIO(Protocol):
         """Start the stack; the rover stands still until :meth:`drive`."""
         ...
 
+    def record(self) -> None:
+        """Have the rover write down its state from now on."""
+        ...
+
+    def states(self) -> list[dict[str, float]]:
+        """Every state that the rover has written down, oldest first."""
+        ...
+
     def nav_active(self) -> bool: ...
 
     def drive(self) -> bool:
@@ -203,11 +221,8 @@ def _position(io: ScenarioIO) -> tuple[float, float]:
     return float(state["x"]), float(state["y"])
 
 
-def _wait_until_armed(
-    io: ScenarioIO, why: str, state: Callable[[], dict[str, str]] | None = None
-) -> None:
-    state = state or io.rover_state
-    if not _wait(io, lambda: state().get("estop_state") == ARMED, ARMED_WAIT_S):
+def _wait_until_armed(io: ScenarioIO, why: str) -> None:
+    if not _wait(io, lambda: io.rover_state().get("estop_state") == ARMED, ARMED_WAIT_S):
         raise ScenarioError(why)
 
 
@@ -234,11 +249,43 @@ def _last_breadcrumb(io: ScenarioIO, t_blackout_ns: int, target: tuple[float, fl
     return target in [(c["x"], c["y"]) for c in crumbs[settled[-1] if settled else 0 :]]
 
 
+def _newest_ns(io: ScenarioIO) -> int:
+    return max((state["t_sent_ns"] for state in io.states()[-1:]), default=0)
+
+
+def _states_in(io: ScenarioIO, begin: dict, to_ns: int) -> list[dict[str, float]]:
+    """What the rover recorded from a change of mode up to ``to_ns``."""
+    if not _wait(io, lambda: _newest_ns(io) >= to_ns, RECORD_WAIT_S):
+        raise ScenarioError(f"the record of the rover's state ends in {begin['mode']}")
+    states = io.states()
+    from_ns = begin["t_ns"] + MODE_ACTS_NS
+    span = [state for state in states if from_ns <= state["t_sent_ns"] <= to_ns]
+    # At least one a second: a gap would hide what this looks for.
+    if len(span) < max(1.0, (to_ns - from_ns) / 1e9):
+        raise ScenarioError(f"only {len(span)} states recorded in {begin['mode']}")
+    return span
+
+
+def _check_it_stood(span: list[dict[str, float]], mode: str) -> None:
+    poses = {(state["x"], state["y"], state["yaw"]) for state in span}
+    if len(poses) > 1 or {(state["v"], state["w"]) for state in span} != {(0.0, 0.0)}:
+        start = span[0]["x"], span[0]["y"]
+        moved_m = max(math.dist(start, pose[:2]) for pose in poses)
+        fastest = max(abs(state["v"]) for state in span)
+        raise ScenarioError(
+            f"the rover did not stand still in {mode}: "
+            f"it got {moved_m:.2f} m away, at up to {fastest:.1f} m/s"
+        )
+
+
 def play(io: ScenarioIO, scenario: Scenario, result: Result) -> None:
     """Play the scenario on a started stack, filling ``result``; raise when it fails."""
     if not _wait(io, io.nav_active, NAV_WAIT_S):
         raise ScenarioError(f"Nav2 did not start within {NAV_WAIT_S:.0f} s")
     _wait_until_armed(io, "the rover never got ready to drive")
+    io.record()
+    if not _wait(io, io.states, RECORD_WAIT_S):
+        raise ScenarioError("the rover's state is not recorded")
     # Not earlier: the rover would be too far out for the deadline after a slow start.
     if not _wait(io, io.drive, ARMED_WAIT_S):
         raise ScenarioError("the drive did not start")
@@ -273,35 +320,28 @@ def play(io: ScenarioIO, scenario: Scenario, result: Result) -> None:
     if took_s > limit_s:
         raise ScenarioError(f"the way back took {took_s:.1f} s, at most {limit_s:g} s are allowed")
 
-    def check_it_stayed(position: tuple[float, float]) -> None:
-        off_m = math.dist(position, target)
-        result.off_m = max(result.off_m, round(off_m, 2))
-        if off_m > scenario.tolerance_m:
-            raise ScenarioError(
-                f"the rover did not stay at the breadcrumb, it is now {off_m:.2f} m away"
-            )
+    degraded = [event for event in io.mode_events() if event["t_ns"] < returning["t_ns"]][-1]
+    _check_it_stood(_states_in(io, degraded, returning["t_ns"]), degraded["mode"])
 
-    def checked_state() -> dict[str, str]:
-        state = io.rover_state()
-        if "x" in state and "y" in state:
-            check_it_stayed((float(state["x"]), float(state["y"])))
-        return state
+    def check_it_holds() -> None:
+        # In this order: a resume can work after its command gave up on it, and from
+        # then on the rover may drive.
+        newest_ns = _newest_ns(io)
+        given = _mode_after(io, held["t_ns"], "TELEOP")
+        span = _states_in(io, held, given["t_ns"] if given else newest_ns)
+        result.off_m = round(max(math.dist((s["x"], s["y"]), target) for s in span), 2)
+        _check_it_stood(span, held["mode"])
 
     io.restore()
     restored_s = io.monotonic()
-    _wait_until_armed(io, "the link did not come back", checked_state)
-    healthy_s = io.monotonic() + scenario.resume_after_healthy_s + HEALTHY_MARGIN_S
-    while (left_s := healthy_s - io.monotonic()) > 0:
-        checked_state()
-        io.sleep(min(POLL_S, left_s))
+    _wait_until_armed(io, "the link did not come back")
+    io.sleep(scenario.resume_after_healthy_s + HEALTHY_MARGIN_S)
     early = _mode_after(io, held["t_ns"], "TELEOP")
     if early:
         raise ScenarioError(f"back in TELEOP without the operator: {early['reason']}")
     give_up_s = io.monotonic() + RESUME_WAIT_S
     while True:
-        # A resume can work without its answer arriving. Then the rover may move.
-        if not _mode_after(io, held["t_ns"], "TELEOP"):
-            check_it_stayed(_position(io))
+        check_it_holds()
         result.resume_tries += 1
         code, said = io.resume()
         if code == 0:
@@ -316,6 +356,7 @@ def play(io: ScenarioIO, scenario: Scenario, result: Result) -> None:
         raise ScenarioError(f"no TELEOP within {TELEOP_WAIT_S:.0f} s of the operator's resume")
     if resumed["reason"] != f"resumed by {OPERATOR}":
         raise ScenarioError(f"TELEOP for another reason: {resumed['reason']}")
+    check_it_holds()
 
 
 def run_scenario(io: ScenarioIO, scenario: Scenario, folder: Path) -> Result:
@@ -411,11 +452,30 @@ class ComposeScenarioIO:
         pairs = (line.partition(":") for line in lines if ":" in line)
         return {key.strip(): value.strip() for key, _, value in pairs}
 
-    def _log(self, name: str) -> list[dict]:
+    def record(self) -> None:
+        # Asking for the state takes a second or more each time, too coarse for this.
+        echo = "PYTHONUNBUFFERED=1 ros2 topic echo --csv /rl/rover/state"
+        command = f'{echo} > "$RL_RUN_DIR/rover/{STATE_FILE}"'
+        started = self.compose.compose_output("exec", "-d", "rover", "sh", "-c", command)
+        if started.returncode != 0:
+            raise ScenarioError(f"the rover's state is not recorded: {started.stderr}")
+
+    def states(self) -> list[dict[str, float]]:
+        rows = [line.split(",") for line in self._lines(STATE_FILE)]
+        return [
+            dict(zip(STATE_FIELDS, map(float, row), strict=True))
+            for row in rows
+            if len(row) == len(STATE_FIELDS)
+        ]
+
+    def _lines(self, name: str) -> list[str]:
         path = self.run_dir / "rover" / name
         text = path.read_text(encoding="utf-8") if path.is_file() else ""
         # The last line may still be on its way to the file.
-        return [json.loads(line) for line in text.splitlines(keepends=True) if line.endswith("\n")]
+        return [line for line in text.splitlines(keepends=True) if line.endswith("\n")]
+
+    def _log(self, name: str) -> list[dict]:
+        return [json.loads(line) for line in self._lines(name)]
 
     def mode_events(self) -> list[dict]:
         return self._log("mode_events.jsonl")
