@@ -126,8 +126,6 @@ def test_a_dry_run_prints_the_plan_and_changes_nothing(check, tmp_path):
 
 def test_the_expected_line_has_the_limits_of_the_scenario():
     path = ROOT / "configs" / "scenarios" / "autonomy_handoff.yaml"
-    if not path.is_file():
-        pytest.skip("the scenario is not in this checkout yet")
     scenario = yaml.safe_load(path.read_text())
     text = SCRIPT.read_text()
     assert (

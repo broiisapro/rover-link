@@ -1,2 +1,25 @@
 /**:
   ros__parameters: {}
+
+heartbeat_node:
+  ros__parameters:
+    # The operator's e-stop. true stops the rover and false lets it drive again;
+    # meant to be changed at runtime.
+    estop_engaged: false
+    # Heartbeats per second, 6 to 50. The rover stops after 500 ms without one,
+    # so a higher rate leaves more chances on a lossy link. The harness's outage
+    # check needs 10 or more. Read at startup.
+    heartbeat_hz: 10.0
+    # true sends every heartbeat twice, 5 ms apart. The rover counts it once.
+    # Read at startup.
+    heartbeat_burst: false
+
+driver_node:
+  ros__parameters:
+    # Drive to run, by its name under `drives` in configs/teleop_profile.yaml.
+    # Empty runs the default drive, which every published result uses. Read once
+    # at startup.
+    teleop_profile: ""
+    # true keeps the rover still. Changing it to false, also at runtime, starts
+    # the drive from its beginning.
+    hold_drive: false
