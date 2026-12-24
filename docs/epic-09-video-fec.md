@@ -200,11 +200,45 @@ One tuned stack at a time with the governor running, 5 % loss and 100 ms in each
 
 - **Sent at once, parity doesn't help.** Only 0.2 to 1.7 % of the frames lost a part of their shards, while 9 to 11 % lost everything. Sent apart, 23 to 37 % lost a part, and most of those were rebuilt.
 - **The bitrate rises with it.** Without error correction the governor stayed at its lower limit of 150 kbit/s. With it the target reached 1250 to 1390 kbit/s on the 2000 kbit/s link and 490 to 535 kbit/s on the 800 kbit/s one, because few frames were reported lost.
-- **Little gain on the narrow link.** At 800 kbit/s 9 to 13 % of the packets were dropped with it, against 5 % without: the governor didn't see the losses that parity repaired and climbed too far. `packet_loss_pct` was added after this trial, and the trial has not been repeated with it. What that costs teleop and science was not looked at.
+- **Little gain on the narrow link.** At 800 kbit/s 9 to 13 % of the packets were dropped with it, against 5 % without: the governor didn't see the losses that parity repaired and climbed too far. `packet_loss_pct` was added because of this.
+
+## Second trial, with the loss visible to the governor
+
+The same links and loss, 45 s for each run and three runs of each, on [shared CI runners](https://github.com/broiisapro/rover-link/actions/runs/51583257141). A direction, not a result.
+
+| Rate limit | Error correction | Video frozen | Bitrate target | Science that arrived |
+|---|---|---|---|---|
+| 800 kbit/s | off (6 runs) | 21 to 30 % | 162 to 172 kbit/s | all |
+| 800 kbit/s | on, loss hidden from the governor | 14.5, 21.9 and 25.7 % | 543 kbit/s | 37 % |
+| 800 kbit/s | on, governor reads `packet_loss_pct` | 2.5, 3.1 and 7.4 % | 153 kbit/s | all |
+| 2000 kbit/s | off (6 runs) | 23 to 28 % | 154 to 173 kbit/s | all |
+| 2000 kbit/s | on, loss hidden from the governor | 1.5, 9.3 and 13.3 % | 1142 kbit/s | all |
+| 2000 kbit/s | on, governor reads `packet_loss_pct` | 2.7, 5.7 and 4.7 % | 160 kbit/s | all |
+
+Target and science are medians. So error correction must not be used without a governor that reads `packet_loss_pct`. The price is the picture: the target stays at its lower limit, and half of it is parity.
+
+## What that costs the picture
+
+At a target of 150 kbit/s with parity the encoder gets about 75. The quality at such rates was measured outside the stack, with the encoder settings of this package (H.264, 640x480, 15 frames a second, a keyframe every 10 frames), 10 seconds for each value, without the first second. Nothing was lost on the way, and the load of the machine doesn't change these numbers. The 320x240 pictures were scaled back to 640x480 before comparing. Higher is better; PSNR and SSIM are medians over the frames, for brightness only.
+
+| Encoder bitrate | Test bars 640x480 | Test bars 320x240 | Texture 640x480 | Texture 320x240 |
+|---|---|---|---|---|
+| 75 kbit/s | 21.0 dB, 0.84 | 23.6 dB, 0.90 | 23.4 dB, 0.33 | 26.3 dB, 0.51 |
+| 100 kbit/s | 23.0 dB, 0.89 | 23.8 dB, 0.90 | 25.5 dB, 0.46 | 26.9 dB, 0.56 |
+| 150 kbit/s | 23.6 dB, 0.91 | 24.0 dB, 0.92 | 26.7 dB, 0.55 | 27.8 dB, 0.63 |
+| 300 kbit/s | 24.9 dB, 0.94 | 24.3 dB, 0.93 | 28.2 dB, 0.69 | 29.3 dB, 0.73 |
+| 500 kbit/s | 27.4 dB, 0.96 | 24.3 dB, 0.94 | 29.8 dB, 0.79 | 30.2 dB, 0.79 |
+| 1000 kbit/s | 35.8 dB, 0.99 | 24.4 dB, 0.94 | 32.5 dB, 0.89 | 30.7 dB, 0.81 |
+
+- **640x480 at 75 kbit/s falls apart.** The texture turns into blocks of 16 pixels. On the test bars one frame in twenty is at 11 dB or less.
+- **320x240 makes up for most of it.** At 75 kbit/s it comes close to 640x480 at 150, which is what the picture gets without error correction: 0.4 dB and 0.04 lower on the texture, the same on the bars.
+- **So the two belong together.** With `fec_enabled`, `low_res_kbps: 150` switches to the small picture while the encoder's share is that low. Checked with the real encoder: small at targets of 155 and 200 kbit/s, full size again at 500. On a busy machine at 10 % loss, one run at a target of 155 kbit/s showed 347 of 356 frames that arrived. Both are off by default, and the pair has not been compared on a quiet machine.
+
+The texture is random noise with the brightness spectrum of natural scenes, moving 4 pixels a frame with some shaking. **No real camera picture was used**, so whether a driver can steer by the result is not known.
 
 ## Not yet built, not yet measured
 
 - Not checked: speed inside the Linux image or on rover hardware.
 - Not checked: real H.264 frames, keyframes above 25 kB for timing, and `m = 3` for timing (recovery at `m = 3` was tested).
 - Not checked: the added cost of sending several ROS messages per frame, which may well exceed the coding time.
-- Not measured on a quiet machine: any effect on frame loss, stalls, latency or picture quality, and what the extra packets cost teleop and science. Parity takes up to a third of the video bitrate away from the picture, and the extra message headers come on top, so on a link with little spare capacity it could make things worse.
+- Not measured on a quiet machine: any effect on frame loss, stalls or latency, and what the extra packets cost teleop and science. Parity takes up to half of the video bitrate away from the picture, and the extra message headers come on top, so on a link with little spare capacity it could make things worse.
