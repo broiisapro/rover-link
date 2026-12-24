@@ -269,7 +269,7 @@ Kickoff probe result (2026-10-17, Apple M5, Docker Desktop, kernel 6.12.76-linux
 ## Checks on GitHub
 
 - **Every pull request** (`ci.yml`): lint and host tests, the ROS tests in the image, and the integration tests with real containers, shared by three machines. The first machine also measures three conditions and applies the limits in `configs/gates/ci_smoke.yaml`. One job, `required`, passes only when all others did; a merge waits for it. A change to documents only skips the image and the containers.
-- **Every week** (`regression.yml`): the quick sweep on both profiles, three times, with the limits in `configs/gates/regression_hosted.yaml`; and the tests that need the image with Nav2. The sweep also runs for pull requests that change `configs/`, `docker/` or `ros_ws/`.
+- **Every week** (`regression.yml`): the quick sweep on both profiles, three times, with the limits in `configs/gates/regression_hosted.yaml`; and the tests that need the image with Nav2. It can also be started by hand for any branch.
 
 These machines are shared with others. They show that the profiles still differ in the right direction, and their numbers are not results. `docs/epic-10-lichtblick-regression-ci.md` has the details.
 
