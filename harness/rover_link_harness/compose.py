@@ -37,6 +37,7 @@ PROFILE_COMPOSE_FILES: dict[str, tuple[str, ...]] = {
 }
 DEFAULT_RUN_DIR = "/runs/dev"
 ROUTER_WAIT_S = 30.0
+CONFIG_FILES_LABEL = "com.docker.compose.project.config_files"
 ROUTER_PORT_RE = re.compile(r":7447\b")
 
 Run = Callable[[Sequence[str], dict[str, str] | None], CompletedProcess]
@@ -200,6 +201,43 @@ class Compose:
                 raise ComposeError(f"stack not ready on {side}: {reason}")
         print(f"STACK UP: profile={profile} run_dir={run_dir}")
 
+    def adopt_running_files(self) -> None:
+        """Layer the overlays the running stack was started with.
+
+        ``compose down`` removes orphaned containers but only the networks
+        named in its files, so without the overlays their networks would stay.
+        Compose records the files on every container. An overlay that cannot be
+        used any more must not stop the containers from being removed.
+        """
+        try:
+            result = self.compose_output(
+                "ps", "-a", "--format", f'{{{{.Label "{CONFIG_FILES_LABEL}"}}}}'
+            )
+            if result.returncode != 0:
+                return
+            # The first file of each stack is the base file.
+            names = dict.fromkeys(
+                name for line in result.stdout.splitlines() for name in line.split(",")[1:]
+            )
+            if not names:
+                return
+            missing = [name for name in names if not Path(name).is_file()]
+            if missing:
+                reason = f"not found: {', '.join(missing)}"
+            else:
+                self.compose_files = [Path(name) for name in names]
+                check = self.compose_output("config", "--quiet")
+                if check.returncode == 0:
+                    return
+                reason = one_line(check.stderr) or one_line(check.stdout) or "no output"
+        except KeyboardInterrupt:
+            reason = "interrupted"
+        self.compose_files = []
+        print(
+            f"WARNING: overlays ignored, their networks may be left behind: {reason}",
+            file=sys.stderr,
+        )
+
     def down(self) -> None:
         """Stop the stack and remove the project, even after an interrupt."""
         stop_error: str | None = None
@@ -269,6 +307,8 @@ def main(
         )
         return 0
     if action == "down":
+        if not compose_files:
+            compose.adopt_running_files()
         compose.down()
         return 0
     if action == "status":

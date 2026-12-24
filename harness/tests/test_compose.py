@@ -39,6 +39,8 @@ class FakeRunner:
         stop_ok: bool = True,
         down_ok: bool = True,
         router_listening: bool = True,
+        running_files: list[Path] | None = None,
+        config_ok: bool = True,
     ) -> None:
         self.calls: list[tuple[list[str], dict[str, str] | None]] = []
         self.docker_ok = docker_ok
@@ -49,6 +51,8 @@ class FakeRunner:
         self.stop_ok = stop_ok
         self.down_ok = down_ok
         self.router_listening = router_listening
+        self.running_files = running_files or []
+        self.config_ok = config_ok
 
     def __call__(self, cmd, env=None):
         commands = list(cmd)
@@ -88,6 +92,13 @@ class FakeRunner:
             return _completed(commands)
         if args[:2] == ["ps", "--format"]:
             return _completed(commands, stdout=self.ps_output)
+        if args == ["ps", "-a", "--format", '{{.Label "com.docker.compose.project.config_files"}}']:
+            label = ",".join(str(path) for path in self.running_files)
+            return _completed(commands, stdout=f"{label}\n{label}\n" if label else "")
+        if args == ["config", "--quiet"]:
+            if self.config_ok:
+                return _completed(commands)
+            return _completed(commands, returncode=1, stderr="required variable is missing")
         raise AssertionError(f"unexpected command: {commands}")
 
     def compose_args(self, index: int = -1) -> list[str]:
@@ -371,3 +382,54 @@ def test_dual_profile_without_its_overlay_fails_before_any_command(repo_root):
         f"compose file not found: {missing} (needed by profile 'tuned-dual')"
     )
     assert runner.calls == []
+
+
+def _removal_files(runner: FakeRunner) -> list[list[str]]:
+    calls = [c for c in runner.compose_calls() if _compose_args(c)[0] in ("stop", "down")]
+    assert len(calls) == 2
+    return [_compose_files(c)[1:] for c in calls]
+
+
+def test_down_removes_a_stack_with_the_files_it_was_started_with(repo_root):
+    """`compose down` only removes networks named in the files it is given."""
+    dual = _overlay(repo_root, "compose.dual.yaml")
+    nav = _overlay(repo_root, "nav.yaml")
+    base = repo_root / "docker" / "compose.yaml"
+    runner = FakeRunner(running_files=[base, dual, nav])
+    assert compose_module.main(action="down", run=runner, repo_root=repo_root) == 0
+    assert _removal_files(runner) == [[str(dual), str(nav)]] * 2
+
+
+def test_down_without_overlays_uses_the_base_file_only(repo_root, capsys):
+    base = repo_root / "docker" / "compose.yaml"
+    runner = FakeRunner(running_files=[base])
+    assert compose_module.main(action="down", run=runner, repo_root=repo_root) == 0
+    assert _removal_files(runner) == [[], []]
+    assert capsys.readouterr().err == ""
+
+
+def test_down_still_works_when_an_overlay_is_gone(repo_root, capsys):
+    nav = _overlay(repo_root, "nav.yaml")
+    gone = repo_root / "docker" / "gone.yaml"
+    base = repo_root / "docker" / "compose.yaml"
+    runner = FakeRunner(running_files=[base, gone, nav])
+    assert compose_module.main(action="down", run=runner, repo_root=repo_root) == 0
+    assert _removal_files(runner) == [[], []]
+    assert "networks may be left behind" in capsys.readouterr().err
+
+
+def test_down_still_works_when_an_overlay_no_longer_loads(repo_root, capsys):
+    nav = _overlay(repo_root, "nav.yaml")
+    base = repo_root / "docker" / "compose.yaml"
+    runner = FakeRunner(running_files=[base, nav], config_ok=False)
+    assert compose_module.main(action="down", run=runner, repo_root=repo_root) == 0
+    assert _removal_files(runner) == [[], []]
+    assert "required variable is missing" in capsys.readouterr().err
+
+
+def test_status_needs_no_overlay(repo_root, capsys):
+    """ps and exec find containers by project and service, not by file."""
+    runner = FakeRunner(ps_output="rover running\nbase running\nplayer running\n")
+    assert compose_module.main(action="status", run=runner, repo_root=repo_root) == 0
+    assert "player running" in capsys.readouterr().out
+    assert all(_compose_files(c)[1:] == [] for c in runner.compose_calls())
