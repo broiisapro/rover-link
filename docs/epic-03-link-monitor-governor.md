@@ -109,8 +109,8 @@ kept unchanged for history.
 
 ## Status (24 December 2026)
 
-How the governor on the tuned profile behaves now, what is optional, and what is
-still open. Where this differs from the text above, this is right.
+How the governor behaves now on the profiles `tuned` and `tuned-dual`, what is
+optional, and what is still open. Where this differs from the text above, this is right.
 
 **Behaviour**
 
@@ -122,6 +122,12 @@ still open. Where this differs from the text above, this is right.
   half above its 10 s minimum, if it rose by at least 20 ms for the capacity
   estimate or 50 ms for the bitrate. Without the 20 ms, a busy machine was
   enough: on a link of 3.5 ms, 2.4 ms more had cut the estimate twice.
+- With error correction on ([Epic 09](epic-09-video-fec.md)), repaired frames hide
+  lost packets. The receiver report then also carries `packet_loss_pct`, counted
+  before any repair, and the larger of the two losses counts.
+- On `tuned-dual` each radio has its own budget, the estimate is about the video
+  radio only, and the governor chooses between full video and small pictures
+  ([Epic 08](epic-08-dual-radio-failover.md)).
 
 **Optional, both off by default** (`link_governor/config/params.yaml`)
 
@@ -132,7 +138,8 @@ still open. Where this differs from the text above, this is right.
 - `science_floor`: video never gets the science reserve while science has samples
   to send. Science slows down when samples queue up, which the governor sees from
   two things: less arrives than is sent, or a sample takes more than a second to
-  reach the governor itself, because it waits behind a full router.
+  reach the governor itself, because it waits behind a full router. On
+  `tuned-dual` a full router drops samples instead, and only the first sign works.
 
 With both off, steady random loss is still read as congestion, and science is
 still the first class to be cut.
