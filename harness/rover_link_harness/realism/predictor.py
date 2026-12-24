@@ -24,6 +24,12 @@ with the others, because equal average loss doesn't mean equal behaviour.
 outage is therefore predicted from a condition that is much milder than it is.
 That is a finding about static sweeps, so it isn't corrected here;
 ``Window.outage_share`` lets a report show such windows separately.
+
+The summary of a sweep doesn't say how long its bursts were, so burst length is
+not part of the distance. Bursty conditions that differ in nothing else tie, and
+the first id is used: a window with bursts of eight packets is predicted from
+bursts of four. The schedules made here have no bursty steps, so this matters
+only for schedules from elsewhere.
 """
 
 from __future__ import annotations
@@ -109,13 +115,26 @@ def _stall(value: float) -> float:
 
 
 def load_static(directory: Path | str, profile: str) -> list[StaticCondition]:
-    """The conditions of an analysed static sweep, as the median over repetitions."""
+    """The conditions of an analysed static sweep, as the median over repetitions.
+
+    A repetition that was measured under the wrong link settings or on a busy
+    machine raises ``ValueError``: it has to be measured again, because leaving
+    it out would quietly change how many repetitions a median stands for.
+    """
     groups: dict[str, list[dict]] = {}
     for row in read_summary(Path(directory)):
         if row["profile"] == profile:
             groups.setdefault(str(row["condition_id"]), []).append(row)
     if not groups:
         raise ValueError(f"no {profile!r} rows in {directory}")
+    unusable = [
+        f"{condition_id} rep {row['rep']}"
+        for condition_id, rows in groups.items()
+        for row in rows
+        if row["contended"] or not row["readback_ok"]
+    ]
+    if unusable:
+        raise ValueError(f"contended or without a good readback: {', '.join(unusable)}")
     conditions = []
     for condition_id, rows in groups.items():
         rate = float(rows[0]["rate_kbit"])

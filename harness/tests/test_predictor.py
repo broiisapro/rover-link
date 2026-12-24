@@ -9,6 +9,7 @@ from rover_link_harness.realism.predictor import (
     Metrics,
     StaticCondition,
     Window,
+    distance,
     load_static,
     mean_error,
     nearest,
@@ -85,11 +86,45 @@ def test_each_static_condition_is_nearest_to_itself():
     conditions = sweep_conditions()
     for condition in conditions:
         if condition.rate_kbit is None or condition.condition_id.startswith("ge10_b8"):
-            continue  # no schedule has an unlimited rate; the two bursty ones tie
+            continue  # no schedule has an unlimited rate; for the bursty ones see below
         itself = window(
             condition.loss_pct, condition.delay_ms, condition.rate_kbit, condition.bursty
         )
         assert nearest(itself, conditions) == condition
+
+
+def test_burst_length_is_not_part_of_the_distance():
+    """A known limit: the two bursty conditions tie, and the first id is used."""
+    by_id = {condition.condition_id: condition for condition in sweep_conditions()}
+    b4, b8 = by_id["ge10_b4_d100_r2000"], by_id["ge10_b8_d100_r2000"]
+    itself = window(b8.loss_pct, b8.delay_ms, b8.rate_kbit, bursty=True)
+    assert distance(itself, b4) == distance(itself, b8) == 0
+    assert nearest(itself, [b8, b4]) == b4
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        (window(), 0),
+        (window(loss_pct=15), 1),
+        (window(rate_kbit=1000), 1),
+        (window(rate_kbit=8000), 2),
+        (window(delay_ms=200), 1),
+        (window(delay_ms=25), 2),
+        # A straight line, not the sum of the three.
+        (window(loss_pct=15, rate_kbit=1000, delay_ms=200), math.sqrt(3)),
+        (window(loss_pct=35, rate_kbit=250, delay_ms=100), math.sqrt(18)),
+    ],
+)
+def test_distance_in_steps_of_the_sweep(given, expected):
+    condition = StaticCondition("c", 5.0, False, 100.0, 2000.0, Metrics(100.0, 1.0))
+    assert distance(given, condition) == pytest.approx(expected)
+
+
+def test_unlimited_rate_is_one_doubling_above_the_fastest():
+    unlimited = StaticCondition("c", 5.0, False, 100.0, None, Metrics(100.0, 1.0))
+    assert distance(window(rate_kbit=4000), unlimited) == pytest.approx(1)
+    assert distance(window(rate_kbit=2000), unlimited) == pytest.approx(2)
 
 
 def test_bursty_window_without_bursty_conditions_uses_the_others():
@@ -115,6 +150,22 @@ def test_windows_weigh_steps_by_the_time_they_are_in_force():
     first, second = windows(steps, duration_s=10, window_s=5)
     assert first.loss_pct == 0
     assert second.loss_pct == pytest.approx(20)
+
+
+def test_every_average_is_weighed_by_time():
+    slow = step(0, loss_pct=100, rate_kbit=500, delay_ms=400)
+    first = step(1, loss_pct=0, rate_kbit=1000, delay_ms=200)
+    last = step(4, loss_pct=0, rate_kbit=3000, delay_ms=100)
+    [only] = windows([slow, first, last], duration_s=10)
+    assert only.outage_share == pytest.approx(0.1)
+    assert only.delay_ms == pytest.approx((1 * 400 + 3 * 200 + 6 * 100) / 10)
+    assert only.rate_kbit == pytest.approx((3 * 1000 + 6 * 3000) / 9)
+
+
+@pytest.mark.parametrize(("bursty_s", "bursty"), [(4, False), (6, True)])
+def test_a_window_is_bursty_when_most_of_it_is(bursty_s, bursty):
+    [only] = windows([step(0, loss_pct=None, ge_params=BURST), step(bursty_s)], duration_s=10)
+    assert only.bursty is bursty
 
 
 def test_outage_counts_as_loss_and_its_rate_is_left_out():
@@ -158,6 +209,13 @@ def test_prediction_follows_the_schedule():
     ]
 
 
+def test_prediction_says_how_far_its_condition_was():
+    static = sweep_conditions()
+    [found] = predict([step(0, loss_pct=80)], 10, static)
+    assert found.condition_id == "l40_d100_r2000"
+    assert found.distance == pytest.approx(4)
+
+
 def _row(condition_id, profile, rep, p95, stall, **changes) -> SummaryRow:
     fields = dict.fromkeys(SummaryRow.model_fields, 0)
     fields |= {
@@ -170,6 +228,7 @@ def _row(condition_id, profile, rep, p95, stall, **changes) -> SummaryRow:
         "teleop_p95_ms": p95,
         "video_stall_pct": stall,
         "backend": "netem",
+        "readback_ok": True,
     }
     return SummaryRow(**(fields | changes))
 
@@ -179,7 +238,8 @@ def test_static_conditions_come_from_the_summary(tmp_path):
         _row("a", "tuned", rep, p95, stall, rate_kbit=None)
         for rep, p95, stall in ((1, 100, 1), (2, 900, 3), (3, 110, 2))
     ]
-    rows += [_row("b", "tuned", 1, 120, 4, loss_model="gemodel", loss_pct=10.1)]
+    b_link = {"loss_model": "gemodel", "loss_pct": 10.1, "delay_ms": 200, "jitter_ms": 30}
+    rows += [_row("b", "tuned", 1, 120, 4, **b_link)]
     rows += [_row("a", "baseline", 1, 500, 50)]
     write_summary(tmp_path / "summary.csv", rows)
 
@@ -188,8 +248,20 @@ def test_static_conditions_come_from_the_summary(tmp_path):
     assert (a.condition_id, a.rate_kbit, a.bursty) == ("a", None, False)
     assert a.metrics == Metrics(teleop_p95_ms=110, video_stall_pct=2)
     assert (b.loss_pct, b.rate_kbit, b.bursty) == (10.1, 2000, True)
+    assert (a.delay_ms, b.delay_ms) == (100, 200)
     with pytest.raises(ValueError, match="no 'other' rows"):
         load_static(tmp_path, "other")
+
+
+@pytest.mark.parametrize("bad", [{"readback_ok": False}, {"contended": True}])
+def test_a_repetition_that_does_not_count_is_refused(tmp_path, bad):
+    rows = [_row("a", "tuned", 1, 110, 1), _row("a", "tuned", 2, 900, 1, **bad)]
+    rows += [_row("a", "baseline", 1, 500, 50)]
+    write_summary(tmp_path / "summary.csv", rows)
+    with pytest.raises(ValueError, match="a rep 2$"):
+        load_static(tmp_path, "tuned")
+    # The other profile was measured properly.
+    assert load_static(tmp_path, "baseline")[0].metrics.teleop_p95_ms == 500
 
 
 def test_repetition_that_delivered_nothing_counts_as_the_worst(tmp_path):
@@ -216,6 +288,11 @@ def test_mean_error():
     assert error.video_stall_mape_pct == pytest.approx(25)
     assert error.video_stall_scored == 2
     assert error.video_stall_mae_points == pytest.approx(5)
+
+
+def test_stall_error_is_relative_to_what_was_observed():
+    error = mean_error([(Metrics(100, 30), Metrics(100, 10))])
+    assert error.video_stall_mape_pct == pytest.approx(200)
 
 
 def test_mean_error_of_nothing_is_not_zero():
