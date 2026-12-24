@@ -49,20 +49,10 @@ def _address(stack: Compose, side: str, name: str) -> str:
     return address
 
 
-def _radio_interfaces(stack: Compose, side: str) -> dict[str, str]:
-    """The interface of each radio: the one that holds the side's address on it."""
-    interfaces = {
-        entry["local"]: link["ifname"].split("@")[0]
-        for link in json.loads(_output(stack, side, "ip", "-j", "addr"))
-        for entry in link["addr_info"]
-    }
-    return {radio: interfaces[_address(stack, side, f"{side}-{radio}")] for radio in RADIOS}
-
-
 @pytest.mark.docker
 def test_each_side_has_an_interface_per_radio(dual):
     for side in SIDES:
-        radios = set(_radio_interfaces(dual, side).values())
+        radios = set(dual.radio_interfaces(side).values())
         every = {
             link["ifname"].split("@")[0]
             for link in json.loads(_output(dual, side, "ip", "-j", "-4", "addr"))
@@ -79,7 +69,7 @@ def test_routers_reach_each_other_over_each_radio(dual, radio):
         name = f"{other}-{radio}"
         # The route decides which radio carries a packet, whatever the name says.
         route = _output(dual, side, "ip", "route", "get", _address(dual, side, name))
-        assert re.search(rf"\bdev {_radio_interfaces(dual, side)[radio]}\b", route), route
+        assert re.search(rf"\bdev {dual.radio_interfaces(side)[radio]}\b", route), route
 
         connect = f"exec 3<>/dev/tcp/{name}/7447"
         _output(dual, side, "timeout", "5", "bash", "-c", connect)
