@@ -12,8 +12,10 @@ Reads every sweep in the folder and writes two tables to ``details/`` in it:
   (``science_delivery`` is a share of what was sent, and some settings change
   how much is sent.)
 - ``medians.csv``: one line per condition and setting, with the median of its
-  repeats, and the lowest and highest. A median is empty when one of the repeats
-  has no number: leaving it out would hide the worst repeat.
+  repeats, and the lowest and highest. Contended repeats do not count, in any of
+  the three: ``reps_counted`` says how many are left. When none is, all three say
+  "none". A median is empty when one of the repeats that count has no number:
+  leaving it out would hide the worst repeat.
 
 It decides nothing.
 """
@@ -89,16 +91,19 @@ def medians(cells: pd.DataFrame) -> pd.DataFrame:
         ["block", "condition_id", "profile"], sort=False
     ):
         row = {"block": block, "condition_id": condition, "profile": profile, "reps": len(group)}
-        if "contended" in group:
-            row["contended"] = int(group["contended"].sum())
+        contended = group["contended"].astype(bool)
+        counted = group[~contended]
+        row |= {"contended": int(contended.sum()), "reps_counted": len(counted)}
         for column in group.columns:
-            values = group[column]
+            values = counted[column]
             if column in {"rep", *NOT_MEASURED} or not pd.api.types.is_numeric_dtype(cells[column]):
                 continue
             if pd.api.types.is_bool_dtype(cells[column]):
                 continue
-            row[column] = values.median(skipna=False)
-            row[f"{column}_min"], row[f"{column}_max"] = values.min(), values.max()
+            numbers = values.median(skipna=False), values.min(), values.max()
+            if counted.empty:
+                numbers = ("none",) * 3
+            row[column], row[f"{column}_min"], row[f"{column}_max"] = numbers
         rows.append(row)
     return pd.DataFrame(rows)
 

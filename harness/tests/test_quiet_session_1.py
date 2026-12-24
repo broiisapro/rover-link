@@ -209,9 +209,11 @@ def test_details(details, tmp_path, capsys):
 
     tuned, low1 = table(tmp_path, "medians.csv")
     assert (tuned["profile"], tuned["reps"], tuned["contended"]) == ("tuned", "3", "1")
-    assert float(tuned["video_stall_pct"]) == 20
-    # The rule for the failsafe is about every repeat, and a tie about their spread.
-    assert float(tuned["failsafe_trips_max"]) == 2
+    # The third repeat was contended, so it does not count.
+    assert tuned["reps_counted"] == "2"
+    assert float(tuned["video_stall_pct"]) == 25
+    # The rule for the failsafe is about every repeat that counts, and a tie about their spread.
+    assert float(tuned["failsafe_trips_max"]) == 1
     assert (float(tuned["video_stall_pct_min"]), float(tuned["video_stall_pct_max"])) == (10, 40)
     # An undelivered p95 is no number, and must not disappear in a median of the others.
     assert tuned["teleop_p95_ms"] == ""
@@ -267,6 +269,30 @@ def test_details_reads_a_log_whose_last_line_is_half_written(details, tmp_path, 
     (cell,) = table(tmp_path, "cells.csv")
     assert cell["video_low_300_pct"] == "50.0"
     assert (cell["science_arrived"], cell["router_restarts"]) == ("3", "1")
+
+
+def test_medians_leave_contended_repeats_out(details, tmp_path):
+    rows = []
+    for rep, (stall, contended) in enumerate([(30, False), (55, True), (60, True)], 1):
+        write_cell(tmp_path, rep, [frame(1, 110, 300)])
+        rows.append({"video_stall_pct": stall, "contended": contended})
+    write_summary(tmp_path, rows)
+    details.main([str(tmp_path)])
+    (row,) = table(tmp_path, "medians.csv")
+    names = ("video_stall_pct", "video_stall_pct_min", "video_stall_pct_max")
+    assert [float(row[name]) for name in names] == [30, 30, 30]
+    assert (row["reps"], row["contended"], row["reps_counted"]) == ("3", "2", "1")
+    assert len(table(tmp_path, "cells.csv")) == 3
+
+
+def test_a_median_of_no_repeats_is_not_a_number(details, tmp_path):
+    write_cell(tmp_path, 1, [frame(1, 110, 300)])
+    write_summary(tmp_path, [{"video_stall_pct": 55, "contended": True}])
+    details.main([str(tmp_path)])
+    (row,) = table(tmp_path, "medians.csv")
+    assert (row["reps"], row["reps_counted"]) == ("1", "0")
+    for name in ("video_stall_pct", "load_max", "router_restarts"):
+        assert {row[name], row[f"{name}_min"], row[f"{name}_max"]} == {"none"}
 
 
 def test_details_without_results_is_an_error(details, tmp_path):
