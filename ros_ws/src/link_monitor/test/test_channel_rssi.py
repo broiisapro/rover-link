@@ -16,7 +16,7 @@ from link_monitor.core import MonitorCore
 from link_monitor.rssi_model import RssiModel
 
 SETTINGS = RssiSettings(rssi_source="channel-model")
-NO_FADING = RssiSettings(rssi_source="channel-model", channel_rician_k=1e12)
+NO_FADING = RssiSettings(rssi_source="channel-model", rician_k=1e12)
 
 
 def _drive(settings=SETTINGS, seed=7, samples_per_position=1, metres=200, spacing_m=0.5):
@@ -45,10 +45,10 @@ def test_seed_comes_from_the_environment(monkeypatch):
 def test_mean_follows_the_path_loss():
     settings = RssiSettings(
         rssi_source="channel-model",
-        channel_rssi_d0_dbm=-30.0,
-        channel_path_loss_exponent=2.0,
-        channel_shadowing_sigma_db=0.0,
-        channel_rician_k=1e12,
+        rssi_d0_dbm=-30.0,
+        path_loss_exponent=2.0,
+        shadowing_sigma_db=0.0,
+        rician_k=1e12,
     )
     rssi = make_rssi(settings, seed=1)
     for x, expected in ((0.0, -30.0), (1.0, -30.0), (10.0, -50.0), (100.0, -70.0)):
@@ -58,12 +58,12 @@ def test_mean_follows_the_path_loss():
 
 def test_shadowing_is_the_models_along_the_distance_travelled():
     """The host can compute the same shadowing from the planned path and the seed."""
-    step_m = NO_FADING.channel_shadowing_d_corr_m / SHADOWING_STEPS_PER_D_CORR
+    step_m = NO_FADING.shadowing_d_corr_m / SHADOWING_STEPS_PER_D_CORR
     travelled = np.arange(200) * step_m
     expected = channel_model.mean_rssi_dbm(travelled) + channel_model.shadowing_path_db(
         travelled,
-        NO_FADING.channel_shadowing_sigma_db,
-        NO_FADING.channel_shadowing_d_corr_m,
+        NO_FADING.shadowing_sigma_db,
+        NO_FADING.shadowing_d_corr_m,
         seed=7,
     )
     actual = _drive(NO_FADING, metres=199 * step_m, spacing_m=step_m)
@@ -94,7 +94,7 @@ def test_fading_varies_between_samples_of_a_parked_rover():
     rssi = make_rssi(SETTINGS, seed=7)
     gains = np.array([rssi.rssi_dbm(1.0) for _ in range(20_000)])
     power = 10.0 ** (gains / 10.0)
-    k = SETTINGS.channel_rician_k
+    k = SETTINGS.rician_k
     assert np.std(power) / np.mean(power) == pytest.approx(math.sqrt(1 + 2 * k) / (1 + k), rel=0.05)
 
 
@@ -145,23 +145,23 @@ def test_legacy_values_are_unchanged():
 
 def test_path_loss_defaults_are_the_models():
     defaults = inspect.signature(channel_model.mean_rssi_dbm).parameters
-    assert SETTINGS.channel_rssi_d0_dbm == defaults["rssi_d0_dbm"].default
-    assert SETTINGS.channel_d0_m == defaults["d0_m"].default
-    assert SETTINGS.channel_path_loss_exponent == defaults["exponent"].default
+    assert SETTINGS.rssi_d0_dbm == defaults["rssi_d0_dbm"].default
+    assert SETTINGS.d0_m == defaults["d0_m"].default
+    assert SETTINGS.path_loss_exponent == defaults["exponent"].default
 
 
 @pytest.mark.parametrize("source", ["legacy", "channel-model"])
 @pytest.mark.parametrize(
     ("name", "value"),
     [
-        ("channel_rssi_d0_dbm", math.inf),
-        ("channel_d0_m", 0.0),
-        ("channel_path_loss_exponent", -0.1),
-        ("channel_shadowing_sigma_db", -1.0),
-        ("channel_shadowing_d_corr_m", 0.0),
-        ("channel_rician_k", -1.0),
-        ("channel_rician_k", math.nan),
-        ("channel_rician_k", True),
+        ("rssi_d0_dbm", math.inf),
+        ("d0_m", 0.0),
+        ("path_loss_exponent", -0.1),
+        ("shadowing_sigma_db", -1.0),
+        ("shadowing_d_corr_m", 0.0),
+        ("rician_k", -1.0),
+        ("rician_k", math.nan),
+        ("rician_k", True),
     ],
 )
 def test_bad_channel_settings_are_refused(source, name, value):
