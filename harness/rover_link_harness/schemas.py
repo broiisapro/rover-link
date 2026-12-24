@@ -125,7 +125,7 @@ class EstopEvent(BaseModel):
 class ZenohEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    event: Literal["session_lost", "session_restored"]
+    event: Literal["session_lost", "session_restored", "router_restarted"]
     t_ns: int
 
 
