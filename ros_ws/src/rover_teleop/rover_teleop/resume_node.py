@@ -31,6 +31,7 @@ TELEOP = "TELEOP"
 #: The mode is repeated every second, best effort; the link may lose some.
 HEAR_MODE_S = 10.0
 FIND_ROVER_S = 10.0
+#: Longer than the rover accepts a resume that is late (MAX_RESUME_AGE_NS).
 ANSWER_S = 5.0
 
 
@@ -82,7 +83,8 @@ def main() -> None:
                 last = heard["mode"]
                 print(
                     f"NOT RESUMED: the rover stays in {last.mode} ({last.reason}). "
-                    "The link must have been healthy for 2 s; run this again."
+                    "The link must have been healthy for 2 s. After a long outage it can "
+                    "take up to a minute more until a resume gets through. Run this again."
                 )
     except (KeyboardInterrupt, ExternalShutdownException):
         pass

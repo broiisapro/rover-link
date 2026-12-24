@@ -65,6 +65,26 @@ def _wait_for_a_steady_link(stack: NavStack, steady_s: float, timeout_s: float =
     raise AssertionError(f"no steady link within {timeout_s} s, largest gaps {gaps_ns} ns")
 
 
+def _resume_as_told(stack: NavStack, timeout_s: float = 90.0) -> int:
+    """Run the operator's command until it works; return how often it was refused.
+
+    A resume is reliable, so it travels over TCP. After a long outage TCP waits
+    for its next try, up to about as long as the outage was, while everything
+    over UDP already flows. The command then says so and asks to be run again.
+    """
+    run = ("ros2", "run", "rover_teleop", "resume_node", "--ros-args", "-p", "operator_name:=me")
+    deadline = time.monotonic() + timeout_s
+    refused = 0
+    while True:
+        result = stack.exec("base", *run)
+        if result.returncode == 0:
+            assert "RESUMED: the operator has control" in result.stdout
+            return refused
+        assert "NOT RESUMED" in result.stdout, result.stdout + result.stderr
+        refused += 1
+        assert time.monotonic() < deadline, result.stdout + result.stderr
+
+
 def test_the_rover_comes_back_and_the_operator_takes_over() -> None:
     scenario = yaml.safe_load(SCENARIO.read_text(encoding="utf-8"))
     with nav2_stack({"driver_node": scenario["drive"]}) as stack:
@@ -99,10 +119,11 @@ def test_the_rover_comes_back_and_the_operator_takes_over() -> None:
         _restore(stack, devices)
         _wait_for_a_steady_link(stack, scenario["resume_after_healthy_s"] + 2.0)
         assert stream(stack, "rover", "mode_events.jsonl")[-1]["mode"] == "AUTONOMY_HOLD"
-        run = ("ros2", "run", "rover_teleop", "resume_node", "--ros-args")
-        resumed = stack.exec("base", *run, "-p", "operator_name:=me")
-        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
-        assert wait_for_mode(stack, "TELEOP", timeout_s=5.0)["reason"] == "resumed by me"
+        refused = _resume_as_told(stack)
+        given = wait_for_mode(stack, "TELEOP", timeout_s=5.0)
+        control_s = (given["t_ns"] - cut_ns) / 1e9
+        print(f"{control_s:.1f} s until the operator had control, {refused} refused")
+        assert given["reason"] == "resumed by me"
 
         assert rover_state(stack)["estop_state"] == "0"
         modes = [event["mode"] for event in stream(stack, "rover", "mode_events.jsonl")]
