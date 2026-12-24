@@ -15,7 +15,7 @@ from pathlib import Path
 
 from rover_link_harness.compose import SIDES, Compose, Run, run_command
 from rover_link_harness.impair.base import ImpairBackend
-from rover_link_harness.impair.netem import NetemBackend, default_limit
+from rover_link_harness.impair.netem import NetemBackend, has_byte_queue, queue_bytes
 from rover_link_harness.schemas import ConditionParams, GEParams
 
 GE_OPTION_KEYS = ("ge_p", "ge_r", "ge_h", "ge_k")
@@ -75,9 +75,10 @@ def describe(params: ConditionParams) -> str:
         parts.append(f"loss={params.loss_pct:g}%")
     if params.rate_kbit:
         parts.append(f"rate={int(params.rate_kbit)}kbit")
-    limit = params.limit_pkts if params.limit_pkts is not None else default_limit(params.rate_kbit)
-    if limit is not None:
-        parts.append(f"limit={int(limit)}")
+    if has_byte_queue(params):
+        parts.append(f"queue={queue_bytes(params.rate_kbit)}B")
+    elif params.limit_pkts is not None:
+        parts.append(f"limit={int(params.limit_pkts)}")
     return " ".join(parts)
 
 
