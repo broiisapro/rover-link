@@ -43,6 +43,28 @@ def _restore(stack: NavStack, devices: dict[str, str]) -> None:
         assert stack.exec(side, "tc", "qdisc", "del", "dev", dev, "root").returncode == 0
 
 
+def _wait_for_a_steady_link(stack: NavStack, steady_s: float, timeout_s: float = 120.0) -> None:
+    """Heartbeats out and telemetry back without a gap, as an operator would wait.
+
+    After a long outage the link can work for a second and then be silent again
+    for many, so one good moment is not enough.
+    """
+    streams = (("rover", "heartbeat_rx.jsonl"), ("base", "telemetry_rx.jsonl"))
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        now_ns = time.time_ns()
+        start_ns = now_ns - int(steady_s * 1e9)
+        gaps_ns = []
+        for side, name in streams:
+            times = [record["t_recv_ns"] for record in stream(stack, side, name)]
+            times = [start_ns, *(t for t in times if t > start_ns), now_ns]
+            gaps_ns.append(max(b - a for a, b in zip(times, times[1:], strict=False)))
+        if max(gaps_ns) < 1_000_000_000:
+            return
+        time.sleep(0.5)
+    raise AssertionError(f"no steady link within {timeout_s} s, largest gaps {gaps_ns} ns")
+
+
 def test_the_rover_comes_back_and_the_operator_takes_over() -> None:
     scenario = yaml.safe_load(SCENARIO.read_text(encoding="utf-8"))
     with nav2_stack({"driver_node": scenario["drive"]}) as stack:
@@ -75,8 +97,7 @@ def test_the_rover_comes_back_and_the_operator_takes_over() -> None:
         assert target == (last["x"], last["y"])
 
         _restore(stack, devices)
-        wait_until_armed(stack)
-        time.sleep(scenario["resume_after_healthy_s"] + 2.0)
+        _wait_for_a_steady_link(stack, scenario["resume_after_healthy_s"] + 2.0)
         assert stream(stack, "rover", "mode_events.jsonl")[-1]["mode"] == "AUTONOMY_HOLD"
         run = ("ros2", "run", "rover_teleop", "resume_node", "--ros-args")
         resumed = stack.exec("base", *run, "-p", "operator_name:=me")
