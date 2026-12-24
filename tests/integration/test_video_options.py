@@ -278,3 +278,30 @@ def test_video_sent_as_shards_is_rebuilt_and_decoded():
         # nothing, so there is none in the end, but its first reports don't count.
         assert all(r["fec_m"] >= 1 for r in sent[:30]), "the first two seconds"
         stack.wait_for("rover", "video_tx.jsonl", lambda r: r.get("fec_m") == 0, 45, 60.0)
+
+
+def test_h265_works_with_every_option_that_it_can_have():
+    settings = {
+        "codec": "h265",
+        "fec_enabled": True,
+        "duplicate_max_kbps": 300,
+        "low_rate_key_int": 3,
+        "low_rate_kbps": 300,
+        "low_res_kbps": 300,
+    }
+    with option_stack(settings) as stack:
+        for bitrate_kbps in (800, 250, 800):
+            sent = stack.frames_at(bitrate_kbps)
+            assert {record["codec"] for record in sent} == {"h265"}
+            # Sent twice at the low bitrate, so there are fewer frames than records.
+            first, last = sent[0]["frame_seq"], sent[-1]["frame_seq"]
+            shown = stack.wait_for(
+                "base",
+                "video_rx.jsonl",
+                lambda r, a=first, b=last: (
+                    r["stream"] == "full" and r["displayable"] and a <= r["frame_seq"] <= b
+                ),
+                3 * (last - first + 1) // 4,
+                20.0,
+            )
+            assert all("shards_rx" in record for record in shown)

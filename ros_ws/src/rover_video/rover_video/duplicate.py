@@ -51,7 +51,10 @@ class FrameDuplicator:
     ``max_kbps`` 0 disables duplication. ``due`` returns the copies whose
     spacing has elapsed, oldest first, so the node can publish them from the
     same timer that drains the encoder (no extra thread and no callbacks from
-    a foreign thread). ``max_pending`` bounds the memory held for copies if
+    a foreign thread). ``overtaken`` returns the ones that must go out now
+    because a newer frame is ready: the receiver ignores a copy of an older one.
+    An encoder gives out frames faster than their nominal interval after a stall
+    or, with H.265, after a change of bitrate. ``max_pending`` bounds the memory held for copies if
     the timer stalls: the oldest scheduled copy is dropped, which is the one
     least likely to help by the time it could be sent.
     """
@@ -101,6 +104,12 @@ class FrameDuplicator:
         copies: list[DuplicateCopy] = []
         while self._pending and self._pending[0][0] <= int(now_ns):
             copies.append(self._pending.popleft()[1])
+        return copies
+
+    def overtaken(self) -> list[DuplicateCopy]:
+        """Every waiting copy, whether or not its spacing has elapsed."""
+        copies = [copy for _, copy in self._pending]
+        self._pending.clear()
         return copies
 
     def clear(self) -> None:
