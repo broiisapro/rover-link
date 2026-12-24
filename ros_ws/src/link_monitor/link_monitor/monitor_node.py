@@ -5,14 +5,20 @@ unchanged, measures RTTs from the returning echoes, counts the serialized
 bytes of every topic it receives from the peer, and publishes a LinkQuality
 snapshot at 2 Hz. The probe/echo path runs in its own callback group so video
 bytes can never delay it.
+
+The fields of ``RssiSettings`` are this node's parameters, set in
+``config/params.yaml``.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import os
 
 import rclpy
+from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.exceptions import ParameterException
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rover_link_common import topics
@@ -23,11 +29,28 @@ from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import LinkProbe, LinkQuality, RoverState
 
+from link_monitor.channel_rssi import RssiSettings, make_rssi
 from link_monitor.core import PEER, MonitorCore, topics_received_from_peer
 
 PROBE_PERIOD_S = 0.1
 QUALITY_PERIOD_S = 0.5
 STATE_TOPIC = "/rl/rover/state"
+
+
+def declare_rssi_settings(node: Node) -> RssiSettings:
+    """Declare every RSSI setting as a parameter and validate the values.
+
+    The parameters are read-only because the model is built from them once: a
+    change at run time is refused instead of silently ignored. Raises
+    ``ParameterException`` for a wrong type and ``ValueError`` for a wrong value.
+    """
+    values = {
+        field.name: node.declare_parameter(
+            field.name, field.default, ParameterDescriptor(read_only=True)
+        ).value
+        for field in dataclasses.fields(RssiSettings)
+    }
+    return RssiSettings(**values)
 
 
 class MonitorNode(Node):
@@ -49,9 +72,17 @@ class MonitorNode(Node):
             rclpy.shutdown()
             raise SystemExit(2)
 
+        try:
+            settings = declare_rssi_settings(self)
+        except (ParameterException, ValueError) as exc:
+            self.get_logger().error(str(exc))
+            self.destroy_node()
+            rclpy.shutdown()
+            raise SystemExit(2) from None
+
         self.side = side
         self.peer = PEER[side]
-        self.core = MonitorCore(side)
+        self.core = MonitorCore(side, rssi=make_rssi(settings))
         self.counter = ByteCounter()
         self._rx_totals = {cls: 0 for cls in TopicClass}
         self.writer = EventWriter(stream_path("link_quality"))
@@ -107,7 +138,9 @@ class MonitorNode(Node):
 
         self.create_timer(PROBE_PERIOD_S, self._send_probe, callback_group=fast_group)
         self.create_timer(QUALITY_PERIOD_S, self._publish_quality, callback_group=fast_group)
-        self.get_logger().info(f"monitor for {side} probing {self.peer}")
+        self.get_logger().info(
+            f"monitor for {side} probing {self.peer}, RSSI {self.core.rssi.source}"
+        )
 
     def _send_probe(self) -> None:
         seq, t_sent_ns = self.core.next_probe(now_ns())
