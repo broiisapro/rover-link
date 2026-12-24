@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from rover_link_harness.compose import Compose
 from rover_link_harness.impair.netem import (
     BURST_BYTES,
     DELAY_LINE_PKTS,
@@ -76,6 +77,7 @@ class FakePlayers:
         assert env["RL_SCHEDULE_DIR"], "compose refuses every command without it"
         if args[:2] == ["up", "-d"]:
             self.up = True
+            self.run_dir = env["RL_RUN_DIR"]
             self.folders.append(Path(env["RL_SCHEDULE_DIR"]))
             assert [path.name for path in self.folders[-1].iterdir()] == ["schedule.jsonl"]
         if self.up:
@@ -90,6 +92,8 @@ class FakePlayers:
             return self.done(cmd)
         if args[0] == "logs":
             return self.done(cmd, stdout="rl-trace-player: bad schedule\n")
+        if args[:2] == ["exec", "-T"] and args[3:] == ["printenv", "RL_RUN_DIR"]:
+            return self.done(cmd, stdout=f"{self.run_dir}\n")
         if args[:5] == ["exec", "-d", "-T", "base", "bash"]:
             t_zero_ns, out = int(args[-2]), args[-1]
             compile(args[-3], "release", "exec")
@@ -302,6 +306,32 @@ def test_the_rover_is_told_nothing_about_where_the_link_gets_worse():
         assert str(secret) not in text
         for word in ("seed", "noise", "terrain", "outage", "extra_loss", "x_m"):
             assert word not in text, word
+
+
+def test_the_drive_starts_in_whatever_folder_the_sweep_runs_the_cell(rig, monkeypatch):
+    up = Compose.up
+
+    def elsewhere(self, *, profile, run_dir):
+        up(self, profile=profile, run_dir="/runs/cell001")
+
+    monkeypatch.setattr(Compose, "up", elsewhere)
+    (rig.factory.repo / "runs" / "cell001").mkdir(parents=True)
+    assert rig({"traces": [], "scenarios": ["crater_descent"]}) == 0
+    assert (rig.factory.repo / "runs/cell001/drive_release.json").is_file()
+
+
+@pytest.mark.parametrize("run_dir", ["", "/somewhere/else"])
+def test_a_base_without_a_usable_run_folder_fails_the_cell(rig, monkeypatch, capsys, run_dir):
+    up = Compose.up
+
+    def nowhere(self, **options):
+        up(self, **options)
+        rig.players.run_dir = run_dir
+
+    monkeypatch.setattr(Compose, "up", nowhere)
+    assert rig({"traces": [], "scenarios": ["crater_descent"]}) == 1
+    assert "no usable run folder" in capsys.readouterr().err
+    assert rig.players.released_ns == []
 
 
 def test_a_trace_cell_keeps_the_usual_drive(rig):
