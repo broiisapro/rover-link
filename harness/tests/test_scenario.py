@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
+from functools import partial
 from pathlib import Path
 
 import pytest
 import yaml
 from rover_link_harness import scenario
+from rover_link_harness.compose import ComposeError
 from rover_link_harness.scenario import ScenarioError, load_scenario
+from rover_link_harness.sweep import HostStatsCollector, default_git_sha
 
 ROOT = Path(__file__).resolve().parents[2]
 FILE = ROOT / "configs" / "scenarios" / "autonomy_handoff.yaml"
@@ -18,8 +22,19 @@ S = 1_000_000_000
 START_NS = 1_000 * S
 
 
+class FakeCollector(HostStatsCollector):
+    """Has its samples from the beginning, and no thread."""
+
+    def __init__(self, samples: list[float]) -> None:
+        super().__init__(compose=None, clock=None)
+        self.load_samples = samples
+
+    def start(self) -> None:
+        pass
+
+
 class FakeRover:
-    """Drives out at 2 m/s and leaves breadcrumbs up to 50 m from the base.
+    """Drives out at 2 m/s once it is told to, and leaves breadcrumbs up to 50 m from the base.
 
     After the blackout it drives back, stops and holds, until the operator resumes.
     """
@@ -40,7 +55,15 @@ class FakeRover:
         self.resumed_by = "scenario"
         self.after_resume: str | None = "TELEOP"
         self.resumes_by_itself = False
+        self.leaves_after_s: float | None = None  # counted from the restored link
+        self.leaves_to_m = 72.0
+        self.silent_until_s = 0.0  # says nothing that long after the link is back
+        # The first resume works, but nobody hears it, and the rover drives on.
+        self.answer_gets_lost = False
         self.loads: list[float | None] = [1.5, 3.5]  # at the start and at the end
+        self.load_samples: list[float] = [2.0]  # in between
+        self.driver_deaf_until_s = 0.0
+        self.drive_s: float | None = None
         self.fail: dict[str, Exception] = {}
         self.cut_s: float | None = None
         self.restored_s: float | None = None
@@ -52,8 +75,19 @@ class FakeRover:
         if name in self.fail:
             raise self.fail[name]
 
+    @property
+    def cut_m(self) -> float:
+        """How far out the blackout came."""
+        return self._out_m(self.cut_s)
+
+    def _out_m(self, seconds: float) -> float:
+        return 0.0 if self.drive_s is None else self.speed * (seconds - self.drive_s)
+
     def _ns(self, seconds: float) -> int:
         return START_NS + round(seconds * S)
+
+    def versions(self) -> tuple[str, dict[str, str]]:
+        return "abc", {"rover-link:dev": "sha256:1"}
 
     def start(self) -> None:
         self._call("start")
@@ -61,14 +95,29 @@ class FakeRover:
     def nav_active(self) -> bool:
         return self.clock_s >= self.nav_after_s
 
+    def drive(self) -> bool:
+        if self.clock_s < self.driver_deaf_until_s:
+            return False
+        self._call("drive")
+        self.drive_s = self.clock_s
+        return True
+
     def rover_state(self) -> dict[str, str]:
         self.clock_s += 1.0  # asking takes about that long
         if self.cut_s is None:
-            x = self.speed * self.clock_s
+            x = self._out_m(self.clock_s)
         elif self.clock_s < self.cut_s + self.way_back_s or self.hold_reason != "arrived":
-            x = self.speed * self.cut_s
+            x = self.cut_m
         else:
             x = self.target_m + self.stops_off_m
+        if self.restored_s is not None:
+            since_s = self.clock_s - self.restored_s
+            if since_s < self.silent_until_s:
+                return {}
+            if self.leaves_after_s is not None and since_s >= self.leaves_after_s:
+                x = self.leaves_to_m
+            if self.answer_gets_lost and self.resumed_s is not None:
+                x = self.leaves_to_m
         lost = self.cut_s is not None and self.restored_s is None
         armed = self.armed and not lost and (self.restored_s is None or self.arms_after_restore)
         return {"x": str(x), "y": "0.0", "estop_state": "0" if armed else "1"}
@@ -97,10 +146,9 @@ class FakeRover:
 
     def breadcrumbs(self) -> list[dict]:
         crumbs = range(0, int(self.last_crumb_m) + 1, 2)
+        times = ((self.drive_s + x / self.speed, x) for x in crumbs)
         return [
-            {"t_ns": self._ns(x / self.speed), "x": float(x), "y": 0.0}
-            for x in crumbs
-            if x / self.speed <= self.clock_s
+            {"t_ns": self._ns(t), "x": float(x), "y": 0.0} for t, x in times if t <= self.clock_s
         ]
 
     def cut(self) -> int:
@@ -117,11 +165,17 @@ class FakeRover:
         self.clock_s += 6.0  # it waits that long for the rover's answer
         if self.calls.count("resume") <= self.refused_times:
             return 1, "NOT RESUMED: the link"
-        self.resumed_s = self.clock_s
+        if self.resumed_s is None:
+            self.resumed_s = self.clock_s
+            if self.answer_gets_lost:
+                return 1, "NOT RESUMED: the rover stays in AUTONOMY_HOLD"
         return 0, "RESUMED: the operator has control"
 
     def load(self) -> float | None:
         return self.loads.pop(0)
+
+    def collector(self) -> FakeCollector:
+        return FakeCollector(self.load_samples)
 
     def monotonic(self) -> float:
         return self.clock_s
@@ -174,7 +228,7 @@ def test_a_good_run_prints_the_exact_line(rover, play):
         "AUTONOMY_HOLD",
         "TELEOP",
     ]
-    assert rover.calls == ["start", "cut", "restore", "resume", "stop"]
+    assert rover.calls == ["start", "drive", "cut", "restore", "resume", "stop"]
 
 
 @pytest.mark.parametrize(
@@ -189,9 +243,20 @@ def test_a_busy_machine_is_written_down(rover, play, loads, contended):
     assert [result["load_start"], result["load_end"], result["contended"]] == [*loads, contended]
 
 
+@pytest.mark.parametrize(
+    ("samples", "load_max", "contended"),
+    [([2.0, 8.0], 8.0, False), ([2.0, 8.1, 2.0], 8.1, True), ([], 3.5, True)],
+)
+def test_the_load_in_between_counts_too(rover, play, samples, load_max, contended):
+    rover.load_samples = samples
+    code, _, result = play()
+    assert code == 0
+    assert (result["load_max"], result["contended"]) == (load_max, contended)
+
+
 def test_the_blackout_comes_at_the_distance_in_the_file(rover, play):
     play()
-    assert 80 < rover.speed * rover.cut_s <= 84
+    assert 80 < rover.cut_m <= 84
 
 
 def test_nav2_is_waited_for_before_the_blackout(rover, play):
@@ -199,6 +264,12 @@ def test_nav2_is_waited_for_before_the_blackout(rover, play):
     rover.nav_after_s = 55.0
     assert play()[0] == 0
     assert rover.cut_s >= 55.0
+
+
+def test_a_driver_that_does_not_answer_is_asked_again(rover, play):
+    rover.driver_deaf_until_s = 20.0
+    assert play()[0] == 0
+    assert rover.drive_s >= 20.0
 
 
 def test_a_refused_operator_tries_again(rover, play):
@@ -215,11 +286,52 @@ def test_the_operator_waits_until_the_link_has_been_healthy(rover, play):
     assert rover.resumed_s - rover.restored_s >= 2.0
 
 
+def test_a_late_nav2_does_not_make_the_way_back_longer(rover, play):
+    """The rover used to drive on while Nav2 was starting."""
+    rover.nav_after_s = 55.0
+    play()
+    assert 80 < rover.cut_m <= 84
+
+
+@pytest.mark.parametrize(
+    ("after_s", "refused_times"),
+    [(0.0, 0), (3.0, 0), (12.0, 3)],
+    ids=["as the link comes back", "while the link proves itself", "while the operator tries"],
+)
+def test_a_rover_that_drives_off_again_fails(rover, play, after_s, refused_times):
+    rover.leaves_after_s, rover.refused_times = after_s, refused_times
+    code, line, result = play()
+    assert code == 1
+    assert "did not stay at the breadcrumb" in line and "22.00 m" in line
+    assert result["off_m"] == 22.0
+    assert rover.resumed_s is None
+
+
+def test_a_rover_that_moves_within_the_tolerance_still_stands_there(rover, play):
+    rover.leaves_after_s, rover.leaves_to_m = 2.0, 50.9
+    code, _, result = play()
+    assert code == 0
+    assert result["off_m"] == 0.9  # the farthest, not the first
+
+
+def test_a_rover_that_is_silent_for_a_moment_is_asked_again(rover, play):
+    rover.silent_until_s = 15.0
+    assert play()[0] == 0
+
+
+def test_the_operator_may_drive_off_even_if_the_answer_got_lost(rover, play):
+    rover.answer_gets_lost = True
+    code, _, result = play()
+    assert code == 0
+    assert result["resume_tries"] == 2
+
+
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
         ({"nav_after_s": 1e9}, "Nav2 did not start"),
         ({"armed": False}, "the rover never got ready to drive"),
+        ({"driver_deaf_until_s": 1e9}, "the drive did not start"),
         ({"speed": 0.01}, "the rover only got"),
         ({"return_reason": "no breadcrumb"}, "stopped instead of driving back: no breadcrumb"),
         ({"hold_reason": "return failed: aborted"}, "return failed: aborted"),
@@ -246,7 +358,7 @@ def test_every_way_to_fail_has_its_reason(rover, play, change, reason):
     assert result["passed"] is False
 
 
-@pytest.mark.parametrize("step", ["start", "cut", "restore", "resume"])
+@pytest.mark.parametrize("step", ["start", "drive", "cut", "restore", "resume"])
 def test_a_broken_stack_is_one_line_and_is_brought_down(rover, play, step):
     rover.fail[step] = ScenarioError("docker said\nno")
     code, line, _ = play()
@@ -258,6 +370,24 @@ def test_an_interrupted_run_is_brought_down(rover, tmp_path):
     with pytest.raises(KeyboardInterrupt):
         scenario.main(file=str(FILE), out=str(tmp_path), io=rover)
     assert rover.calls[-1] == "stop"
+
+
+@pytest.mark.parametrize("death", [KeyboardInterrupt(), RuntimeError("bug")])
+def test_a_run_that_dies_leaves_no_older_result(rover, play, tmp_path, death):
+    """Otherwise the folder would still say that the scenario passed."""
+    assert play()[2]["passed"] is True
+    rover.loads = [1.5, 3.5]
+    rover.fail["start"] = death
+    with pytest.raises(type(death)):
+        scenario.main(file=str(FILE), out=str(tmp_path / "out"), io=rover)
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_a_run_that_cannot_start_leaves_no_older_result(play, tmp_path):
+    play()
+    with pytest.raises(ComposeError):
+        scenario.main(file=str(FILE), out=str(tmp_path / "out"), repo_root=tmp_path)
+    assert list((tmp_path / "out").iterdir()) == []
 
 
 @pytest.mark.parametrize(
@@ -288,6 +418,8 @@ class FakeDocker:
         self.commands: list[list[str]] = []
         self.envs: list[dict] = []
         self.shaped = False
+        self.load = "3.00"
+        self.asked_while_busy = threading.Event()
 
     def __call__(self, command, env=None):
         command = list(command)
@@ -311,6 +443,16 @@ class FakeDocker:
             out = "a warning\nactive [3]"
         elif "topic echo" in text:
             out = "header:\n  frame_id: ''\nx: 3.0\ny: -4.0\nestop_state: 0\n---"
+        elif "param set" in text:
+            out = "Set parameter successful"
+        elif command == ["uptime"]:
+            out = f"up 3 days, load averages: {self.load} 2.00 2.00"
+            if self.load != "3.00":
+                self.asked_while_busy.set()
+        elif "config --images" in text:
+            out = "rover-link:nav\nrover-link:dev\nrover-link:dev"
+        elif "image inspect" in text:
+            out = f"sha256:{command[3]}"
         elif "resume_node" in text:
             out = "RESUMED: the operator has control"
         return subprocess.CompletedProcess(command, 0, stdout=out, stderr="")
@@ -342,7 +484,60 @@ def test_the_stack_gets_the_drive_and_the_overlay_of_the_file(stack):
     assert "RL_EXTRA_LAUNCH" not in env
     assert env["RL_PARAMS_OVERRIDE"] == "/runs/scenario-test/params_override.yaml"
     override = yaml.safe_load((run_dir / "params_override.yaml").read_text())
-    assert override == {"driver_node": {"ros__parameters": {"teleop_profile": "out_of_range"}}}
+    # Held, or the rover would be on its way before Nav2 is ready.
+    drive = {"teleop_profile": "out_of_range", "hold_drive": True}
+    assert override == {"driver_node": {"ros__parameters": drive}}
+
+
+def test_the_drive_starts_when_the_driver_says_so(stack):
+    io, docker, _ = stack
+    assert io.drive() is True
+    release = "exec -T base ros2 param set /driver_node hold_drive false"
+    assert " ".join(docker.commands[-1]).endswith(release)
+    io.compose.run = lambda command, env=None: subprocess.CompletedProcess(
+        command, 1, "", "Node not found"
+    )
+    assert io.drive() is False
+
+
+def test_a_short_burst_in_the_middle_makes_the_machine_busy(stack, tmp_path, monkeypatch):
+    io, docker, _ = stack
+    often = partial(HostStatsCollector, interval_s=0.01)
+    monkeypatch.setattr(scenario, "HostStatsCollector", often, raising=False)
+
+    def play_with_a_burst(io, scenario, result) -> None:
+        result.took_s = 30.0
+        docker.load = "12.00"
+        docker.asked_while_busy.wait(20)
+        docker.load = "3.00"
+
+    monkeypatch.setattr(scenario, "play", play_with_a_burst)
+    assert scenario.main(file=str(FILE), out=str(tmp_path / "out"), io=io) == 0
+    result = json.loads((tmp_path / "out" / "scenario.json").read_text())
+    assert (result["load_start"], result["load_end"]) == (3.0, 3.0)
+    assert result["contended"] is True
+    assert result["load_max"] == 12.0
+    stats = json.loads((tmp_path / "out" / "host_stats.json").read_text())
+    assert stats["load_avg_max"] == 12.0
+
+
+def test_the_result_names_the_commit_and_every_image(stack, tmp_path, monkeypatch):
+    """The rover runs on another image than the base."""
+    io, _, _ = stack
+    io.compose.repo_root = ROOT
+
+    def broken(io, scenario, result) -> None:
+        raise ScenarioError("no")
+
+    monkeypatch.setattr(scenario, "play", broken)
+    assert scenario.main(file=str(FILE), out=str(tmp_path / "out"), io=io) == 1
+    result = json.loads((tmp_path / "out" / "scenario.json").read_text())
+    assert re.fullmatch("[0-9a-f]{40}", result["git_sha"])
+    assert result["git_sha"] == default_git_sha(ROOT)
+    assert result["image_ids"] == {
+        "rover-link:dev": "sha256:rover-link:dev",
+        "rover-link:nav": "sha256:rover-link:nav",
+    }
 
 
 def test_both_directions_are_cut_and_restored(stack):

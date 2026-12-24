@@ -1,19 +1,22 @@
 """Plays a scenario file: out of range, blackout, back by itself, operator resumes.
 
 ``rover-link scenario configs/scenarios/autonomy_handoff.yaml --out DIR`` starts the
-stack that the file names, waits until the rover is farther from the base than
-``blackout.value``, and loses every packet in both directions. The rover has
-``deadline_s`` from then on to stand within ``tolerance_m`` of its last breadcrumb.
-Only then is the link restored. Once it has been healthy for
-``resume_after_healthy_s`` the operator takes over again. An operator who is refused
-tries again, for up to 90 s: after a long blackout TCP waits many seconds before it
-sends anything, and the resume travels over TCP. ``resume_tries`` and
+stack that the file names, starts the drive when Nav2 is ready, waits until the rover
+is farther from the base than ``blackout.value``, and loses every packet in both
+directions. The rover has ``deadline_s`` from then on to stand within ``tolerance_m``
+of its last breadcrumb. Only then is the link restored. Once it has been healthy for
+``resume_after_healthy_s`` the operator takes over again. Until then the rover has to
+stay within ``tolerance_m``; ``off_m`` is the farthest it was seen. An operator who
+is refused tries again, for up to 90 s: after a long blackout TCP waits many seconds
+before it sends anything, and the resume travels over TCP. ``resume_tries`` and
 ``resumed_after_s`` (from the restored link on) show what that cost.
 
 The last line says ``SCENARIO PASSED: ...`` (exit code 0) or, with the reason,
-``SCENARIO FAILED: ...`` (exit code 1). ``DIR/scenario.json`` has the numbers, and
-``contended`` when the machine was too busy for a result worth publishing. A file
-that is not a valid scenario is an error, and nothing is started.
+``SCENARIO FAILED: ...`` (exit code 1). ``DIR/scenario.json`` has the numbers, the
+commit and the images, and ``contended`` when the machine was too busy for a result
+worth publishing. The load is sampled all the time, as in a sweep, and
+``DIR/host_stats.json`` has the samples. Both files of an earlier run are removed
+first. A file that is not a valid scenario is an error, and nothing is started.
 
 What the rover did comes from its own logs, and all times are the containers' time.
 The simulated position comes from ``/rl/rover/state``, read inside the rover's
@@ -42,11 +45,18 @@ from rover_link_harness.bypass import TC_BLACKOUT, TC_CLEAR, timed_tc
 from rover_link_harness.compose import Compose, ComposeError, Run, find_repo_root, run_command
 from rover_link_harness.impair.base import ImpairError
 from rover_link_harness.impair.netem import NetemBackend, build_netem_args
-from rover_link_harness.metrics import CONTENDED_LOAD_AVG
+from rover_link_harness.metrics import CONTENDED_LOAD_AVG, is_contended
 from rover_link_harness.schemas import ConditionParams
-from rover_link_harness.sweep import read_load
+from rover_link_harness.sweep import (
+    HostStatsCollector,
+    RealClock,
+    default_git_sha,
+    default_image_id,
+    read_load,
+)
 
 RESULT_FILE = "scenario.json"
+STATS_FILE = "host_stats.json"
 PARAMS_FILE = "params_override.yaml"
 BLACKOUT = ConditionParams(loss_pct=100.0, loss_model="bernoulli", delay_ms=0, jitter_ms=0)
 ARMED = "0"
@@ -116,7 +126,10 @@ class Result:
     resumed_after_s: float | None = None
     load_start: float | None = None
     load_end: float | None = None
+    load_max: float | None = None
     contended: bool = True
+    git_sha: str = "unknown"
+    image_ids: dict[str, str] = field(default_factory=dict)
     modes: list[dict] = field(default_factory=list)
     line: str = ""
 
@@ -124,9 +137,19 @@ class Result:
 class ScenarioIO(Protocol):
     """Everything :func:`play` needs from a running stack."""
 
-    def start(self) -> None: ...
+    def versions(self) -> tuple[str, dict[str, str]]:
+        """The commit, and the id of every image by its name."""
+        ...
+
+    def start(self) -> None:
+        """Start the stack; the rover stands still until :meth:`drive`."""
+        ...
 
     def nav_active(self) -> bool: ...
+
+    def drive(self) -> bool:
+        """Start the drive; False when the driver did not answer."""
+        ...
 
     def rover_state(self) -> dict[str, str]:
         """The rover's state by field, empty when it said nothing in time."""
@@ -148,6 +171,10 @@ class ScenarioIO(Protocol):
 
     def load(self) -> float | None:
         """The machine's 1-minute load average, None when unknown."""
+        ...
+
+    def collector(self) -> HostStatsCollector:
+        """Samples the load while the scenario is played."""
         ...
 
     def monotonic(self) -> float: ...
@@ -176,8 +203,11 @@ def _position(io: ScenarioIO) -> tuple[float, float]:
     return float(state["x"]), float(state["y"])
 
 
-def _wait_until_armed(io: ScenarioIO, why: str) -> None:
-    if not _wait(io, lambda: io.rover_state().get("estop_state") == ARMED, ARMED_WAIT_S):
+def _wait_until_armed(
+    io: ScenarioIO, why: str, state: Callable[[], dict[str, str]] | None = None
+) -> None:
+    state = state or io.rover_state
+    if not _wait(io, lambda: state().get("estop_state") == ARMED, ARMED_WAIT_S):
         raise ScenarioError(why)
 
 
@@ -209,6 +239,9 @@ def play(io: ScenarioIO, scenario: Scenario, result: Result) -> None:
     if not _wait(io, io.nav_active, NAV_WAIT_S):
         raise ScenarioError(f"Nav2 did not start within {NAV_WAIT_S:.0f} s")
     _wait_until_armed(io, "the rover never got ready to drive")
+    # Not earlier: the rover would be too far out for the deadline after a slow start.
+    if not _wait(io, io.drive, ARMED_WAIT_S):
+        raise ScenarioError("the drive did not start")
     _drive_out(io, scenario.blackout.value)
 
     result.t_blackout_ns = cut_ns = io.cut()
@@ -240,15 +273,35 @@ def play(io: ScenarioIO, scenario: Scenario, result: Result) -> None:
     if took_s > limit_s:
         raise ScenarioError(f"the way back took {took_s:.1f} s, at most {limit_s:g} s are allowed")
 
+    def check_it_stayed(position: tuple[float, float]) -> None:
+        off_m = math.dist(position, target)
+        result.off_m = max(result.off_m, round(off_m, 2))
+        if off_m > scenario.tolerance_m:
+            raise ScenarioError(
+                f"the rover did not stay at the breadcrumb, it is now {off_m:.2f} m away"
+            )
+
+    def checked_state() -> dict[str, str]:
+        state = io.rover_state()
+        if "x" in state and "y" in state:
+            check_it_stayed((float(state["x"]), float(state["y"])))
+        return state
+
     io.restore()
     restored_s = io.monotonic()
-    _wait_until_armed(io, "the link did not come back")
-    io.sleep(scenario.resume_after_healthy_s + HEALTHY_MARGIN_S)
+    _wait_until_armed(io, "the link did not come back", checked_state)
+    healthy_s = io.monotonic() + scenario.resume_after_healthy_s + HEALTHY_MARGIN_S
+    while (left_s := healthy_s - io.monotonic()) > 0:
+        checked_state()
+        io.sleep(min(POLL_S, left_s))
     early = _mode_after(io, held["t_ns"], "TELEOP")
     if early:
         raise ScenarioError(f"back in TELEOP without the operator: {early['reason']}")
     give_up_s = io.monotonic() + RESUME_WAIT_S
     while True:
+        # A resume can work without its answer arriving. Then the rover may move.
+        if not _mode_after(io, held["t_ns"], "TELEOP"):
+            check_it_stayed(_position(io))
         result.resume_tries += 1
         code, said = io.resume()
         if code == 0:
@@ -265,21 +318,34 @@ def play(io: ScenarioIO, scenario: Scenario, result: Result) -> None:
         raise ScenarioError(f"TELEOP for another reason: {resumed['reason']}")
 
 
-def run_scenario(io: ScenarioIO, scenario: Scenario) -> Result:
+def run_scenario(io: ScenarioIO, scenario: Scenario, folder: Path) -> Result:
     result = Result(scenario.name, scenario.deadline_s, scenario.tolerance_m)
+    result.git_sha, result.image_ids = io.versions()
+    collector = io.collector()
     result.load_start = io.load()
+    began_ns = time.time_ns()
     try:
         try:
             io.start()
+            collector.start()
             play(io, scenario, result)
             result.passed = True
         except (ScenarioError, ComposeError, ImpairError) as exc:
             result.line = f"SCENARIO FAILED: {' '.join(str(exc).split())}"
         result.modes = io.mode_events()
         result.load_end = io.load()
-        loads = (result.load_start, result.load_end)
-        result.contended = any(load is None or load > CONTENDED_LOAD_AVG for load in loads)
+        stats = collector.finish(began_ns, time.time_ns())
+        (folder / STATS_FILE).write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
+        ends = (result.load_start, result.load_end)
+        known = [load for load in (*ends, *collector.load_samples) if load is not None]
+        result.load_max = max(known, default=None)
+        result.contended = (
+            any(load is None or load > CONTENDED_LOAD_AVG for load in ends)
+            or not collector.load_samples
+            or is_contended(folder)
+        )
     finally:
+        collector.stop()
         io.stop()
     if result.passed:
         result.line = (
@@ -314,9 +380,16 @@ class ComposeScenarioIO:
         self.run_dir = self.compose.repo_root / "runs" / self.run_id
         self.backend = NetemBackend(self.compose.exec_in)
 
+    def versions(self) -> tuple[str, dict[str, str]]:
+        env, run = self.compose.env, self.compose.run
+        names = self.compose.compose_output("config", "--images").stdout.split()
+        ids = {name: default_image_id(run, env | {"RL_IMAGE": name}) for name in sorted(set(names))}
+        return default_git_sha(self.compose.repo_root), ids
+
     def start(self) -> None:
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        params = {"driver_node": {"ros__parameters": self.scenario.drive.model_dump()}}
+        drive = self.scenario.drive.model_dump() | {"hold_drive": True}
+        params = {"driver_node": {"ros__parameters": drive}}
         (self.run_dir / PARAMS_FILE).write_text(yaml.safe_dump(params), encoding="utf-8")
         # up() exports the profile and the run folder to compose for that call only.
         self.compose.up(profile=self.scenario.profile, run_dir=f"/runs/{self.run_id}")
@@ -326,6 +399,11 @@ class ComposeScenarioIO:
     def nav_active(self) -> bool:
         state = self.compose.exec_in("rover", ["ros2", "lifecycle", "get", "/bt_navigator"])
         return "active [3]" in state.stdout.splitlines()  # after warnings from Zenoh
+
+    def drive(self) -> bool:
+        # Asking again does no harm: a drive that is not held just goes on.
+        command = ["ros2", "param", "set", "/driver_node", "hold_drive", "false"]
+        return "successful" in self.compose.exec_in("base", command).stdout
 
     def rover_state(self) -> dict[str, str]:
         command = ["timeout", "10", "ros2", "topic", "echo", "--once", "/rl/rover/state"]
@@ -371,6 +449,9 @@ class ComposeScenarioIO:
     def load(self) -> float | None:
         return read_load(self.compose)
 
+    def collector(self) -> HostStatsCollector:
+        return HostStatsCollector(compose=self.compose, clock=RealClock())
+
     def monotonic(self) -> float:
         return time.monotonic()
 
@@ -393,14 +474,17 @@ def main(
     env: dict[str, str] | None = None,
 ) -> int:
     scenario = load_scenario(file)
+    folder = Path(out)
+    folder.mkdir(parents=True, exist_ok=True)
+    # Before the run: one that dies writes nothing, and the old result would stay.
+    for name in (RESULT_FILE, STATS_FILE):
+        (folder / name).unlink(missing_ok=True)
     if io is None:
         root = repo_root or find_repo_root()
         if root is None:
             raise ComposeError("no docker/compose.yaml found in this directory or its parents")
         io = ComposeScenarioIO(scenario, repo_root=root, env=env)
-    result = run_scenario(io, scenario)
-    folder = Path(out)
-    folder.mkdir(parents=True, exist_ok=True)
+    result = run_scenario(io, scenario, folder)
     text = json.dumps(asdict(result), indent=2)
     (folder / RESULT_FILE).write_text(text + "\n", encoding="utf-8")
     print(result.line, file=sys.stdout if result.passed else sys.stderr)
