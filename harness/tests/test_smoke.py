@@ -194,7 +194,7 @@ def test_stack_steps_are_skipped_only_on_a_clear_no() -> None:
         "integration tests": f"{stack} && steps.netem.outputs.available != 'false'",
         "integration tests that do not need netem": "steps.netem.outputs.available == 'false'",
         "smoke gate": f"{stack} && steps.netem.outputs.available != 'false'",
-        "keep the measurements of a failed gate": ("failure() && steps.gate.outcome == 'failure'"),
+        "keep the logs of a failed run": "failure()",
         "summary": f"always() && {stack}",
     }
     for name in STACK_JOBS:
