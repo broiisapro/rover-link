@@ -102,15 +102,16 @@ def write_matrix(tmp_path, **changes) -> Path:
 
 
 def test_variants_run_next_to_the_profiles_in_every_condition(matrix):
+    """Repeats alternate: a slow change of the machine must not look like a setting."""
     labels = [cell.label() for cell in expand_cells(matrix, reps=2)]
     assert labels[:8] == [
         "a baseline rep01",
-        "a baseline rep02",
         "a tuned rep01",
-        "a tuned rep02",
         "a tuned:key3 rep01",
-        "a tuned:key3 rep02",
         "a tuned:careful rep01",
+        "a baseline rep02",
+        "a tuned rep02",
+        "a tuned:key3 rep02",
         "a tuned:careful rep02",
     ]
     assert len(labels) == 16

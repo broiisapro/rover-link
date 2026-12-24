@@ -243,11 +243,11 @@ def test_quick_matrix_expansion():
     cells = expand_cells(matrix, reps=2)
     assert len(cells) == 24
     assert cells[0].label() == "c00_clean_d50 baseline rep01"
-    assert cells[1].label() == "c00_clean_d50 baseline rep02"
-    assert cells[2].label() == "c00_clean_d50 tuned rep01"
+    assert cells[1].label() == "c00_clean_d50 tuned rep01"
+    assert cells[2].label() == "c00_clean_d50 baseline rep02"
     assert cells[3].label() == "c00_clean_d50 tuned rep02"
     assert cells[-1].label() == "c05_l40_d300_r1000 tuned rep02"
-    assert cells[1].relpath() == Path("c00_clean_d50/baseline/rep02")
+    assert cells[2].relpath() == Path("c00_clean_d50/baseline/rep02")
 
 
 def test_full_matrix_is_deduplicated():

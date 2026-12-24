@@ -1,0 +1,50 @@
+# Quiet session 1: choose the settings that become the defaults of `tuned`.
+#   scripts/quiet-session.sh configs/sweeps/quiet/session-1.yaml --out <folder>
+#
+# First where the project stands: the quick sweep with its gates. Then one sweep
+# per condition with every setting that is compared at it. Each comparison is
+# within one condition, so the cells of `tuned` serve all of them, and the
+# settings of one repeat are measured right after each other.
+blocks:
+  - name: bypass
+    command: uv run rover-link bypass-check --out "$RESULTS_DIR/quick/bypass.json"
+    minutes: 1
+  - name: quick
+    sweep: configs/sweeps/quick.yaml
+    reps: 1
+    gates: configs/gates/phase1.yaml
+  - name: c03
+    sweep: configs/sweeps/quiet/session-1-c03.yaml
+    reps: 3
+  - name: c04
+    sweep: configs/sweeps/quiet/session-1-c04.yaml
+    reps: 3
+  - name: c01
+    sweep: configs/sweeps/quiet/session-1-c01.yaml
+    reps: 3
+  - name: c02
+    sweep: configs/sweeps/quiet/session-1-c02.yaml
+    reps: 3
+  # A heartbeat setting also has to pass the check with a real blackout.
+  - name: bypass-hz20
+    command: |
+      mkdir -p runs/session-1
+      printf 'heartbeat_node:\n  ros__parameters:\n    heartbeat_hz: 20.0\n' > runs/session-1/hz20.yaml
+      RL_PARAMS_OVERRIDE=/runs/session-1/hz20.yaml uv run rover-link bypass-check --out "$RESULTS_DIR/bypass-hz20/bypass.json"
+    minutes: 1
+  - name: bypass-burst
+    command: |
+      mkdir -p runs/session-1
+      printf 'heartbeat_node:\n  ros__parameters:\n    heartbeat_burst: true\n' > runs/session-1/burst.yaml
+      RL_PARAMS_OVERRIDE=/runs/session-1/burst.yaml uv run rover-link bypass-check --out "$RESULTS_DIR/bypass-burst/bypass.json"
+    minutes: 1
+  - name: bypass-hz20-burst
+    command: |
+      mkdir -p runs/session-1
+      printf 'heartbeat_node:\n  ros__parameters:\n    heartbeat_hz: 20.0\n    heartbeat_burst: true\n' > runs/session-1/hz20_burst.yaml
+      RL_PARAMS_OVERRIDE=/runs/session-1/hz20_burst.yaml uv run rover-link bypass-check --out "$RESULTS_DIR/bypass-hz20-burst/bypass.json"
+    minutes: 1
+  # Numbers that summary.csv does not have, and the median of the repeats.
+  - name: details
+    command: uv run python scripts/quiet_session_details.py "$RESULTS_DIR"
+    minutes: 1

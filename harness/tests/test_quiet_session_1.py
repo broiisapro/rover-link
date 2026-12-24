@@ -1,0 +1,195 @@
+"""The list of quiet session 1: do its sweeps measure what they say they measure?"""
+
+from __future__ import annotations
+
+import csv
+import importlib
+import json
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+from rover_link_harness.sweep import expand_cells, load_matrix
+
+ROOT = Path(__file__).resolve().parents[2]
+QUIET = ROOT / "configs" / "sweeps" / "quiet"
+LIST = QUIET / "session-1.yaml"
+SWEEPS = {path.stem.removeprefix("session-1-"): path for path in QUIET.glob("session-1-*.yaml")}
+
+VIDEO = {"key3", "key1", "low1", "twice", "refresh"}
+GOVERNOR = {"loss", "floor", "loss_floor"}
+HEARTBEAT = {"hz20", "burst", "hz20_burst"}
+
+
+def blocks() -> list[dict]:
+    return yaml.safe_load(LIST.read_text())["blocks"]
+
+
+def test_every_condition_compares_its_settings_with_plain_tuned():
+    measured = {
+        name: {cell.variant or cell.profile for cell in expand_cells(load_matrix(path))}
+        for name, path in SWEEPS.items()
+    }
+    assert measured == {
+        "c01": {"tuned"} | VIDEO,
+        "c02": {"tuned"} | VIDEO | GOVERNOR,
+        "c03": {"baseline", "tuned"} | VIDEO | GOVERNOR | HEARTBEAT,
+        "c04": {"tuned"} | VIDEO | GOVERNOR,
+    }
+
+
+def test_a_setting_means_the_same_everywhere():
+    seen: dict[str, dict] = {}
+    for path in SWEEPS.values():
+        matrix = load_matrix(path)
+        assert (matrix.duration_s, matrix.warmup_s, len(matrix.conditions)) == (60, 5, 1)
+        for variant in matrix.variants:
+            assert variant.profile == "tuned"
+            assert seen.setdefault(variant.name, variant.params) == variant.params, variant.name
+    params = list(seen.values())
+    assert all(params.count(entry) == 1 for entry in params), "two names for the same settings"
+
+
+def test_conditions_are_those_of_the_quick_sweep():
+    """The gates name these conditions, so they have to be the same ones."""
+    quick = {c.id: c for c in load_matrix(ROOT / "configs/sweeps/quick.yaml").conditions}
+    for name, path in SWEEPS.items():
+        (condition,) = load_matrix(path).conditions
+        assert condition.id.startswith(name)
+        assert condition == quick[condition.id]
+
+
+def node_source(node: str) -> str:
+    (path,) = (ROOT / "ros_ws" / "src").glob(f"*/*/{node}.py")
+    settings = path.with_name("settings.py")
+    return path.read_text() + (settings.read_text() if settings.exists() else "")
+
+
+def is_declared(node: str, name: str) -> bool:
+    source = node_source(node)
+    return bool(
+        re.search(rf'declare_parameter\(\s*"{name}"', source)
+        or re.search(rf"^    {name}: \w+ = ", source, re.MULTILINE)
+    )
+
+
+def test_every_setting_exists_in_its_node():
+    """A misspelt one would measure the default under another name."""
+    assert not is_declared("encoder_node", "key_int")
+    used = {
+        (node, name)
+        for path in SWEEPS.values()
+        for variant in load_matrix(path).variants
+        for node, values in variant.params.items()
+        for name in values
+    }
+    for block in blocks():
+        for node, body in re.findall(r"'(\w+):\\n  ros__parameters:\\n([^']*)'", str(block)):
+            used |= {(node, name) for name in re.findall(r"(\w+):", body)}
+    assert len(used) == 9
+    assert [setting for setting in sorted(used) if not is_declared(*setting)] == []
+
+
+def test_tuned_has_the_options_off():
+    """Plain tuned is what gradual refresh is compared with."""
+    assert 'declare_parameter("intra_refresh", False)' in node_source("encoder_node")
+    assert 'declare_parameter("heartbeat_burst", False)' in node_source("heartbeat_node")
+    for name in ("loss_aware", "science_floor"):
+        assert f"{name}: bool = False" in node_source("governor_node")
+
+
+def test_the_list_runs_every_sweep_three_times_and_the_check_of_each_heartbeat_setting():
+    by_name = {block["name"]: block for block in blocks()}
+    for name, path in SWEEPS.items():
+        assert by_name[name] == {
+            "name": name,
+            "sweep": path.relative_to(ROOT).as_posix(),
+            "reps": 3,
+        }
+    variants = {v.name: v.params for v in load_matrix(SWEEPS["c03"]).variants}
+    for name in HEARTBEAT:
+        command = by_name[f"bypass-{name}".replace("_", "-")]["command"]
+        text = re.search(r"printf '([^']*)'", command)[1].replace("\\n", "\n")
+        assert yaml.safe_load(text) == {
+            node: {"ros__parameters": values} for node, values in variants[name].items()
+        }
+        (file,) = re.findall(r"> (runs/\S+\.yaml)", command)
+        assert f"RL_PARAMS_OVERRIDE=/{file} " in command
+    # The last block reads what the others wrote.
+    assert blocks()[-1]["name"] == "details"
+
+
+@pytest.fixture
+def details(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    return importlib.import_module("quiet_session_details")
+
+
+def test_details(details, tmp_path, capsys):
+    def cell(rep: int, stall: float, low_frames: int, science: int, setting="tuned"):
+        folder = tmp_path / "c04" / "c04_l5_d100_r800" / setting.replace(":", "--") / f"rep{rep:02}"
+        for side in ("rover", "base"):
+            (folder / side).mkdir(parents=True)
+        condition = {"condition_id": "c04_l5_d100_r800", "rep": rep}
+        condition["profile"], _, variant = setting.partition(":")
+        condition["variant"] = variant or None
+        condition |= {"t_warm_ns": 100, "t_end_ns": 200}
+        (folder / "condition.json").write_text(json.dumps(condition))
+        (folder / "host_stats.json").write_text(
+            json.dumps({"load_avg_samples": [2.5, 9.0], "load_avg_max": 9.0})
+        )
+        rates = [300] * low_frames + [400, *[800] * 9][: 10 - low_frames]
+        # One frame and one sample from the warm-up, which must not count.
+        frames = [{"t_sent_ns": 50, "bitrate_kbps": 100}]
+        frames += [{"t_sent_ns": 100 + i, "bitrate_kbps": rate} for i, rate in enumerate(rates)]
+        (folder / "rover" / "video_tx.jsonl").write_text("\n".join(map(json.dumps, frames)))
+        samples = [{"seq": n, "t_sent_ns": 50 if n == 0 else 150} for n in range(science + 1)]
+        samples.append(samples[-1])  # a duplicate
+        (folder / "base" / "science_rx.jsonl").write_text("\n".join(map(json.dumps, samples)))
+        return {
+            "condition_id": "c04_l5_d100_r800",
+            "profile": setting,
+            "rep": rep,
+            "video_stall_pct": stall,
+            "teleop_p95_ms": "",
+            "failsafe_trips": rep - 1,
+            "contended": rep == 3,
+        }
+
+    rows = [
+        cell(1, 40, 0, 5),
+        cell(2, 10, 5, 7),
+        cell(3, 20, 10, 9),
+        cell(1, 5, 1, 3, "tuned:low1"),
+    ]
+    with open(tmp_path / "c04" / "summary.csv", "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    details.main([str(tmp_path)])
+
+    cells = list(csv.DictReader(open(tmp_path / "details" / "cells.csv")))
+    assert [(c["profile"], c["rep"]) for c in cells][:3] == [("tuned", str(n)) for n in (1, 2, 3)]
+    second = cells[1]
+    assert (second["video_low_300_pct"], second["video_low_400_pct"]) == ("50.0", "60.0")
+    assert second["science_arrived"] == "7"
+    assert (second["load_before"], second["load_max"]) == ("2.5", "9.0")
+    assert second["video_stall_pct"] == "10"
+
+    tuned, low1 = csv.DictReader(open(tmp_path / "details" / "medians.csv"))
+    assert (tuned["profile"], tuned["reps"], tuned["contended"]) == ("tuned", "3", "1")
+    assert float(tuned["video_stall_pct"]) == 20
+    # The rule for the failsafe is about every repeat, and a tie about their spread.
+    assert float(tuned["failsafe_trips_max"]) == 2
+    assert (float(tuned["video_stall_pct_min"]), float(tuned["video_stall_pct_max"])) == (10, 40)
+    # An undelivered p95 is no number, and must not disappear in a median of the others.
+    assert tuned["teleop_p95_ms"] == ""
+    assert low1["reps"] == "1"
+    assert "4 cells" in capsys.readouterr().out
+
+
+def test_details_without_results_is_an_error(details, tmp_path):
+    with pytest.raises(SystemExit, match="no results"):
+        details.main([str(tmp_path)])
