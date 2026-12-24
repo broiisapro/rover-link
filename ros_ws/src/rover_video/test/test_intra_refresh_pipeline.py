@@ -82,9 +82,9 @@ def _play(units: list[AccessUnit], lost: set[int]) -> tuple[dict[int, dict], dic
     return records, pictures
 
 
-def _shown(records: dict[int, dict]) -> list[int]:
-    """The displayable frames, without the last one, which may not come out."""
-    return sorted(seq for seq in records if records[seq]["displayable"])[:-1]
+def _shown(records: dict[int, dict], sent: int) -> list[int]:
+    """The displayable frames, without the last one sent, which may not come out."""
+    return sorted(seq for seq in records if records[seq]["displayable"] and seq < sent - 1)
 
 
 def test_only_the_first_frame_is_an_idr() -> None:
@@ -126,7 +126,7 @@ def test_displayable_pictures_equal_the_undamaged_ones(speed: int) -> None:
     _, intact = _play(units, lost=set())
     records, pictures = _play(units, lost={12, 24})
 
-    shown = _shown(records)
+    shown = _shown(records, len(units))
     # The cycle from 20 is broken by the second loss, the one from 30 is whole.
     assert shown == [*range(12), *range(39, 44)]
     assert [seq for seq in shown if pictures[seq] != intact[seq]] == []
@@ -140,6 +140,6 @@ def test_a_stream_joined_without_an_idr_is_shown_in_the_end() -> None:
     units = _record(50)
     _, intact = _play(units, lost=set())
     records, pictures = _play(units, lost=set(range(5)))
-    shown = _shown(records)
+    shown = _shown(records, len(units))
     assert shown and min(shown) in (19, 29)
     assert all(pictures[seq] == intact[seq] for seq in shown)
