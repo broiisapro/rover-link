@@ -20,6 +20,7 @@ tests exercise the exact command lines with a fake runner.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -35,6 +36,7 @@ PROFILES: tuple[str, ...] = ("baseline", "tuned", "tuned-dual")
 PROFILE_COMPOSE_FILES: dict[str, tuple[str, ...]] = {
     "tuned-dual": ("docker/compose.dual.yaml",),
 }
+RADIOS: tuple[str, ...] = ("radio900", "radio24")
 DEFAULT_RUN_DIR = "/runs/dev"
 ROUTER_WAIT_S = 30.0
 CONFIG_FILES_LABEL = "com.docker.compose.project.config_files"
@@ -63,6 +65,16 @@ def find_repo_root(start: Path | None = None) -> Path | None:
         if (candidate / "docker" / "compose.yaml").is_file():
             return candidate
     return None
+
+
+def interfaces_by_address(ip_json: str) -> dict[str, str]:
+    """Map every IPv4 address in ``ip -j addr`` output to its interface."""
+    return {
+        address["local"]: link["ifname"]
+        for link in json.loads(ip_json)
+        for address in link.get("addr_info", [])
+        if address.get("family") == "inet"
+    }
 
 
 class Compose:
@@ -142,6 +154,28 @@ class Compose:
         if side not in SIDES:
             raise ComposeError(f"unknown side: {side!r}")
         return self.run(self.command("exec", "-T", side, *argv), self.env)
+
+    def radio_interfaces(self, side: str) -> dict[str, str]:
+        """Which interface of this side is which radio, on a stack with two radios.
+
+        Docker numbers interfaces in no fixed order, so the name says nothing.
+        Each side has one host name per radio, such as ``rover-radio900``, and
+        the interface that holds that address is the radio.
+        """
+        listing = self.exec_in(side, ["ip", "-j", "addr"])
+        if listing.returncode != 0:
+            raise ComposeError(f"{side}: ip addr failed: {one_line(listing.stderr)}")
+        by_address = interfaces_by_address(listing.stdout)
+        interfaces: dict[str, str] = {}
+        for radio in RADIOS:
+            name = f"{side}-{radio}"
+            fields = self.exec_in(side, ["getent", "ahostsv4", name]).stdout.split()
+            if not fields:
+                raise ComposeError(f"{side}: no address for {name}; is this a two-radio stack?")
+            if fields[0] not in by_address:
+                raise ComposeError(f"{side}: no interface holds {fields[0]} ({name})")
+            interfaces[radio] = by_address[fields[0]]
+        return interfaces
 
     def _require_docker(self) -> None:
         result = self.run(["docker", "info"], self.env)
