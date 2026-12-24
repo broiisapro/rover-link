@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 import threading
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
@@ -36,7 +38,8 @@ class FakeCollector(HostStatsCollector):
 class FakeRover:
     """Drives out at 2 m/s once it is told to, and leaves breadcrumbs up to 50 m from the base.
 
-    After the blackout it drives back, stops and holds, until the operator resumes.
+    After the blackout it drives back, stops and holds, until the operator resumes. The
+    commands to drive out never stop, so from then on it drives out again.
     """
 
     def __init__(self) -> None:
@@ -58,8 +61,11 @@ class FakeRover:
         self.leaves_after_s: float | None = None  # counted from the restored link
         self.leaves_to_m = 72.0
         self.silent_until_s = 0.0  # says nothing that long after the link is back
-        # The first resume works, but nobody hears it, and the rover drives on.
-        self.answer_gets_lost = False
+        # The first resume works this long after its command gave up on it.
+        self.unheard_resume_after_s: float | None = None
+        self.recorder_ends_s = math.inf
+        self.edit: Callable[[str, dict], object] = lambda mode, state: None
+        self.record_s: float | None = None
         self.loads: list[float | None] = [1.5, 3.5]  # at the start and at the end
         self.load_samples: list[float] = [2.0]  # in between
         self.driver_deaf_until_s = 0.0
@@ -102,22 +108,41 @@ class FakeRover:
         self.drive_s = self.clock_s
         return True
 
+    def _x(self, t: float) -> float:
+        if self.cut_s is None or t < self.cut_s:
+            return self._out_m(t)
+        if t < self.cut_s + self.way_back_s or self.hold_reason != "arrived":
+            return self.cut_m
+        if self.resumed_s is not None and t > self.resumed_s:
+            return self.target_m + self.speed * (t - self.resumed_s)
+        if self.restored_s is not None and self.leaves_after_s is not None:
+            if t >= self.restored_s + self.leaves_after_s:
+                return self.leaves_to_m
+        return self.target_m + self.stops_off_m
+
+    def record(self) -> None:
+        self._call("record")
+        self.record_s = self.clock_s
+
+    def states(self) -> list[dict[str, float]]:
+        """Ten a second. ``edit`` can change one, or drop it by returning True."""
+        states = []
+        until_s = min(self.clock_s, self.recorder_ends_s)
+        for i in range(int((until_s - self.record_s) * 10) + 1):
+            t = self.record_s + i / 10
+            x = self._x(t)
+            v = (x - self._x(t - 0.1)) * 10
+            state = {"t_sent_ns": self._ns(t), "x": x, "y": 0.0, "yaw": 0.0, "v": v, "w": 0.0}
+            mode = [e["mode"] for e in self.mode_events() if e["t_ns"] <= state["t_sent_ns"]][-1]
+            if self.edit(mode, state) is not True:
+                states.append(state)
+        return states
+
     def rover_state(self) -> dict[str, str]:
         self.clock_s += 1.0  # asking takes about that long
-        if self.cut_s is None:
-            x = self._out_m(self.clock_s)
-        elif self.clock_s < self.cut_s + self.way_back_s or self.hold_reason != "arrived":
-            x = self.cut_m
-        else:
-            x = self.target_m + self.stops_off_m
-        if self.restored_s is not None:
-            since_s = self.clock_s - self.restored_s
-            if since_s < self.silent_until_s:
-                return {}
-            if self.leaves_after_s is not None and since_s >= self.leaves_after_s:
-                x = self.leaves_to_m
-            if self.answer_gets_lost and self.resumed_s is not None:
-                x = self.leaves_to_m
+        x = self._x(self.clock_s)
+        if self.restored_s is not None and self.clock_s < self.restored_s + self.silent_until_s:
+            return {}
         lost = self.cut_s is not None and self.restored_s is None
         armed = self.armed and not lost and (self.restored_s is None or self.arms_after_restore)
         return {"x": str(x), "y": "0.0", "estop_state": "0" if armed else "1"}
@@ -166,8 +191,8 @@ class FakeRover:
         if self.calls.count("resume") <= self.refused_times:
             return 1, "NOT RESUMED: the link"
         if self.resumed_s is None:
-            self.resumed_s = self.clock_s
-            if self.answer_gets_lost:
+            self.resumed_s = self.clock_s + (self.unheard_resume_after_s or 0.0)
+            if self.unheard_resume_after_s is not None:
                 return 1, "NOT RESUMED: the rover stays in AUTONOMY_HOLD"
         return 0, "RESUMED: the operator has control"
 
@@ -228,7 +253,7 @@ def test_a_good_run_prints_the_exact_line(rover, play):
         "AUTONOMY_HOLD",
         "TELEOP",
     ]
-    assert rover.calls == ["start", "drive", "cut", "restore", "resume", "stop"]
+    assert rover.calls == ["start", "record", "drive", "cut", "restore", "resume", "stop"]
 
 
 @pytest.mark.parametrize(
@@ -302,16 +327,66 @@ def test_a_rover_that_drives_off_again_fails(rover, play, after_s, refused_times
     rover.leaves_after_s, rover.refused_times = after_s, refused_times
     code, line, result = play()
     assert code == 1
-    assert "did not stay at the breadcrumb" in line and "22.00 m" in line
+    assert "did not stand still in AUTONOMY_HOLD" in line and "21.60 m" in line
     assert result["off_m"] == 22.0
     assert rover.resumed_s is None
 
 
-def test_a_rover_that_moves_within_the_tolerance_still_stands_there(rover, play):
+def test_a_rover_that_creeps_within_the_tolerance_does_not_stand_still(rover, play):
     rover.leaves_after_s, rover.leaves_to_m = 2.0, 50.9
-    code, _, result = play()
-    assert code == 0
+    code, line, result = play()
+    assert code == 1
+    assert "did not stand still in AUTONOMY_HOLD" in line and "0.50 m" in line
     assert result["off_m"] == 0.9  # the farthest, not the first
+
+
+def _once(wanted: str, **changes: float) -> Callable[[str, dict], object]:
+    """Change a single state, a tenth of a second, halfway through a mode."""
+    seen = []
+
+    def edit(mode: str, state: dict) -> None:
+        if mode == wanted and state["t_sent_ns"] not in seen:
+            seen.append(state["t_sent_ns"])
+        if len(seen) >= 10 and state["t_sent_ns"] == seen[9]:
+            state.update(changes)
+
+    return edit
+
+
+@pytest.mark.parametrize("mode", ["LINK_DEGRADED", "AUTONOMY_HOLD"])
+@pytest.mark.parametrize("change", [{"v": 2.0}, {"w": 0.3}, {"yaw": 0.1}, {"y": 0.01}])
+def test_a_rover_that_moves_for_a_moment_fails(rover, play, mode, change):
+    """The operator's commands never stop; in these modes nobody may obey them."""
+    rover.edit = _once(mode, **change)
+    code, line, _ = play()
+    assert code == 1
+    assert f"did not stand still in {mode}" in line
+
+
+@pytest.mark.parametrize("mode", ["LINK_DEGRADED", "AUTONOMY_HOLD"])
+def test_a_gap_in_the_record_proves_nothing(rover, play, mode):
+    rover.edit = lambda now, state: now == mode
+    code, line, _ = play()
+    assert code == 1
+    assert f"states recorded in {mode}" in line
+
+
+def test_a_record_that_ends_too_early_proves_nothing(rover, play):
+    rover.recorder_ends_s = 80.0  # after the arrival, before the resume
+    code, line, _ = play()
+    assert rover.resumed_s > 80.0
+    assert code == 1
+    assert "the record of the rover's state ends in AUTONOMY_HOLD" in line
+
+
+def test_the_rover_may_roll_until_the_mode_reaches_it(rover, play):
+    """That takes a moment, and one step more until the wheels stand."""
+    rover.edit = lambda mode, state: state.update(
+        v=1.0
+        if mode == "LINK_DEGRADED" and state["t_sent_ns"] < rover._ns(rover.cut_s + 0.8)
+        else 0.0
+    )
+    assert play()[0] == 0
 
 
 def test_a_rover_that_is_silent_for_a_moment_is_asked_again(rover, play):
@@ -319,8 +394,10 @@ def test_a_rover_that_is_silent_for_a_moment_is_asked_again(rover, play):
     assert play()[0] == 0
 
 
-def test_the_operator_may_drive_off_even_if_the_answer_got_lost(rover, play):
-    rover.answer_gets_lost = True
+@pytest.mark.parametrize("late_s", [0.0, 0.2])
+def test_the_operator_may_drive_off_even_if_the_answer_got_lost(rover, play, late_s):
+    """Late: the rover is given back just after the command said it was not."""
+    rover.unheard_resume_after_s = late_s
     code, _, result = play()
     assert code == 0
     assert result["resume_tries"] == 2
@@ -332,6 +409,7 @@ def test_the_operator_may_drive_off_even_if_the_answer_got_lost(rover, play):
         ({"nav_after_s": 1e9}, "Nav2 did not start"),
         ({"armed": False}, "the rover never got ready to drive"),
         ({"driver_deaf_until_s": 1e9}, "the drive did not start"),
+        ({"recorder_ends_s": 0.0}, "the rover's state is not recorded"),
         ({"speed": 0.01}, "the rover only got"),
         ({"return_reason": "no breadcrumb"}, "stopped instead of driving back: no breadcrumb"),
         ({"hold_reason": "return failed: aborted"}, "return failed: aborted"),
@@ -358,7 +436,7 @@ def test_every_way_to_fail_has_its_reason(rover, play, change, reason):
     assert result["passed"] is False
 
 
-@pytest.mark.parametrize("step", ["start", "drive", "cut", "restore", "resume"])
+@pytest.mark.parametrize("step", ["start", "record", "drive", "cut", "restore", "resume"])
 def test_a_broken_stack_is_one_line_and_is_brought_down(rover, play, step):
     rover.fail[step] = ScenarioError("docker said\nno")
     code, line, _ = play()
@@ -487,6 +565,35 @@ def test_the_stack_gets_the_drive_and_the_overlay_of_the_file(stack):
     # Held, or the rover would be on its way before Nav2 is ready.
     drive = {"teleop_profile": "out_of_range", "hold_drive": True}
     assert override == {"driver_node": {"ros__parameters": drive}}
+
+
+def test_the_rover_records_its_own_state(stack):
+    io, docker, run_dir = stack
+    io.record()
+    command = docker.commands[-1]
+    assert command[-6:-1] == ["exec", "-d", "rover", "sh", "-c"]
+    assert "topic echo --csv /rl/rover/state" in command[-1]
+    assert command[-1].endswith('> "$RL_RUN_DIR/rover/state.csv"')
+    assert io.states() == []
+    (run_dir / "rover").mkdir(parents=True)
+    rows = "7,1700000000000000000,80.5,0.0,0.1,2.0,0.0,99.5,1\n8,17000"
+    (run_dir / "rover" / "state.csv").write_text(f"a warning\n{rows}")
+    (state,) = io.states()
+    assert state["t_sent_ns"] == 1700000000000000000
+    assert [state[name] for name in ("x", "y", "yaw", "v", "w")] == [80.5, 0.0, 0.1, 2.0, 0.0]
+
+
+def test_the_columns_are_those_of_the_message():
+    path = ROOT / "ros_ws" / "src" / "rover_link_msgs" / "msg" / "RoverState.msg"
+    lines = [line.split() for line in path.read_text().splitlines() if line.strip()]
+    assert scenario.STATE_FIELDS == tuple(name for _, name in lines if "=" not in name)
+
+
+def test_a_record_that_cannot_start_is_an_error(stack):
+    io, _, _ = stack
+    io.compose.run = lambda command, env=None: subprocess.CompletedProcess(command, 1, "", "no sh")
+    with pytest.raises(ScenarioError, match="no sh"):
+        io.record()
 
 
 def test_the_drive_starts_when_the_driver_says_so(stack):
