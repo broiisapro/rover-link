@@ -9,7 +9,9 @@
 # means the stack, the impairment or the metric pipeline is broken; a
 # performance regression is still caught by the published gates on the Mac.
 # The cells are c00_clean_d50, c03_l20_d100_r2000 and c04_l5_d100_r800 (all
-# tuned) from `configs/sweeps/quick.yaml`; the bypass check writes bypass.json
+# tuned) from `configs/sweeps/quick.yaml`. c04 runs three times: in 34 runs on
+# GitHub one repetition of its video stall ranged from 25 % to 59 %, and a gate on a
+# single value would fail by chance. The bypass check writes bypass.json
 # into the same directory. Gate semantics are documented in phase1.yaml.
 
 agg: median
