@@ -148,11 +148,14 @@ def build_pipeline_description(
             f"video/x-h264,stream-format=byte-stream,alignment=au ! "
         )
     else:
+        # x265enc writes the stream headers once. config-interval=-1 repeats them
+        # at every keyframe, as x264enc does; otherwise a receiver that missed
+        # the first frame could never decode the stream.
         encoder = (
             f"x265enc name={encoder_name} tune=zerolatency speed-preset=ultrafast "
             f"key-int-max={key_int_max} bitrate={bitrate_kbps} "
             f'option-string="{X265_OPTION_STRING}" ! '
-            f"h265parse ! video/x-h265,stream-format=byte-stream,alignment=au ! "
+            f"h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au ! "
         )
 
     return (
