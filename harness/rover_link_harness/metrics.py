@@ -210,7 +210,7 @@ def _host_stats(cell_dir: Path) -> dict | None:
     return _read_json(cell_dir / "host_stats.json")
 
 
-def _contended(cell_dir: Path) -> bool:
+def is_contended(cell_dir: Path) -> bool:
     stats = _host_stats(cell_dir)
     if not stats:
         return False
@@ -219,6 +219,11 @@ def _contended(cell_dir: Path) -> bool:
 
 def _mean(values: list[float]) -> float:
     return float(np.mean(values)) if values else float("nan")
+
+
+def profile_label(profile: str, variant: str | None) -> str:
+    """What the profile column says: ``tuned``, or ``tuned:key3`` for a variant."""
+    return profile if variant is None else f"{profile}:{variant}"
 
 
 def _failsafe_trips(events: list[dict], t_lo_ns: int, t_hi_ns: int) -> int:
@@ -289,7 +294,7 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
 
     return SummaryRow(
         condition_id=condition.condition_id,
-        profile=condition.profile,
+        profile=profile_label(condition.profile, condition.variant),
         rep=condition.rep,
         loss_pct=float(condition.params.loss_pct),
         loss_model=condition.params.loss_model,
@@ -317,5 +322,5 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
         readback_ok=_readback_ok(condition),
         bag_ok=_bag_ok(cell_dir),
         backend=condition.backend,
-        contended=_contended(cell_dir),
+        contended=is_contended(cell_dir),
     )
