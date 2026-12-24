@@ -102,7 +102,12 @@ Several ways to shorten freezes on a lossy link now exist. **None has been chose
 | c03 (20 % loss, 2000 kbit/s) | 67.8 % | 42.3 % |
 | c04 (5 % loss, 800 kbit/s) | 29.0 % | 40.0 % |
 
-At c04 it also cut science delivery to 0.39. These numbers need measuring again. During that sweep the recording also pulled the dashboard's pictures from base to rover over the same link. That is the opposite direction to the video, but it can delay keyframe requests and receiver reports. By how much it changed the result is not known.
+At c04 it also cut science delivery to 0.39. These numbers need measuring again, for two reasons:
+
+- The emulated queue counted packets that were only waiting out their delay. On a link with a rate limit it dropped small packets that there was room for, which punishes a second copy most. This applies to c03 and c04, not to c01.
+- The recording also pulled the dashboard's pictures from base to rover over the same link. That is the opposite direction to the video, but it can delay keyframe requests and receiver reports.
+
+By how much either changed the result is not known. In a short trial on a busy machine, correcting the queue alone lowered the frozen share at 5 % loss and 800 kbit/s from 39 to 40 % to 25 and 26 %, without any option.
 
 **A fault found on the way.** The H.265 stream carried its headers only in the very first frame. A receiver that missed that frame decoded 0 of the 44 that followed (in-process, real encoder and decoder). The headers now come with every keyframe.
 
