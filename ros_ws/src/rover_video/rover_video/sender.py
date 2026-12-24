@@ -99,10 +99,13 @@ class VideoSender:
             for unit in thumbnail_units:
                 self._send_thumbnail(unit, now_ns)
             return
-        for copy in self._duplicator.due(now_ns):
-            self._send(FULL, copy.unit, copy.frame_seq, copy.codec, copy.bitrate_kbps)
+        self._send_copies(self._duplicator.due(now_ns))
         for unit in full_units:
             self._send_full(unit)
+
+    def _send_copies(self, copies: list[DuplicateCopy]) -> None:
+        for copy in copies:
+            self._send(FULL, copy.unit, copy.frame_seq, copy.codec, copy.bitrate_kbps)
 
     def _send_full(self, unit: Any) -> None:
         codec, bitrate_kbps = self._full.codec, self._full.bitrate_kbps
@@ -112,6 +115,7 @@ class VideoSender:
                     return
                 self._full_seq += 1
             self._waiting_for_keyframe = False
+        self._send_copies(self._duplicator.overtaken())
         self._full_seq += 1
         t_sent_ns = self._send(FULL, unit, self._full_seq, codec, bitrate_kbps)
         if self._duplicator.should_duplicate(bitrate_kbps):

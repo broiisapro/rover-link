@@ -113,6 +113,8 @@ By how much either changed the result is not known. In a short trial on a busy m
 
 **With H.265, every bitrate change drops about four frames** (in-process, real encoder): the encoder starts again and loses the frames it holds. Options that change the bitrate more often pay this each time.
 
+**Which options work with H.265.** Only `intra_refresh` needs H.264: the encoder node warns and runs without it. Thumbnails are always H.264, whatever the full stream uses, and work next to an H.265 stream. The others work with both: `low_rate_kbps`, `low_res_kbps`, `fec_enabled` and `duplicate_max_kbps`. All eight combinations of the first three run through a lost frame, two bitrate changes and a thumbnail phase with the real encoder and decoder; the second copy is on in four of them. Every frame that counts as shown is compared with an undamaged picture (`test_h265_options.py`). None of this says that H.265 is worth using: it still cannot keep up with 15 frames a second on rich content here.
+
 **Cost of the Python code.** Measured on a busy machine, as CPU time, with recorded 640x480 frames of about 1.8 kB at 15 a second. This is the best of several runs.
 
 | Work for one frame | CPU time | Share of a core |
