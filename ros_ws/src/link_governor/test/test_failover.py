@@ -27,12 +27,19 @@ class Radios:
         self.control = control
         self.now_s = 1000.0
         self.changes: list[tuple[float, str]] = []
+        # What the link monitor knows: when the video radio last answered.
+        self.answered_s: float | None = None
 
     def run(self, seconds: float, video_up: bool, backup_up: bool = True) -> None:
         for _ in range(round(seconds / REPORT_S)):
             self.now_s += REPORT_S
-            self.control.on_health("radio900", backup_up, 30.0, self.now_s)
-            if self.control.on_health("radio24", video_up, 20.0, self.now_s):
+            self.control.on_health("radio900", backup_up, 30.0, self.now_s, 0.1)
+            if video_up:
+                self.answered_s = self.now_s
+            silent_s = None if self.answered_s is None else self.now_s - self.answered_s
+            if not video_up and silent_s is not None:
+                silent_s += DOWN_AFTER_S
+            if self.control.on_health("radio24", video_up, 20.0, self.now_s, silent_s):
                 self.changes.append((self.now_s, self.control.mode))
 
     def modes(self) -> list[str]:
@@ -123,6 +130,46 @@ def test_an_outage_of_both_radios_stops_full_video_too(radios):
     assert radios.modes() == [THUMBNAIL]
 
 
+def test_a_governor_started_during_an_outage_keeps_the_small_pictures(radios):
+    """The monitor still knows when the radio last answered."""
+    radios.answered_s = radios.now_s - 2.0
+    radios.run(REPORT_S, video_up=False)
+    assert radios.modes() == [THUMBNAIL]
+
+
+def test_a_monitor_started_again_is_not_an_outage(radios):
+    """It reports both radios down until each has answered three probes."""
+    radios.run(5.0, video_up=True)
+    for silent_s in (None, 0.1):
+        radios.now_s += REPORT_S
+        assert not radios.control.on_health("radio900", False, 30.0, radios.now_s, silent_s)
+        assert not radios.control.on_health("radio24", False, 20.0, radios.now_s, silent_s)
+    radios.run(5.0, video_up=True)
+    assert radios.changes == []
+
+
+def test_without_health_reports_video_goes_to_the_small_pictures(radios):
+    """Nobody would notice the radio fail, and full video could end up on the
+    control radio."""
+    radios.run(5.0, video_up=True)
+    assert not radios.control.check(radios.now_s + 2.9)
+    assert radios.control.check(radios.now_s + 3.1)
+    assert radios.control.mode == THUMBNAIL
+    assert not radios.control.check(radios.now_s + 4.1), "one change, not one per check"
+
+    # The reports are back. A radio that was up before has to prove itself again.
+    radios.now_s += 60.0
+    back_s = radios.now_s
+    radios.run(5.0, video_up=True)
+    assert radios.modes() == [FULL]
+    assert 1.0 <= radios.changes[0][0] - back_s <= 1.4
+
+
+def test_waiting_for_the_first_health_report_changes_nothing(radios):
+    assert not radios.control.check(radios.now_s + 100.0)
+    assert radios.control.mode == FULL
+
+
 def _core(**settings) -> GovernorCore:
     return GovernorCore(
         load_budget("tuned-dual"),
@@ -148,7 +195,8 @@ def _tick(
 
 def _set_video_radio(core: GovernorCore, up: bool, now_s: float, rtt_ms: float = 20.0) -> None:
     for step in range(20):
-        core.failover.on_health("radio24", up, rtt_ms, now_s - 4.0 + step * REPORT_S)
+        silent_s = 0.1 if up else DOWN_AFTER_S + step * REPORT_S
+        core.failover.on_health("radio24", up, rtt_ms, now_s - 4.0 + step * REPORT_S, silent_s)
 
 
 @pytest.mark.parametrize("settings", [{}, {"loss_aware": True, "science_floor": True}])
@@ -210,7 +258,7 @@ def test_a_queue_is_judged_on_the_radio_video_uses():
     core, before = settled_core()
     assert _tick(core, 120.0, control_rtt_ms=500.0).capacity_kbps >= before
     core, before = settled_core()
-    core.failover.on_health("radio24", True, 500.0, 120.0)
+    core.failover.on_health("radio24", True, 500.0, 120.0, 0.1)
     assert _tick(core, 120.0).capacity_kbps < before
 
 
@@ -220,7 +268,7 @@ def test_silence_of_the_control_radio_is_no_verdict_on_the_video_radio():
         _set_video_radio(core, True, 100.0)
         for second in range(20):
             before = _tick(core, 100.0 + second)
-        core.failover.on_health("radio900", control_up, 30.0, 120.0)
+        core.failover.on_health("radio900", control_up, 30.0, 120.0, 0.1)
         for second in range(30):
             after = _tick(core, 120.0 + second, report_age_s=3.0 + second)
         assert (after.bitrate_kbps == before.bitrate_kbps) is not control_up

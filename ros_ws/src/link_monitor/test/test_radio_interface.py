@@ -71,6 +71,19 @@ def test_answers_after_a_silence_do_not_count():
     assert not any(radio.exchange(probe_here=False, answer_here=False) for _ in range(300))
 
 
+def test_a_clock_set_back_does_not_bring_a_dead_radio_up():
+    """Old readings must not stay: everything since then would count as recent."""
+    radio = Radio()
+    for _ in range(50):
+        radio.exchange()
+    radio.now_ns -= 3600 * 1000 * MS
+    after = [radio.exchange(probe_here=False, answer_here=False) for _ in range(100)]
+    assert not any(after[10:])
+    # And a radio that works is not held down by it.
+    radio.now_ns -= 3600 * 1000 * MS
+    assert all([radio.exchange() for _ in range(20)][2:])
+
+
 def test_attempts_to_connect_again_do_not_bring_the_radio_up():
     """A few stray packets a second are far less than ten answers a second."""
     radio = Radio()
