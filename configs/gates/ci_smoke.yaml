@@ -1,5 +1,4 @@
-# Relaxed gates for the hosted-runner smoke path (PRD section 14, "CI at ship
-# time"). The hosted integration-smoke job runs three quick-sweep cells on the
+# Relaxed gates for the smoke check on hosted runners. The hosted integration-smoke job runs three quick-sweep cells on the
 # tuned profile and the bypass check, then evaluates this file with
 #   uv run rover-link gate results/ci_smoke --gates configs/gates/ci_smoke.yaml
 #

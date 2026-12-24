@@ -45,7 +45,7 @@ def parse_interface(ip_route_output: str) -> str | None:
 
 
 def compose_base(root: Path) -> list[str]:
-    """The canonical compose invocation from decision K13."""
+    """The compose invocation used everywhere, so the root ``.env`` always applies."""
     return [
         "docker",
         "compose",
