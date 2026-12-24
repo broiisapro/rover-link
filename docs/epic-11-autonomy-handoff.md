@@ -22,7 +22,7 @@ stateDiagram-v2
 
 - **Healthy** means that both directions work: the failsafe is not tripped, so heartbeats arrive, and the base has answered a probe within the last second. A link that has failed only on the way back counts as lost, because the operator then sees nothing.
 - **A link that never worked is not a blackout.** Until it was healthy once, the rover stays in `TELEOP`, and the failsafe holds it.
-- **Resuming** counts only if it was sent after the link came back and arrives when the link has been healthy for 2 s. A refused resume is forgotten. Otherwise control would change hands at a moment the operator didn't choose.
+- **Resuming** counts only if it was sent after the link came back and arrives when the link has been healthy for 2 s. A refused resume is forgotten, and one that took more than 4 s to arrive is refused. Otherwise control would change hands at a moment the operator didn't choose.
 - `blackout_ms` and `healthy_ms` in `rover_autonomy/config/params.yaml` set the two waits of 2 s.
 
 ## Which command moves the rover
@@ -70,7 +70,7 @@ uv run rover-link apply --loss 100
 docker compose --project-directory . -f docker/compose.yaml exec rover ros2 topic echo --once /rl/autonomy/mode
 ```
 
-Bring the link back, wait a few seconds and take over:
+Bring the link back, wait a few seconds and take over. After a long outage `resume_node` may have to be run more than once:
 
 ```bash
 uv run rover-link clear
@@ -84,7 +84,7 @@ uv run rover-link down
 
 `configs/scenarios/autonomy_handoff.yaml` describes one whole handoff: the rover drives straight out (`out_of_range`), the link dies completely at 80 m, and the rover has 60 s from then to stand within 1 m of its last breadcrumb. Then the link returns and the operator resumes. The simulated signal allows breadcrumbs up to about 50 m, so there is a real way back.
 
-`tests/integration/test_autonomy_handoff.py` plays it on the real stack. It needs the image with Nav2, which CI doesn't build. It passed three times in a row on a development machine that other work was using: 30 to 35 m of way back, stopped 0.41 to 0.44 m from the breadcrumb, 35 to 40 s after the blackout. These are pass or fail checks, not published results.
+`tests/integration/test_autonomy_handoff.py` plays it on the real stack. It needs the image with Nav2, which CI doesn't build. It passed in all of its last five runs on a development machine that other work was using. In the four that were timed, the rover had 27 to 29 m of way back, stopped 0.43 to 0.46 m from the breadcrumb and was there 32 to 34 s after the blackout. The operator had control 41 to 56 s after it; in three of the four, two resumes were refused first because they had hung for 8 to 16 s. These are pass or fail checks, not published results.
 
 ## How it is tested
 
@@ -140,5 +140,6 @@ The image with Nav2 is about twice the size of the main one (6.4 GB against 3.2 
 - **A restarted mode manager forgets.** If it restarts during an outage it begins in `TELEOP`. The failsafe still holds the rover, but once the link is back the operator's commands work without a resume, and the breadcrumbs are gone.
 - **The base doesn't see it happen.** Modes and breadcrumbs sent while the link is down are lost. The base learns the current mode when the link is back; the rest is only in the rover's logs.
 - **An empty, exact world.** The rover knows its position perfectly and there is nothing to run into. A real rover would need localisation and a sensor.
-- **More traffic at startup.** The base also sees Nav2's nodes, so their announcements cross the link: about 100 to 135 kB more in the first 30 s, in two pairs of runs. Whether that repeats after a reconnect is not known.
+- **More traffic at startup.** The base also sees Nav2's nodes, so their announcements cross the link: about 100 to 135 kB more in the first 30 s, in two pairs of runs. They are sent again after an outage of more than 60 s, when the routers have given up their session, and not after a shorter one.
+- **After a long outage the operator has to wait.** A resume is a reliable message and travels over TCP. TCP pauses longer after every failed try, so after an outage of about 35 s it moves again only 53 to 55 s after the link died, while heartbeats and telemetry over UDP are back at once. Until then `resume_node` says `NOT RESUMED` and has to be run again. Lifting an operator's e-stop waits the same way; the stop itself also travels in every heartbeat.
 - **Not tried:** a link that fades instead of dying at once, a return of hundreds of metres, and other signal seeds on the real stack.
