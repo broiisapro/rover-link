@@ -63,7 +63,7 @@ check_sweep() {
 }
 
 check_analyze() {
-  local lines plot contended
+  local lines plot
   expect_file results/quick/summary.csv
   if [ -n "$WHY" ]; then return; fi
   lines="$(awk 'END { print NR }' "$CLONE/results/quick/summary.csv")"
@@ -71,13 +71,15 @@ check_analyze() {
   for plot in teleop_p95_vs_loss video_stall_vs_rate telemetry_delivery_vs_loss; do
     expect_file "results/quick/plots/$plot.png"
   done
-  contended="$(contended_cells "$CLONE/results/quick/summary.csv")"
-  if [ "$contended" != 0 ]; then
-    NOTE="contended cells: $contended. Their numbers do not count, and neither do gates on them"
-  fi
 }
 
-check_gate() { expect_last_line "GATES: 9/9 PASSED"; }
+check_gate() {
+  local contended
+  expect_last_line "GATES: 9/9 PASSED"
+  contended="$(contended_cells "$CLONE/results/quick/summary.csv")"
+  [ "$contended" = 0 ] ||
+    why "cells that ran on a busy machine: $contended. Their numbers do not count, so neither do the gates"
+}
 check_demo() { expect_file results/demo.rrd; }
 check_rrd_check() { expect_last_line "RRD CHECK PASSED: 12/12 entities"; }
 

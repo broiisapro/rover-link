@@ -129,7 +129,7 @@ dod_main() { # dod_main <phase> <arguments of the script...>
   REPO="${RLS_REPO:-$DEFAULT_REPO}"
   REF="${RLS_REF:-main}"
   PROJECT="${RLS_PROJECT:-rl-dod-$phase-$(short_sum "$WORK")}"
-  IMAGE="${RLS_IMAGE:-rover-link:dod-$phase}"
+  IMAGE="${RLS_IMAGE:-rover-link:dod-$phase-$(short_sum "$WORK")}"
   check_project
   if [ -n "$DRY_RUN" ]; then
     echo "Plan for $phase, on a new clone of $REPO ($REF) in $WORK:"

@@ -41,7 +41,9 @@ echo "cp $* in $PWD" >> "$FAKE/calls"
 MAKE = r"""
 echo "make $*" >> "$FAKE/calls"
 case "$1" in
-  image) echo sha256:built > "$FAKE/image"; say image built ;;
+  image)
+    [ ! -e "$FAKE/busy" ] || echo 9.00 > "$FAKE/loads"
+    echo sha256:built > "$FAKE/image"; say image built ;;
   test-host) say test-host "====
 340 passed, 1 skipped in 9.1s" ;;
   test-ros) say test-ros "Summary: 212 tests, 0 errors, 0 failures, 3 skipped" ;;
@@ -68,6 +70,7 @@ SWEEP COMPLETE: 12/12 cells" ;;
     mkdir -p results/quick/plots
     { echo a,contended,b; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo 1,False,1; done; } \
       > results/quick/summary.csv
+    [ ! -e "$FAKE/contended" ] || sed -i.bak '5s/False/True/' results/quick/summary.csv
     [ ! -e "$FAKE/short" ] || sed -i.bak 13d results/quick/summary.csv
     for plot in teleop_p95_vs_loss video_stall_vs_rate telemetry_delivery_vs_loss; do
       echo png > "results/quick/plots/$plot.png"
@@ -149,9 +152,12 @@ def test_everything_passes(check):
     makes = check.calls("make")
     assert len(makes) == 4
     for call in makes:
-        assert " RL_IMAGE=rover-link:dod-phase1 COMPOSE_PROJECT_NAME=rl-dod-phase1-" in call
+        assert re.search(
+            r" RL_IMAGE=rover-link:dod-(phase1-\d+) COMPOSE_PROJECT_NAME=rl-dod-\1\b", call
+        ), call
     assert check.calls("cp") == [f"cp .env.example .env in {check.work.resolve()}/rover-link"]
-    assert check.calls("docker image inspect rover-link:dod-phase1 --format {{.Architecture}}")
+    image = re.search(r"RL_IMAGE=(\S+)", makes[0]).group(1)
+    assert check.calls(f"docker image inspect {image} --format {{{{.Architecture}}}}")
     assert os.listdir(check.fake / "stacks") == ["rover-link"]
 
 
@@ -191,17 +197,43 @@ def test_a_wrong_line_fails_its_step_and_the_rest_still_runs(check):
     ],
 )
 def test_checks(tmp_path, answer, text, step, reason):
-    """One check function at a time, without the rest of the script."""
+    assert reason in run_check(tmp_path, step, text)
+
+
+def run_check(tmp_path: Path, step: str, text: str, seconds: int = 1) -> str:
+    """One check function, without the rest of the script: why it fails, or nothing."""
     output = tmp_path / "out"
     output.write_text(text + "\n")
     code = f"""
       . "$1/scripts/dod/lib.sh"; dod_main() {{ :; }}
       eval "$(sed -e '/^\\. /d' "$1/scripts/dod/phase1.sh")"
-      OUT_FILE=$2 CHILD_SECONDS=1 WHY=""; check_{step}; echo "$WHY"
+      OUT_FILE=$2 CHILD_SECONDS={seconds} WHY=""; check_{step}; echo "$WHY"
     """
     command = ["/bin/bash", "-c", code, "x", str(ROOT), str(output)]
-    result = subprocess.run(command, capture_output=True, text=True, check=True)
-    assert reason in result.stdout
+    return subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def test_gates_on_contended_cells_do_not_pass(check):
+    """Their numbers don't count, so nine passed gates say nothing."""
+    (check.fake / "contended").touch()
+    result = check.run()
+    assert result.returncode == 1, result.stdout
+    assert [n for n, verdict in check.verdicts().items() if verdict == "FAIL"] == ["gate"]
+    assert "cells that ran on a busy machine: 1" in check.result()
+
+
+def test_steps_that_measure_wait_for_a_quiet_machine(check):
+    (check.fake / "busy").touch()  # from the image build on
+    check.env["RLS_WAIT_MAX_S"] = "0"
+    check.run()
+    waited = re.findall(r"(\w+) starts on a busy machine", check.result())
+    assert waited == ["test_integration", "bypass", "sweep", "demo"]
+
+
+@pytest.mark.parametrize(("seconds", "fine"), [(720, True), (721, False)])
+def test_the_quick_sweep_has_twelve_minutes(tmp_path, seconds, fine):
+    reason = run_check(tmp_path, "sweep", "SWEEP COMPLETE: 12/12 cells", seconds)
+    assert (reason == "") == fine, reason
 
 
 def test_a_failed_image_leaves_the_host_steps(check):
