@@ -1,17 +1,19 @@
 """From a capacity series to the steps the trace player applies."""
 
+import importlib.util
+import io
 import json
+import subprocess
 
 import numpy as np
 import pytest
 from rover_link_harness.traces import raca4g
 from rover_link_harness.traces.mahimahi import CapacitySeries
-from rover_link_harness.traces.manifest import load_manifest
+from rover_link_harness.traces.manifest import REPO_ROOT, load_manifest
 from rover_link_harness.traces.raca4g import LinkSeries
 from rover_link_harness.traces.schedule import (
     ScheduleConfig,
     Step,
-    active_step,
     from_series,
     outage_windows,
     read_schedule,
@@ -83,22 +85,91 @@ def test_other_scaling_range():
     assert (steps[5].rate_kbit, steps[50].rate_kbit, steps[95].rate_kbit) == (500, 1000, 1500)
 
 
-def test_schedule_time_alignment():
-    """Step 0 is when measuring starts: after the warm-up, not at stack start."""
+class Clock:
+    """Moves only when the player sleeps, and stops the player at the end."""
+
+    def __init__(self, now_ns: int, stop_ns: int) -> None:
+        self.now, self.stop_ns, self.stop = now_ns, stop_ns, None
+
+    def now_ns(self) -> int:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += round(seconds * 1e9)
+        if self.now >= self.stop_ns:
+            self.stop()
+
+
+def test_schedule_time_alignment(tmp_path):
+    """The real player: step 0 is when measuring starts, not when the stack does."""
+    source = REPO_ROOT / "docker" / "trace_player" / "rl_trace_player.py"
+    spec = importlib.util.spec_from_file_location("rl_trace_player_for_schedules", source)
+    player_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(player_module)
+
     steps = from_series(capacity(np.arange(1, 51)), config(50))
     assert [step.t_ms for step in steps] == list(range(0, 5000, 100))
-
-    t_start_ns = 1_700_000_000_000_000_000
-    t_warm_ns = t_start_ns + 5_000_000_000
+    write_schedule(steps, tmp_path / "schedule.jsonl")
     ms = 1_000_000
-    assert active_step(steps, t_warm_ns, t_warm_ns) == 0
-    assert active_step(steps, t_warm_ns, t_warm_ns + 100 * ms - 1) == 0
-    assert active_step(steps, t_warm_ns, t_warm_ns + 100 * ms) == 1
-    assert active_step(steps, t_warm_ns, t_warm_ns + 2550 * ms) == 25
+    t_start_ns = 1_700_000_000_000_000_000
+    t_warm_ns = t_start_ns + 5000 * ms
+    (tmp_path / "start.json").write_text(json.dumps({"t_zero_ns": t_warm_ns}))
+
+    clock = Clock(t_start_ns, stop_ns=t_warm_ns + 60_000 * ms)
+    rates: list[tuple[float, str]] = []
+
+    def tc(argv):
+        if "rate" in argv:
+            rates.append(((clock.now - t_warm_ns) / ms, argv[argv.index("rate") + 1]))
+        return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+    player = player_module.Player(
+        player_module.load_schedule(tmp_path / "schedule.jsonl"),
+        start_file=tmp_path / "start.json",
+        run=tc,
+        clock=clock,
+        interface="eth0",
+    )
+    clock.stop = player.stop
+    log = io.StringIO()
+    player.run(log)
+
+    asked = [f"{step.rate_kbit}kbit" for step in steps]
     # The link already has step 0's settings during the warm-up, and keeps the
-    # last step's until the stack stops.
-    assert active_step(steps, t_warm_ns, t_start_ns) == 0
-    assert active_step(steps, t_warm_ns, t_warm_ns + 60_000 * ms) == 49
+    # last step's until the player is stopped.
+    assert rates[0] == (-5000, asked[0])
+    changes = [n for n in range(1, len(asked)) if asked[n] != asked[n - 1]]
+    assert len(changes) > 40
+    assert set(rates[1:]) >= {(n * 100, asked[n]) for n in changes}
+    assert all(rate == asked[int(at // 100)] for at, rate in rates[1:])
+    lines = [json.loads(line) for line in log.getvalue().splitlines()][:-1]
+    assert [(line["applied_ns"] - t_warm_ns) // ms for line in lines] == list(range(0, 5000, 100))
+    assert [line["requested"]["rate_kbit"] for line in lines] == [s.rate_kbit for s in steps]
+    assert clock.now >= t_warm_ns + 60_000 * ms
+
+
+def test_settings_reach_every_step():
+    series = link([1000, 2000, 3000], [-1.0, -1.0, np.nan])
+    steps = from_series(series, config(3, step_ms=1000, delay_ms=35, modulation="bpsk"))
+    assert {step.delay_ms for step in steps} == {35}
+    # 3 dB below the point where half the packets are lost on that curve.
+    assert steps[0].loss_pct == pytest.approx(100 / (1 + np.exp(-3)), abs=0.001)
+
+
+@pytest.mark.parametrize(("offset_s", "first"), [(0, 0), (2, 2), (2.9, 2), (4, 1)])
+def test_an_offset_is_in_seconds_whatever_the_step(offset_s, first):
+    kbps = [1000, 2000, 3000]
+    one_a_second = from_series(link(kbps), config(3, step_ms=1000))
+    shifted = from_series(link(kbps), config(3, step_ms=1000, offset_s=offset_s))
+    assert shifted[0].rate_kbit == one_a_second[first].rate_kbit
+    ten_a_second = from_series(capacity(np.arange(101)), config(101))
+    later = from_series(capacity(np.arange(101)), config(3, offset_s=offset_s))
+    assert later[0].rate_kbit == ten_a_second[int(offset_s * 10)].rate_kbit
+
+
+def test_the_schedule_covers_a_duration_between_two_steps():
+    steps = from_series(link([1000, 2000, 3000]), ScheduleConfig(duration_s=2.1))
+    assert [step.t_ms for step in steps] == [0, 1000, 2000]
 
 
 def test_trace_wraparound():
@@ -136,12 +207,14 @@ def test_bad_signal_is_never_mistaken_for_an_outage():
     assert 99 <= steps[0].loss_pct < 100
 
 
-def test_uplink_can_be_used():
+def test_only_the_download_counts():
+    """The uplink of a download at 0 says nothing about the link."""
     series = link([1000, 2000, 3000])
     series = LinkSeries(**{**series.__dict__, "ul_kbps": np.array([30.0, 0.0, 10.0])})
-    steps = from_series(series, config(3, step_ms=1000, direction="up"))
-    assert steps[1].loss_pct == 100
-    assert steps[0].rate_kbit > steps[2].rate_kbit
+    steps = from_series(series, config(3, step_ms=1000))
+    assert not any(step.is_outage for step in steps)
+    with pytest.raises(ValueError, match="direction"):
+        config(3, direction="up")
 
 
 @pytest.mark.parametrize("trace", SAMPLES, ids=lambda trace: trace.id)

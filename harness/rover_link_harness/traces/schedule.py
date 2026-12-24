@@ -15,7 +15,8 @@ in ``channel.models``; otherwise it is ``loss_pct``. The defaults for loss
 (5 %) and delay (100 ms each way) are those of the rate conditions in the
 static sweep, so the two can be compared.
 
-``t_ms`` counts from the start of measuring, after the warm-up.
+``t_ms`` counts from the start of measuring, after the warm-up. The player has
+step 0 in place before that.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ import json
 import math
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -80,7 +81,6 @@ class ScheduleConfig(_Strict):
     delay_ms: Annotated[float, Field(ge=0)] = 100.0
     loss_pct: Annotated[float, Field(ge=0, lt=100)] = 5.0
     modulation: str = "qpsk_coded"
-    direction: Literal["down", "up"] = "down"
 
     @model_validator(mode="after")
     def _range(self) -> ScheduleConfig:
@@ -110,8 +110,8 @@ def from_series(series: CapacitySeries | LinkSeries, cfg: ScheduleConfig) -> lis
         kbps, step_ms = series.full_bins, series.bin_ms
         loss = np.full(len(kbps), cfg.loss_pct)
     else:
-        kbps = series.dl_kbps if cfg.direction == "down" else series.ul_kbps
-        step_ms = series.step_ms
+        # Never the uplink: in these traces it only carries what a download sends back.
+        kbps, step_ms = series.dl_kbps, series.step_ms
         loss = _loss_from_signal(series.snr_db, cfg)
 
     rates = _rescale(kbps, cfg)
@@ -130,20 +130,6 @@ def from_series(series: CapacitySeries | LinkSeries, cfg: ScheduleConfig) -> lis
             )
         )
     return steps
-
-
-def active_step(steps: Sequence[Step], t_zero_ns: int, t_ns: int) -> int:
-    """Index of the step in force at ``t_ns``, when measuring began at ``t_zero_ns``.
-
-    Step 0 is also in force during the warm-up, and the last one stays.
-    """
-    elapsed_ns = t_ns - t_zero_ns
-    index = 0
-    for number, step in enumerate(steps):
-        if step.t_ms * 1_000_000 > elapsed_ns:
-            break
-        index = number
-    return index
 
 
 def outage_windows(steps: Sequence[Step], duration_s: float) -> list[tuple[int, int]]:
