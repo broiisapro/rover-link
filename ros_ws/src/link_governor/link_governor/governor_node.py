@@ -204,6 +204,9 @@ class GovernorNode(Node):
                 profile_for(TopicClass.SCIENCE, profile, SCIENCE_TOPIC),
                 raw=True,
             )
+            # topics.yaml lists only the base as a reader of this topic: the
+            # readiness check waits for every listed one, and with the setting
+            # off nobody on the rover reads it.
             self.create_subscription(LinkQuality, BASE_QUALITY_TOPIC, self._on_base_link, qos)
         self.create_timer(TICK_PERIOD_S, self._tick)
 
