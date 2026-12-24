@@ -14,6 +14,8 @@ In LINK_DEGRADED and AUTONOMY_HOLD nobody may drive, although the operator's com
 can go on. The rover writes down its own state from before the drive on (``state.csv``
 in its run folder), and that record has to show it standing still for as long as either
 mode lasts. ``off_m`` is the farthest that it was from the breadcrumb while it held.
+Commands of the operator also have to arrive during the hold, once the link is back:
+without any, standing still would prove nothing.
 
 The last line says ``SCENARIO PASSED: ...`` (exit code 0) or, with the reason,
 ``SCENARIO FAILED: ...`` (exit code 1). ``DIR/scenario.json`` has the numbers, the
@@ -84,6 +86,8 @@ SETTLED_NS = 1_000_000_000
 # A mode takes a moment to reach the simulator, and one step to act.
 MODE_ACTS_NS = 200_000_000
 RECORD_WAIT_S = 10.0
+# Half a second of commands. The healthy link before the resume carries far more.
+MIN_COMMANDS_HELD = 10
 
 
 class ScenarioError(Exception):
@@ -161,6 +165,10 @@ class ScenarioIO(Protocol):
 
     def states(self) -> list[dict[str, float]]:
         """Every state that the rover has written down, oldest first."""
+        ...
+
+    def commands(self) -> list[dict]:
+        """Every command of the operator that has reached the rover, oldest first."""
         ...
 
     def nav_active(self) -> bool: ...
@@ -357,6 +365,15 @@ def play(io: ScenarioIO, scenario: Scenario, result: Result) -> None:
     if resumed["reason"] != f"resumed by {OPERATOR}":
         raise ScenarioError(f"TELEOP for another reason: {resumed['reason']}")
     check_it_holds()
+    arrived = sum(
+        held["t_ns"] < command["t_recv_ns"] < resumed["t_ns"] and not command["stale"]
+        for command in io.commands()
+    )
+    if arrived < MIN_COMMANDS_HELD:
+        raise ScenarioError(
+            f"only {arrived} commands of the operator arrived in {held['mode']}, "
+            "so standing still there proves nothing"
+        )
 
 
 def run_scenario(io: ScenarioIO, scenario: Scenario, folder: Path) -> Result:
@@ -476,6 +493,9 @@ class ComposeScenarioIO:
 
     def _log(self, name: str) -> list[dict]:
         return [json.loads(line) for line in self._lines(name)]
+
+    def commands(self) -> list[dict]:
+        return self._log("teleop_rx.jsonl")
 
     def mode_events(self) -> list[dict]:
         return self._log("mode_events.jsonl")
