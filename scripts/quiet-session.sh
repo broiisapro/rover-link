@@ -283,6 +283,9 @@ notes_on() { # notes_on <block>: everything about its last attempt that needs a 
   if [ "$result" != ok ] || [ "$note" != - ]; then
     printf -- '- %s: %s: %s\n' "$1" "$result" "$note"
   fi
+  if grep -qxF -- "$1" "$OUT/logs/stack-left" 2>/dev/null; then
+    printf -- '- %s: its stack could not be brought down\n' "$1"
+  fi
   sed -n 's/^ERROR: cell /  - cell /p' "$OUT/logs/$1.$attempt.log" 2>/dev/null
   case "$contended" in
     - | 0) ;;
@@ -401,8 +404,19 @@ run_command() { # sets RESULT
   if [ -n "$CHILD_HUNG" ]; then add_note "it was stopped because it printed nothing for too long"; fi
 }
 
+collect_all() { # also what a stopped session has not copied yet
+  local folder
+  COPY_FAILED=""
+  for folder in "$WORK"/results/*/; do
+    if ! collect "$(basename "$folder")"; then
+      say "WARNING: could not copy the results of $(basename "$folder") to $OUT"
+      COPY_FAILED=yes
+    fi
+  done
+}
+
 run_block() {
-  local folder ended=""
+  local ended=""
   ATTEMPT=$(($(awk -F '\t' -v name="$NAME" '$1 == name { n++ } END { print n + 0 }' "$HISTORY") + 1))
   LOG="$OUT/logs/$NAME.$ATTEMPT.log"
   NOTE="" DONE_CELLS="" CONTENDED="" GATE_LINE="" CHILD_HUNG=""
@@ -415,19 +429,18 @@ run_block() {
     # The result of a command is final, good or bad: running it again until it
     # passes would be choosing a result. Missing cells have no result yet.
     if [ "$RESULT" = ok ] || { [ "$KIND" = command ] && [ -z "$CHILD_HUNG" ]; }; then ended=yes; fi
-    if ! compose_down; then add_note "its stack could not be brought down"; fi
   else
     RESULT="not run"
   fi
+  # Before the stack comes down, which takes a while: a stop during that time
+  # must not make a command run twice.
   record "$RESULT" "$NOTE"
-  for folder in "$WORK"/results/*/; do
-    if ! collect "$(basename "$folder")"; then
-      say "WARNING: could not copy the results of $(basename "$folder") to $OUT"
-      ended=""
-      COPY_FAILED=yes
-    fi
-  done
   if [ -n "$ended" ]; then : >"$WORK/state/done/$NAME"; fi
+  if ! compose_down; then
+    say "WARNING: the stack of $NAME could not be brought down"
+    echo "$NAME" >>"$OUT/logs/stack-left"
+  fi
+  collect_all
   say "$NAME: $RESULT${GATE_LINE:+, $GATE_LINE}${NOTE:+ ($NOTE)}"
   write_summary "running"
 }
@@ -482,8 +495,8 @@ main() {
   need_tools git uv make docker
   require_quiet
   if [ -n "${RLS_PROJECT:-}" ]; then PROJECT="$RLS_PROJECT" && check_project; fi
-  handle_signals
   open_folders
+  trap finish EXIT
   take_lock
   SESSION_LOG="$OUT/logs/session.log"
   if [ -n "$NEW" ]; then
@@ -493,7 +506,8 @@ main() {
     fi
   fi
   setting project "${RLS_PROJECT:-}" "rl-quiet-$(short_sum "$WORK")" && PROJECT="$SETTING"
-  setting image "${RLS_IMAGE:-}" "rover-link:quiet" && IMAGE="$SETTING"
+  setting image "${RLS_IMAGE:-}" "rover-link:quiet-$(short_sum "$WORK")" && IMAGE="$SETTING"
+  handle_signals # from here on there may be something to bring down
   setting repository "${RLS_REPO:-}" "$DEFAULT_REPO" && REPO="$SETTING"
   setting ref "${RLS_REF:-}" main && REF="$SETTING"
   export COMPOSE_PROJECT_NAME="$PROJECT" RL_IMAGE="$IMAGE"
@@ -504,7 +518,9 @@ main() {
   record_session
   # A session that was killed outright may have left its stack running.
   compose_down || refuse "cannot bring down what is left of the compose project $PROJECT"
+  rm -f "$OUT/logs/stack-left"
   if [ -f "$WORK/state/running" ]; then record_interrupted "the session was killed"; fi
+  if [ -n "$RESUME" ]; then collect_all; fi
   write_summary "running"
 
   while IFS='|' read -r NAME KIND _ UNIT CELLS MATRIX REPS GATES OVERLAYS <&3; do
@@ -519,6 +535,7 @@ main() {
     awk -F '\t' -v name="$NAME" '$1 == name { r = $3 } END { if (r != "ok") print name }' "$HISTORY"
   done <<<"$ROWS" | tr '\n' ' ')"
   bad="$bad${COPY_FAILED:+(copying the results) }"
+  if [ -f "$OUT/logs/stack-left" ]; then bad="$bad(bringing down a stack) "; fi
   if [ -n "$bad" ]; then
     write_summary "finished, with FAILURES in: $bad"
     say "FINISHED WITH FAILURES: $bad"
