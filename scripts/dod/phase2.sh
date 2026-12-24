@@ -40,8 +40,8 @@ check_failover_analyze() {
 }
 check_failover_gate() { expect_gates 6 results/failover; }
 
-check_fec_sweep() { expect_last_line "SWEEP COMPLETE: 18/18 cells"; }
-check_fec_analyze() { expect_rows results/fec/summary.csv 18; }
+check_fec_sweep() { expect_last_line "SWEEP COMPLETE: 27/27 cells"; }
+check_fec_analyze() { expect_rows results/fec/summary.csv 27; }
 check_fec_gate() { expect_gates 4 results/fec; }
 
 check_foxglove() { # a skipped test checked nothing
@@ -76,9 +76,9 @@ steps() {
   step failover_gate "sync results/failover/summary.csv" "exit 0, last line exactly \"GATES: 6/6 PASSED\"" \
     uv run rover-link gate results/failover --gates configs/gates/phase2_failover.yaml
 
-  quiet_step fec_sweep "sync image" "exit 0, last line \"SWEEP COMPLETE: 18/18 cells\"" \
+  quiet_step fec_sweep "sync image" "exit 0, last line \"SWEEP COMPLETE: 27/27 cells\"" \
     uv run rover-link sweep configs/sweeps/fec.yaml --out results/fec --reps 3
-  step fec_analyze "sync results/fec" "exit 0, summary.csv with 18 rows" \
+  step fec_analyze "sync results/fec" "exit 0, summary.csv with 27 rows" \
     uv run rover-link analyze results/fec
   step fec_gate "sync results/fec/summary.csv" "exit 0, last line exactly \"GATES: 4/4 PASSED\"" \
     uv run rover-link gate results/fec --gates configs/gates/phase2_fec.yaml
