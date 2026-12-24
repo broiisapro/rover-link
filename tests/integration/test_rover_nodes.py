@@ -194,6 +194,25 @@ def _wait_for_motion(stack, moving: bool, timeout_s: float = 20.0) -> dict[str, 
 
 
 @pytest.mark.docker
+def test_rover_stands_still_without_commands_while_heartbeats_arrive(stack):
+    _wait_for_estop_state(stack, "rover", expected=0, timeout_s=20.0)
+    _wait_for_motion(stack, moving=True)
+
+    paused = stack.exec("base", "pkill", "-STOP", "-f", "driver_node")
+    assert paused.returncode == 0, paused.stderr
+    try:
+        _wait_for_motion(stack, moving=False)
+        for _ in range(4):
+            fields = _state_fields(stack, "rover")
+            assert float(fields["v"]) == float(fields["w"]) == 0.0, fields
+            assert fields["estop_state"] == "0", fields
+    finally:
+        stack.exec("base", "pkill", "-CONT", "-f", "driver_node")
+
+    _wait_for_motion(stack, moving=True)
+
+
+@pytest.mark.docker
 def test_held_drive_stands_still_until_released(stack):
     """Longer than the default drive's longest stop, so a pause can't pass as a hold."""
     _wait_for_estop_state(stack, "rover", expected=0, timeout_s=20.0)
@@ -227,25 +246,6 @@ def test_drive_is_chosen_at_startup_only(stack):
     )
     assert unknown.returncode != 0
     assert "unknown drive 'nowhere'" in unknown.stdout + unknown.stderr
-
-
-@pytest.mark.docker
-def test_rover_stands_still_without_commands_while_heartbeats_arrive(stack):
-    _wait_for_estop_state(stack, "rover", expected=0, timeout_s=20.0)
-    _wait_for_motion(stack, moving=True)
-
-    paused = stack.exec("base", "pkill", "-STOP", "-f", "driver_node")
-    assert paused.returncode == 0, paused.stderr
-    try:
-        _wait_for_motion(stack, moving=False)
-        for _ in range(4):
-            fields = _state_fields(stack, "rover")
-            assert float(fields["v"]) == float(fields["w"]) == 0.0, fields
-            assert fields["estop_state"] == "0", fields
-    finally:
-        stack.exec("base", "pkill", "-CONT", "-f", "driver_node")
-
-    _wait_for_motion(stack, moving=True)
 
 
 @pytest.mark.docker

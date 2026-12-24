@@ -1,0 +1,88 @@
+"""The whole handoff: out of range, blackout, back by itself, operator resumes.
+
+Plays configs/scenarios/autonomy_handoff.yaml, so every distance and time limit
+comes from that file.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from pathlib import Path
+
+import pytest
+import yaml
+from test_autonomy_nav2 import NavStack, nav2_stack, position, wait_for_nav2
+from test_autonomy_resume import stream, wait_for_mode
+from test_heartbeat_estop import interface, rover_state, wait_until_armed
+
+pytestmark = pytest.mark.nav
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCENARIO = REPO_ROOT / "configs" / "scenarios" / "autonomy_handoff.yaml"
+
+
+def _wait_until_farther_out_than(stack: NavStack, limit_m: float, timeout_s: float = 120.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    distance_m = 0.0
+    while time.monotonic() < deadline:
+        distance_m = math.hypot(*position(stack))
+        if distance_m > limit_m:
+            return
+    raise AssertionError(f"the rover only got {distance_m:.1f} m out")
+
+
+def _cut(stack: NavStack, devices: dict[str, str]) -> None:
+    for side, dev in devices.items():
+        cut = stack.exec(side, "tc", "qdisc", "add", "dev", dev, "root", "netem", "loss", "100%")
+        assert cut.returncode == 0, cut.stderr
+
+
+def _restore(stack: NavStack, devices: dict[str, str]) -> None:
+    for side, dev in devices.items():
+        assert stack.exec(side, "tc", "qdisc", "del", "dev", dev, "root").returncode == 0
+
+
+def test_the_rover_comes_back_and_the_operator_takes_over() -> None:
+    scenario = yaml.safe_load(SCENARIO.read_text(encoding="utf-8"))
+    with nav2_stack({"driver_node": scenario["drive"]}) as stack:
+        wait_until_armed(stack)
+        wait_for_nav2(stack)
+        assert wait_for_mode(stack, "TELEOP", timeout_s=30.0)["reason"] == "start"
+        devices = {side: interface(stack, side) for side in ("base", "rover")}
+
+        assert scenario["blackout"]["when"] == "distance_from_base_m_gt"
+        _wait_until_farther_out_than(stack, scenario["blackout"]["value"])
+        # The rover's own clock, like every time stamp in its logs.
+        cut_ns = int(stack.exec("rover", "date", "+%s%N").stdout)
+        _cut(stack, devices)
+
+        returning = wait_for_mode(stack, "AUTONOMY_RETURN", timeout_s=20.0)
+        target = returning["target_x"], returning["target_y"]
+        way_back_m = math.dist(position(stack), target)
+        held = wait_for_mode(stack, "AUTONOMY_HOLD", timeout_s=scenario["deadline_s"])
+        there = position(stack)
+        took_s = (held["t_ns"] - cut_ns) / 1e9
+        print(f"\n{way_back_m:.1f} m to go, {math.dist(there, target):.2f} m off, {took_s:.1f} s")
+
+        assert held["reason"] == "arrived"
+        assert math.dist(there, target) <= scenario["tolerance_m"]
+        assert took_s <= scenario["deadline_s"]
+        assert way_back_m > 2 * scenario["tolerance_m"], "hardly any way back: this proves nothing"
+        crumbs = stream(stack, "rover", "breadcrumbs.jsonl")
+        # The last second before the blackout may hold one that was taken back.
+        last = [crumb for crumb in crumbs if crumb["t_ns"] < cut_ns - 1_000_000_000][-1]
+        assert target == (last["x"], last["y"])
+
+        _restore(stack, devices)
+        wait_until_armed(stack)
+        time.sleep(scenario["resume_after_healthy_s"] + 2.0)
+        assert stream(stack, "rover", "mode_events.jsonl")[-1]["mode"] == "AUTONOMY_HOLD"
+        run = ("ros2", "run", "rover_teleop", "resume_node", "--ros-args")
+        resumed = stack.exec("base", *run, "-p", "operator_name:=me")
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        assert wait_for_mode(stack, "TELEOP", timeout_s=5.0)["reason"] == "resumed by me"
+
+        assert rover_state(stack)["estop_state"] == "0"
+        modes = [event["mode"] for event in stream(stack, "rover", "mode_events.jsonl")]
+        assert modes == ["TELEOP", "LINK_DEGRADED", "AUTONOMY_RETURN", "AUTONOMY_HOLD", "TELEOP"]
