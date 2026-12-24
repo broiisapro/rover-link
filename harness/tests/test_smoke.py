@@ -204,19 +204,27 @@ def test_stack_steps_are_skipped_only_on_a_clear_no() -> None:
     assert {"probe", "modprobe", "netem"} <= ids
 
 
-def test_runners_without_netem_skip_every_test_that_impairs_the_link() -> None:
-    root = CI_WORKFLOW.parents[2]
-    needs_netem = {
-        path.relative_to(root).as_posix()
-        for path in (root / "tests" / "integration").glob("test_*.py")
-        if re.search(r'netem|"apply"|import bypass|bypass-check', path.read_text(encoding="utf-8"))
-    }
-    assert "tests/integration/test_session_stability.py" in needs_netem
-
+def test_runners_without_netem_skip_every_test_that_impairs_the_link(tmp_path: Path) -> None:
+    """Runs the step's own script, with a stand-in for uv that prints its arguments."""
     (step,) = [
         step
         for step in _ci_workflow()["jobs"]["integration-smoke"]["steps"]
         if step.get("name") == "integration tests that do not need netem"
     ]
-    skipped = set(re.findall(r"--ignore=(\S+)", step["run"]))
-    assert needs_netem <= skipped, f"would fail there: {sorted(needs_netem - skipped)}"
+    fake = tmp_path / "uv"
+    fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+    fake.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    root = CI_WORKFLOW.parents[2]
+    bash = next((b for b in ("/opt/homebrew/bin/bash", "/usr/bin/bash") if Path(b).exists()), None)
+    if bash is None:
+        pytest.skip("needs bash 4 or newer")
+    ran = subprocess.run(
+        [bash, "-e", "-c", step["run"]], cwd=root, env=env, capture_output=True, text=True
+    )
+    assert ran.returncode == 0, ran.stderr
+    skipped = set(re.findall(r"^--ignore=(\S+)$", ran.stdout, re.MULTILINE))
+    for name in ("netem_apply", "bypass", "sweep_smoke", "session_stability", "zenoh_priority"):
+        assert f"tests/integration/test_{name}.py" in skipped
+    # And the rest does run.
+    assert "tests/integration/test_stack_smoke.py" not in skipped
