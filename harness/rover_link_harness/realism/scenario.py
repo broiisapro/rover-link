@@ -66,6 +66,7 @@ class _Strict(BaseModel):
 
 
 class Channel(_Strict):
+    seed: Annotated[int, Field(ge=0)]
     rssi_d0_dbm: float
     path_loss_exponent: Positive
     shadowing_sigma_db: NotNegative
@@ -161,7 +162,9 @@ def _loss_pct(
 def schedule(scenario: Scenario, seed: int) -> list[Step]:
     """One step per 100 ms over the whole drive, for the run with this seed.
 
-    Each step has the link of the position half-way through it.
+    Each step has the link of the position half-way through it. The random numbers
+    need the seed of the channel as well as that of the run: the rover knows the
+    latter, and must not be able to work out where its link gets worse.
     """
     count = round(scenario.duration_s(seed) * 1000 / STEP_MS)
     edges_s = np.arange(count + 1) * STEP_MS / 1000
@@ -177,7 +180,7 @@ def schedule(scenario: Scenario, seed: int) -> list[Step]:
         travelled_m,
         channel.shadowing_sigma_db,
         channel.shadowing_d_corr_m,
-        np.random.default_rng([seed, SHADOWING_STREAM]),
+        np.random.default_rng([channel.seed, seed, SHADOWING_STREAM]),
     )
     rssi_dbm = mean_rssi_dbm(
         distance_m, rssi_d0_dbm=channel.rssi_d0_dbm, exponent=channel.path_loss_exponent
@@ -186,7 +189,9 @@ def schedule(scenario: Scenario, seed: int) -> list[Step]:
     snr = snr_db(rssi_dbm + shadowing_db - terrain_db, channel.noise_floor_dbm)
 
     rates = _rate_kbit(snr, channel, scenario.link)
-    loss = _loss_pct(snr, edges_m, channel, np.random.default_rng([seed, FADING_STREAM]))
+    loss = _loss_pct(
+        snr, edges_m, channel, np.random.default_rng([channel.seed, seed, FADING_STREAM])
+    )
     for outage in scenario.outages:
         loss = np.where(outage.covers(x_m), OUTAGE_LOSS_PCT, loss)
     return [

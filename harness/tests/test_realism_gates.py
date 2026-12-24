@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
 from pathlib import Path
 
@@ -162,6 +163,61 @@ def test_a_run_that_can_not_be_used_fails(tmp_path, capsys, damage):
     code, lines = outcome(tmp_path, capsys)
     assert (code, failed(lines)) == (1, ["R4"])
     assert "new tuned rep01" in lines["R4"]
+
+
+def test_traces_that_are_missing_completely_are_noticed(tmp_path, capsys):
+    results(tmp_path)
+    for name in ("t2", "t3", "t4"):
+        shutil.rmtree(tmp_path / name)
+    code, lines = outcome(tmp_path, capsys)
+    assert (code, failed(lines)) == (1, ["R1", "R4"])
+    assert "lower on 2 of 5, 4 needed" in lines["R1"]
+    assert "6 of 10 planned runs are missing" in lines["R4"]
+    assert "t2 baseline rep01" in lines["R4"]
+
+
+@pytest.mark.parametrize("profile", ["baseline", "tuned"])
+def test_an_outage_has_to_be_judged_for_both_profiles(tmp_path, capsys, profile):
+    results(tmp_path)
+    shutil.rmtree(tmp_path / "t0" / profile)
+    code, lines = outcome(tmp_path, capsys)
+    assert code == 1 and {"R2", "R4"} <= set(failed(lines))
+    assert f"{profile}: 0" in lines["R2"] and "nothing to judge" in lines["R2"]
+
+
+def test_a_profile_without_any_run_is_noticed(tmp_path, capsys):
+    """Its rows are all gone, so only the plan knows of it."""
+    results(tmp_path)
+    for number in range(5):
+        shutil.rmtree(tmp_path / f"t{number}" / "tuned")
+    lines = outcome(tmp_path, capsys)[1]
+    assert "tuned: 0" in lines["R2"] and set(failed(lines)) == {"R1", "R2", "R4"}
+
+
+def test_one_missing_repetition_is_enough(tmp_path, capsys):
+    results(tmp_path)
+    cell = write_cell(tmp_path, "t1", CALM, latency_ms=answer(120.0), rep=2)
+    assert outcome(tmp_path, capsys)[0] == 0
+    (cell / "realism.json").unlink()  # interrupted before its files were moved
+    code, lines = outcome(tmp_path, capsys)
+    assert (code, failed(lines)) == (1, ["R4"])
+    assert "t1 tuned rep02" in lines["R4"]
+
+
+def test_without_a_plan_nobody_knows_what_is_missing(tmp_path):
+    results(tmp_path)
+    (tmp_path / "realism_plan.json").unlink()
+    with pytest.raises(ValueError, match="realism_plan.json"):
+        gates.main(directory=str(tmp_path), gates=str(PHASE4))
+
+
+def test_a_failsafe_nobody_recorded_passes_neither_gate(tmp_path, capsys):
+    results(tmp_path)
+    log = "rover/estop_events.jsonl"
+    write_cell(tmp_path, "t3", CALM, latency_ms=answer(120.0), without=[log])
+    code, lines = outcome(tmp_path, capsys)
+    assert (code, failed(lines)) == (1, ["R2", "R3"])
+    assert "t3 tuned rep01" in lines["R3"]
 
 
 def config(**changes):

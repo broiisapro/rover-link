@@ -12,7 +12,7 @@ from pathlib import Path
 
 from mcap.writer import Writer
 from rover_link_harness.impair.netem import queue_bytes
-from rover_link_harness.realism.sweep import first_step
+from rover_link_harness.realism.sweep import Planned, first_step, write_plan
 from rover_link_harness.traces.schedule import Step, write_schedule
 
 T_START_NS = 1_700_000_000_000_000_000
@@ -64,15 +64,23 @@ def write_cell(
     late_ms: dict[str, float] | None = None,
     player_ok: bool = True,
     load: float = 1.0,
+    without: Sequence[str] = (),
 ) -> Path:
-    """One finished cell; ``failsafe_s`` is when it engaged and let go again."""
+    """One finished cell of the plan; ``failsafe_s`` is when it engaged and let go again.
+
+    ``without`` names files to leave out, as when a node never started.
+    """
     cell = results / name / profile / f"rep{rep:02d}"
     duration_ms = steps[-1].t_ms + (steps[1].t_ms - steps[0].t_ms)
 
     def link(at_ms: float) -> Step:
         return next((s for s in reversed(steps) if s.t_ms <= at_ms), steps[0])
 
-    sent, received, frames = [], [], []
+    sent, received = [], []
+    # One picture came during the warm-up, so the receiver has run in any case.
+    early = {"t_recv_ns": T_ZERO_NS - 1000 * MS, "t_decoded_ns": T_ZERO_NS - 1000 * MS}
+    good = {"decode_ok": True, "displayable": True, "keyframe": False}
+    frames = [{"frame_seq": 0, **early, **good}]
     for number in range(-20, duration_ms // 50):
         at_ms = number * 50
         t_sent_ns = T_ZERO_NS + at_ms * MS
@@ -85,8 +93,9 @@ def write_cell(
         at_ms = number * 1000 / 15
         if latency_ms(link(at_ms)) is not None:
             t_ns = T_ZERO_NS + round(at_ms * MS)
-            seen = {"decode_ok": True, "displayable": True, "keyframe": False}
-            frames.append({"frame_seq": number, "t_recv_ns": t_ns, "t_decoded_ns": t_ns, **seen})
+            frames.append(
+                {"frame_seq": number + 1, "t_recv_ns": t_ns, "t_decoded_ns": t_ns, **good}
+            )
     events = []
     for since, until in failsafe_s:
         events.append({"event": "failsafe_engaged", "t_ns": T_ZERO_NS + round(since * 1e9)})
@@ -146,4 +155,8 @@ def write_cell(
     (cell / "host_stats.json").write_text(json.dumps({"load_avg_max": load, "docker_stats": []}))
     write_schedule(steps, cell / "schedule.jsonl")
     (cell / "done.marker").write_text("")
+    for name_left_out in without:
+        (cell / name_left_out).unlink()
+    limits = range_kbit or (None, None)
+    write_plan(results, [Planned(name, profile, rep, mobility, *limits)])
     return cell

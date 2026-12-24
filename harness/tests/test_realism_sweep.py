@@ -433,6 +433,64 @@ def test_order_and_count(rig, capsys):
     assert done[-1] == "DONE: synthetic-outages tuned rep02"
 
 
+def test_a_cell_is_finished_only_with_its_schedule(rig, monkeypatch, capsys):
+    cell = rig.factory.out_root / "raca-car-1" / "tuned" / "rep01"
+    keep = realism.keep_schedule
+
+    def full_disk(*args):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(realism, "keep_schedule", full_disk)
+    assert rig() == 1
+    assert "no space left" in capsys.readouterr().err
+    assert (cell / "condition.json").is_file() and not (cell / "done.marker").exists()
+
+    # Ctrl-C during the last `compose down`: the cell has its marker by then.
+    monkeypatch.setattr(realism, "keep_schedule", keep)
+    run_cell = realism.sweep.run_cell
+
+    def interrupted(ctx, spec):
+        run_cell(ctx, spec)
+        assert (cell / "done.marker").is_file()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(realism.sweep, "run_cell", interrupted)
+    rig.factory.clock.run_id = lambda: "run-2"
+    with pytest.raises(KeyboardInterrupt):
+        rig()
+    assert (cell / "condition.json").is_file() and not (cell / "done.marker").exists()
+
+
+def test_the_plan_names_every_run_of_every_sweep_into_a_folder(rig):
+    out = rig.factory.out_root
+    ids = iter(range(100))
+    rig.factory.clock.run_id = lambda: f"run-{next(ids)}"
+    rig.players.ready_after_s = 60  # nothing gets measured
+    assert rig({"profiles": ["baseline", "tuned"]}, reps=2) == 1
+    first = realism.read_plan(out)
+    assert {(run.profile, run.rep) for run in first} == {
+        (profile, rep) for profile in ("baseline", "tuned") for rep in (1, 2)
+    }
+    assert {(r.condition_id, r.mobility_mode, r.min_kbit, r.max_kbit) for r in first} == {
+        ("raca-car-1", "car", 200, 4000)
+    }
+    assert rig({"ranges": [[100, 2000]]}) == 1
+    assert rig() == 1  # planned already
+    more = realism.read_plan(out)
+    assert len(more) == 5 and set(first) < set(more)
+    assert [r.min_kbit for r in more if r.condition_id == "raca-car-1_100-2000"] == [100]
+    with pytest.raises(ValueError, match="realism_plan.json"):
+        realism.read_plan(out.parent)
+
+
+def test_a_trace_that_starts_inside_an_outage_starts_nothing(rig):
+    """Step 0 is in place during the warm-up, so the link would be dead before it begins."""
+    dead = {"id": "raca-train-1", "offset_s": 200}
+    with pytest.raises(ValueError, match="raca-train-1 .* outage .* offset_s"):
+        rig({"traces": [dead]})
+    assert not rig.players.folders
+
+
 def test_resume_skips_only_what_was_measured_the_same_way(rig, capsys):
     def again(matrix=None):
         capsys.readouterr()

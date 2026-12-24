@@ -51,13 +51,18 @@ WINDOWS_FILE = "windows_realism.csv"
 LONG_OUTAGE_MS = 1000
 LOOK_BACK_MS = 1000
 HEAVY_LOSS_PCT = 50.0
+# The rover stops after this long without a heartbeat (rover_sim/watchdog.py).
+FAILSAFE_TIMEOUT_MS = 500
 
 FRAME_MS = 1000 / 15
 STALL_MS = 3 * FRAME_MS
 
 
 class RealismRow(SummaryRow):
-    """``outage_windows`` are seconds from the start of measuring: ``43.6-49.6``."""
+    """``outage_windows`` are seconds from the start of measuring: ``43.6-49.6``.
+
+    The two about the failsafe are empty when the rover didn't log what it did.
+    """
 
     trace_id: str
     mobility_mode: str
@@ -68,8 +73,8 @@ class RealismRow(SummaryRow):
     player_late_p95_ms: float
     outage_windows: str
     long_outages: int
-    failsafe_missed: int
-    failsafe_false_trips: int
+    failsafe_missed: int | None
+    failsafe_false_trips: int | None
 
 
 class WindowRow(BaseModel):
@@ -143,10 +148,26 @@ def _links_between(steps: Sequence[Step], start_ms: float, end_ms: float) -> lis
     return found
 
 
+def _mean_loss_pct(steps: Sequence[Step], start_ms: float, end_ms: float) -> float:
+    """Mean loss over a stretch; before its first step the link has step 0 already."""
+    lost = 0.0
+    for number, step in enumerate(steps):
+        begins = -math.inf if number == 0 else step.t_ms
+        ends = steps[number + 1].t_ms if number + 1 < len(steps) else math.inf
+        lost += loss_pct(step) * max(0.0, min(ends, end_ms) - max(begins, start_ms))
+    return lost / (end_ms - start_ms)
+
+
 def judge_failsafe(
     steps: Sequence[Step], duration_s: float, events: Sequence[dict], t_zero_ns: int
 ) -> tuple[int, int, int]:
-    """Outages of a second or more, those without the failsafe, and unexplained trips."""
+    """Outages of a second or more, those without the failsafe, and unexplained trips.
+
+    What was sent just before an outage still arrives in it, so the failsafe has
+    to hold the rover at some time after that. A trip is explained by an outage in
+    the second before it, or by losing half of the packets or more while the
+    heartbeats were sent that it missed: for the timeout, one delay earlier.
+    """
     held = _engaged(events, t_zero_ns)
     long = [
         (start, end)
@@ -155,15 +176,19 @@ def judge_failsafe(
     ]
     missed = 0
     for start, end in long:
-        heard_ms = end + _links_between(steps, start, start)[-1].delay_ms
-        missed += not any(since <= heard_ms and until > start for since, until in held)
+        delay_ms = _links_between(steps, start, start)[-1].delay_ms
+        missed += not any(
+            since <= end + delay_ms and until > start + delay_ms for since, until in held
+        )
     false_trips = 0
     for since, until in held:
         if until <= 0 or since > duration_s * 1000:
             continue
         at_ms = max(since, 0.0)
-        before = _links_between(steps, at_ms - LOOK_BACK_MS, at_ms)
-        false_trips += all(loss_pct(step) < HEAVY_LOSS_PCT for step in before)
+        outage = any(s.is_outage for s in _links_between(steps, at_ms - LOOK_BACK_MS, at_ms))
+        sent_ms = at_ms - _links_between(steps, at_ms, at_ms)[-1].delay_ms
+        loss = _mean_loss_pct(steps, sent_ms - FAILSAFE_TIMEOUT_MS, sent_ms)
+        false_trips += not outage and loss < HEAVY_LOSS_PCT
     return len(long), missed, false_trips
 
 
@@ -203,8 +228,10 @@ def analyze_cell(cell: Path) -> tuple[RealismRow, list[WindowRow]]:
     base = summarize_cell(cell)
 
     [whole] = windows(steps, duration_s, duration_s)
-    events = _records(cell / "rover" / "estop_events.jsonl")
-    long, missed, false_trips = judge_failsafe(steps, duration_s, events, zero_ns)
+    events = cell / "rover" / "estop_events.jsonl"
+    long, missed, false_trips = judge_failsafe(steps, duration_s, _records(events), zero_ns)
+    # The rover opens the file when it starts: no file is not the same as no trip.
+    recorded = events.is_file()
     player_ok, late_ms = _player(cell)
     scaling = source.get("schedule", {})
     row = RealismRow(
@@ -224,19 +251,21 @@ def analyze_cell(cell: Path) -> tuple[RealismRow, list[WindowRow]]:
             f"{start / 1000:g}-{end / 1000:g}" for start, end in outage_windows(steps, duration_s)
         ),
         long_outages=long,
-        failsafe_missed=missed,
-        failsafe_false_trips=false_trips,
+        failsafe_missed=missed if recorded else None,
+        failsafe_false_trips=false_trips if recorded else None,
     )
 
     sent = _records(cell / "base" / "teleop_tx.jsonl")
     received = _records(cell / "rover" / "teleop_rx.jsonl")
     last_ms = duration_s * 1000
-    shown = _shown_ms(_records(cell / "base" / "video_rx.jsonl"), zero_ns, last_ms)
+    video = _records(cell / "base" / "video_rx.jsonl")
+    shown = _shown_ms(video, zero_ns, last_ms)
     rows = []
     for window in windows(steps, duration_s):
         # Both ends count in the metrics, so a command sent on an edge is kept out of one.
         span = (zero_ns + window.start_ms * 1_000_000, zero_ns + window.end_ms * 1_000_000 - 1)
-        stood = stalled_ms(shown, window.start_ms, window.end_ms, last_ms)
+        # As in stall_stats: a receiver that logged nothing at all may not have run.
+        stood = stalled_ms(shown, window.start_ms, window.end_ms, last_ms) if video else math.nan
         rows.append(
             WindowRow(
                 condition_id=row.condition_id,

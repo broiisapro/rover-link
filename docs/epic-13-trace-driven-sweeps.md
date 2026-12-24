@@ -47,10 +47,15 @@ The rover and base must not be able to read what is about to happen to their lin
 - `configs/` is mounted into both nodes' containers and says when a scenario's outage comes. An empty folder covers `configs/scenarios` there.
 - A results folder inside `runs/` or `configs/` is refused.
 - `test_player_no_ground_truth_leak` reads the rendered compose file and fails if a mount or a variable leads to either.
+- The rover knows the seed of the run. The shadowing and fading of a scenario need a second seed, which is in the scenario's file, so the nodes can't work them out.
 
 ### A cell
 
-A matrix with `kind: realism` runs each trace and scenario with the same code as a fixed condition, so warm-up, recording and stored files are the same. Step 0 is in place during the warm-up. In a scenario the drive starts when measuring starts. A step that wasn't applied, or a drive that started more than 250 ms off, fails the cell. A late player doesn't fail it, but its log says so, and a gate judges that.
+A matrix with `kind: realism` runs each trace and scenario with the same code as a fixed condition, so warm-up, recording and stored files are the same. Step 0 is in place during the warm-up. In a scenario the drive starts when measuring starts. A step that wasn't applied, or a drive that started more than 250 ms off, fails the cell. A late player doesn't fail it, but its log says so, and a gate judges that. A cell counts as finished only when its schedule is stored with it.
+
+A trace that begins inside an outage is refused, because the link would be dead during the whole warm-up. Two of the twelve do, so they start 1 s and 3 s later.
+
+`realism_plan.json` in the results folder lists every run the sweeps into it were asked for.
 
 | Sweep | What | Runs |
 |---|---|---|
@@ -65,6 +70,8 @@ A matrix with `kind: realism` runs each trace and scenario with the same code as
 - `summary_realism.csv`: a row per cell with the columns of `summary.csv`, plus the trace, how it moved, the scaling, the player's verdict and lateness, the outages and what the failsafe did in them. Loss, delay and rate are averages over the run. In `summary.csv` they are only those of the first step, so don't use that file for these cells.
 - `windows_realism.csv`: a row for every ten seconds, with the average link and what was measured.
 
+What nobody logged stays empty and isn't counted as good or bad: without `video_rx.jsonl` there is no stall, and without `estop_events.jsonl` no verdict on the failsafe. The report names such runs, and the gates that need the number fail.
+
 ### The predictor
 
 For every ten seconds of a run, `realism/predictor.py` looks up the nearest condition of the static sweep. What was measured there is the prediction for teleop p95 and video stall. "Near" is counted in steps of the static sweep: ten points of loss, one doubling of the rate, one doubling of the delay.
@@ -78,9 +85,9 @@ For every ten seconds of a run, `realism/predictor.py` looks up the nearest cond
 | Gate | Passes when |
 |---|---|
 | R1 | tuned teleop p95 is below baseline on at least 80 % of traces and scenarios |
-| R2 | the failsafe engages in every outage of a second or more |
-| R3 | the failsafe never engages without an outage or at least 50 % loss in the second before |
-| R4 | every run kept to its schedule, has confirmed settings and complete recordings, and ran on a quiet machine |
+| R2 | the failsafe engages in every outage of a second or more, and both profiles had one |
+| R3 | the failsafe never engages without a reason: an outage in the second before, or at least 50 % loss while the missing heartbeats were sent |
+| R4 | every planned run is there, kept to its schedule, has confirmed settings and complete recordings, and ran on a quiet machine |
 
 The error of the prediction is reported and not judged. A large one would be an answer too.
 
@@ -88,8 +95,18 @@ The error of the prediction is reported and not judged. A large one would be an 
 
 - **The static sweep and the trace runs must share one meaning of the queue and one way of recording.** Static numbers from before the queue change of 24 December 2026 ([Epic 04](epic-04-harness-analysis.md)) don't compare with trace runs, and neither do those from when the recording itself sent pictures over the link. The published pair has to be measured after both fixes.
 - **An outage is predicted from something milder.** The static sweep stops at 40 % loss. That is part of the answer, so it isn't corrected; windows with an outage are also reported separately.
-- **Nothing to judge is a failure.** R2 fails on a sweep without a long outage, and a trace without results for both profiles counts against R1.
-- **R3 may fail by chance.** On `out_and_back_600m` the modelled loss is between 30 and 50 % for 21.5 s. With one heartbeat every 100 ms, sent once, five in a row can get lost there without any outage. By calculation that happens in 37 % of runs; with each heartbeat sent twice, in 1 %. The gate stays as it is, because an unneeded stop is a real fault.
+- **Nothing to judge is a failure.** R2 fails when a profile had no long outage, a planned trace without results for both profiles counts against R1, and R4 names every run that is missing. Without the plan the gates don't run at all.
+- **R3 may fail by chance.** The rover stops when five heartbeats in a row are lost, and below 50 % loss that needs no outage. Calculated from the schedules for seed 42, with independent losses, one heartbeat every 100 ms:
+
+  | Chance of an unexplained stop | Each heartbeat sent once | Sent twice |
+  |---|---|---|
+  | one run of `out_and_back_600m` | 34 % | 1.3 % |
+  | one run of `ridge_occlusion` | 25 % | 0.5 % |
+  | one run of `crater_descent` | 21 % | 0.4 % |
+  | one run of `raca-bus-1` | 4 % | 0.1 % |
+  | any run of `realism.yaml` | over 99 % | 13 % |
+
+  The other traces stay at 0.1 % or less for each run. The gate stays as it is, because an unneeded stop is a real fault.
 
 ## Known limitations
 
@@ -98,3 +115,4 @@ The error of the prediction is reported and not judged. A large one would be an 
 - Every change of delay or loss ends the burst that bursty loss is in. Steps that change either must be much longer than the bursts. No schedule here has bursty steps.
 - The predictor ignores burst length, because the summary of a sweep doesn't have it.
 - The rate of a download says what it got, not what the link could carry.
+- The check that the nodes can't see the schedule compares paths only. The name of the scenario is part of the run folder's name, which the nodes do see.

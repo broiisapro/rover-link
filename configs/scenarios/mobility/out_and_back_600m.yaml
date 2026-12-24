@@ -6,6 +6,9 @@ kind: mobility
 name: out_and_back_600m
 drive: out_and_back_600m
 channel:
+  # Random numbers of the shadowing and fading, together with the seed of the run.
+  # The nodes know that one, so this one must stay where they can't read it.
+  seed: 590413
   # Path loss as in the rover's own simulated RSSI.
   rssi_d0_dbm: -40.0
   path_loss_exponent: 2.7

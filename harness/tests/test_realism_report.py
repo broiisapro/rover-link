@@ -10,6 +10,7 @@ from rover_link_harness.analysis import write_summary
 from rover_link_harness.cli import app
 from rover_link_harness.realism import report
 from rover_link_harness.realism.analysis import load
+from rover_link_harness.realism.sweep import Planned, write_plan
 from rover_link_harness.schemas import SummaryRow
 from typer.testing import CliRunner
 
@@ -92,7 +93,7 @@ def test_report_has_compare_table(tmp_path):
         ["tuned", "without an outage", "2", "50 (2)"],
     ]
     # Only the window with the outage stalled: 30 % of it, against 10 % predicted.
-    assert [row[4:] for row in table] == [["67 (1)", "13.3"], ["– (0)", "10.0"]] * 2
+    assert [row[4:] for row in table] == [["67 (1)", "13.3 (3)"], ["– (0)", "10.0 (2)"]] * 2
     assert (folder / "plots" / "static_vs_trace.png").read_bytes().startswith(b"\x89PNG")
     assert "plots/static_vs_trace.png" in text
     assert "not rover radios" in " ".join(text.split())
@@ -146,7 +147,31 @@ def test_a_window_without_commands_has_no_error(tmp_path):
     row = rows_of((folder / "report.md").read_text(), "## Static sweep vs trace-driven")[0]
     # No picture at all, against 10 % predicted. Standing still begins one frame
     # after the start, so the first window has 99.33 % and the others 100 %.
-    assert row[2:] == ["3", "– (0)", "90 (3)", f"{(89.33 + 90 + 90) / 3:.1f}"]
+    assert row[2:] == ["3", "– (0)", "90 (3)", f"{(89.33 + 90 + 90) / 3:.1f} (3)"]
+
+
+def test_a_video_nobody_logged_is_left_out_and_named(tmp_path):
+    folder = tmp_path / "r"
+    for profile in STATIC_MS:
+        options = {"latency_ms": measured(profile, 1.0), "profile": profile}
+        write_cell(folder, "t", DRIVE, **options, without=["base/video_rx.jsonl"])
+    report.main(dir=str(folder), compare=str(static_sweep(tmp_path / "static")))
+    text = (folder / "report.md").read_text()
+    row = rows_of(text, "## Static sweep vs trace-driven")[0]
+    assert row[4:] == ["– (0)", "– (0)"]
+    assert "t baseline rep01, t tuned rep01" in text.split(report.HEADING)[0]
+
+
+def test_missing_runs_are_named_at_the_top(tmp_path):
+    folder = results(tmp_path / "r")
+    write_plan(folder, [Planned("gone", "tuned", 1, "car", 200, 4000)])
+    report.main(dir=str(folder), compare=str(static_sweep(tmp_path / "static")))
+    top = (folder / "report.md").read_text().split(report.HEADING)[0]
+    assert "gone tuned rep01" in top
+    # Published results come without the plan.
+    (folder / "realism_plan.json").unlink()
+    report.main(dir=str(folder), compare=str(static_sweep(tmp_path / "static")))
+    assert "missing" not in (folder / "report.md").read_text().split(report.HEADING)[0]
 
 
 RANGES = {"t_100-2000": (100, 2000), "t_400-8000": (400, 8000)}

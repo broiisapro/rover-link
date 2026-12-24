@@ -10,8 +10,15 @@ from pathlib import Path
 import pytest
 from rover_link_harness.metrics import stall_stats
 from rover_link_harness.realism import analysis
-from rover_link_harness.realism.analysis import analyze, analyze_cell, judge_failsafe, stalled_ms
+from rover_link_harness.realism.analysis import (
+    FAILSAFE_TIMEOUT_MS,
+    analyze,
+    analyze_cell,
+    judge_failsafe,
+    stalled_ms,
+)
 from rover_link_harness.schemas import SUMMARY_COLUMNS
+from rover_link_harness.traces.manifest import REPO_ROOT
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures" / "realism"))
 from make_cells import MS, T_ZERO_NS, steps_from, write_cell  # noqa: E402
@@ -108,7 +115,8 @@ def events(*held):
         ([(20.6, 24.1)], 0),
         ([(20.6, None)], 0),
         ([(18, 19.9)], 1),  # let go before the outage began
-        ([(18, 20.1)], 0),  # held already, and into the outage
+        ([(18, 20.1)], 1),  # let go by the last heartbeat before it
+        ([(18, 20.2)], 0),  # held already, and into the outage
         ([(23.05, 24)], 0),  # its end takes 100 ms to be noticed
         ([(23.2, 24)], 1),
     ],
@@ -142,7 +150,48 @@ def test_a_trip_needs_a_reason(at_s, false_trips):
 @pytest.mark.parametrize(("loss", "false_trips"), [(49.9, 1), (50, 0)])
 def test_half_of_the_packets_lost_is_a_reason(loss, false_trips):
     steps = steps_from([(5, 0, 1000), (2, loss, 1000), (5, 0, 1000)])
-    assert judge_failsafe(steps, 12, events((7.4, 9)), T_ZERO_NS)[2] == false_trips
+    assert judge_failsafe(steps, 12, events((7, 9)), T_ZERO_NS)[2] == false_trips
+
+
+def test_the_loss_counts_while_the_missing_heartbeats_were_sent():
+    """A trip comes half a second after them, plus the delay of 100 ms."""
+    # Heavy loss trips the failsafe at once; a second of it doesn't have to pass.
+    steps = steps_from([(5, 0, 1000), (3, 99, 1000), (5, 0, 1000)])
+    for at_s, false_trips in ((5.3, 1), (5.4, 0), (5.6, 0), (8.3, 0), (8.4, 1)):
+        found = judge_failsafe(steps, 13, events((at_s, at_s + 1)), T_ZERO_NS)[2]
+        assert found == false_trips, at_s
+    # The mean counts, not the worst step.
+    steps = steps_from([(5, 0, 1000), (0.1, 99, 1000), (5, 0, 1000)])
+    assert judge_failsafe(steps, 10, events((5.5, 7)), T_ZERO_NS)[2] == 1
+    # A short outage is a reason by itself, for a second.
+    steps = steps_from([(5, 0, 1000), (0.1, 100, 200), (5, 0, 1000)])
+    for at_s, false_trips in ((6.0, 0), (6.2, 1)):
+        assert judge_failsafe(steps, 10, events((at_s, 8)), T_ZERO_NS)[2] == false_trips, at_s
+
+
+def test_the_timeout_is_the_rovers():
+    source = REPO_ROOT / "ros_ws/src/rover_sim/rover_sim/watchdog.py"
+    assert f"timeout_ns: int = {FAILSAFE_TIMEOUT_MS}_000_000" in source.read_text()
+
+
+def test_a_failsafe_that_lets_go_as_the_outage_begins_has_missed_it():
+    """The last heartbeat sent before the outage arrives 100 ms into it."""
+    steps = steps_from([(5, 0, 1000), (2, 100, 200), (5, 0, 1000)])
+    for until_s, missed in ((5.05, 1), (5.1, 1), (5.2, 0)):
+        assert judge_failsafe(steps, 12, events((4, until_s)), T_ZERO_NS)[1] == missed, until_s
+
+
+def test_what_nobody_logged_stays_empty(tmp_path):
+    calm = steps_from([(10, 0, 2000)])
+    logs = ["base/video_rx.jsonl", "rover/estop_events.jsonl"]
+    cell = write_cell(tmp_path, "t", calm, latency_ms=lambda step: 110.0, without=logs)
+    row, windows = analyze_cell(cell)
+    assert (row.failsafe_missed, row.failsafe_false_trips) == (None, None)
+    assert math.isnan(row.video_stall_pct)
+    assert [math.isnan(window.video_stall_pct) for window in windows] == [True]
+    # A receiver that ran and showed nothing is another matter: that is a stall.
+    dead = write_cell(tmp_path, "dead", calm, latency_ms=lambda step: None)
+    assert analyze_cell(dead)[1][0].video_stall_pct == pytest.approx(99.3, abs=0.1)
 
 
 def test_a_trip_that_ended_in_the_warm_up_does_not_count():

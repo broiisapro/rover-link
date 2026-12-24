@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from rover_link_harness.gates import evaluate_check
 from rover_link_harness.realism.analysis import RealismRow, load
+from rover_link_harness.realism.sweep import Planned, read_plan
 
 
 class _Strict(BaseModel):
@@ -50,6 +51,7 @@ class Gate(_Strict):
     share_below: ShareBelow | None = None
     at_least: AtLeast | None = None
     checks: tuple[Check, ...] = ()
+    complete: bool = False
 
     @model_validator(mode="after")
     def _known_columns(self) -> Gate:
@@ -77,8 +79,14 @@ def at_range(rows: Sequence[dict], range_kbit: tuple[int, int]) -> list[dict]:
     ]
 
 
-def _share_below(rule: ShareBelow, rows: list[dict]) -> tuple[bool, str]:
-    names = sorted({row["condition_id"] for row in rows})
+def missing_runs(planned: Sequence[Planned], rows: Sequence[dict]) -> list[str]:
+    """The planned runs without results."""
+    there = {(row["condition_id"], row["profile"], row["rep"]) for row in rows}
+    return [run.label() for run in planned if (run.condition_id, run.profile, run.rep) not in there]
+
+
+def _share_below(rule: ShareBelow, rows: list[dict], planned: list[dict]) -> tuple[bool, str]:
+    names = sorted({row["condition_id"] for row in [*rows, *planned]})
     if not names:
         return False, "no traces or scenarios at this range"
     check = rule.model_dump(exclude={"share"}) | {"op": "<"}
@@ -94,16 +102,31 @@ def _share_below(rule: ShareBelow, rows: list[dict]) -> tuple[bool, str]:
     return good >= needed, "; ".join([text, *worse])
 
 
-def _evaluate(gate: Gate, rows: list[dict], range_kbit: tuple[int, int]) -> tuple[bool, str]:
+def _evaluate(
+    gate: Gate, rows: list[dict], range_kbit: tuple[int, int], planned: Sequence[Planned]
+) -> tuple[bool, str]:
     details = []
+    if gate.complete:
+        missing = missing_runs(planned, rows)
+        if missing:
+            found = f"{len(missing)} of {len(planned)} planned runs are missing"
+            return False, f"{found}: {', '.join(missing)}"
+        details.append(f"all {len(planned)} planned runs are there")
     if gate.at_least is not None:
-        total = sum(float(row[gate.at_least.column]) for row in rows)
-        detail = f"{gate.at_least.column}: {total:g} in all rows"
-        if not total >= gate.at_least.value:
+        totals = dict.fromkeys(sorted({run.profile for run in planned}), 0.0)
+        for row in rows:
+            totals[row["profile"]] = totals.get(row["profile"], 0) + row[gate.at_least.column]
+        found = ", ".join(f"{profile}: {total:g}" for profile, total in totals.items())
+        detail = f"{gate.at_least.column} ({found})"
+        if not all(total >= gate.at_least.value for total in totals.values()):
             return False, f"{detail}, nothing to judge"
         details.append(detail)
     if gate.share_below is not None:
-        ok, detail = _share_below(gate.share_below, at_range(rows, range_kbit))
+        ok, detail = _share_below(
+            gate.share_below,
+            at_range(rows, range_kbit),
+            at_range([vars(run) for run in planned], range_kbit),
+        )
         details.append(detail)
         if not ok:
             return False, "; ".join(details)
@@ -127,11 +150,11 @@ def _failed(check: Check, rows: list[dict], detail: str) -> str:
     return f"{detail} ({', '.join(runs)})" if runs else detail
 
 
-def evaluate(config: Gates, rows: list[dict]) -> tuple[int, list[str]]:
+def evaluate(config: Gates, rows: list[dict], planned: Sequence[Planned]) -> tuple[int, list[str]]:
     """Evaluate every gate and return the exit code and the output lines."""
     lines, passed = [], 0
     for gate in config.gates:
-        ok, detail = _evaluate(gate, rows, config.range_kbit)
+        ok, detail = _evaluate(gate, rows, config.range_kbit, planned)
         lines.append(f"{'PASS' if ok else 'FAIL'} {gate.id} {detail}")
         passed += ok
     lines.append(f"GATES: {passed}/{len(config.gates)} PASSED")
@@ -141,6 +164,6 @@ def evaluate(config: Gates, rows: list[dict]) -> tuple[int, list[str]]:
 def main(*, directory: str, gates: str) -> int:
     config = Gates.model_validate(yaml.safe_load(Path(gates).read_text(encoding="utf-8")))
     rows, _ = load(directory)
-    code, lines = evaluate(config, rows)
+    code, lines = evaluate(config, rows, read_plan(directory))
     print("\n".join(lines))
     return code

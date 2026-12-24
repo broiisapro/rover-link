@@ -66,7 +66,7 @@ The planned position gives the signal, and the signal gives rate and loss for ev
 - **An outage is never scaled away.** A link that is gone is not a slow link.
 - **Unclear licence, no copy.** Nothing says under which terms Mahimahi's recordings may be passed on. A test compares every file in git with their hashes.
 - **Excerpts are left out.** Mahimahi's `*-LTE-short` files are pieces of the `*-LTE-driving` ones; using both would count one recording twice.
-- **Everything is seeded.** The same seed gives the same drive, shadowing and fading.
+- **Everything is seeded.** The same seed gives the same drive, and with the seed in the scenario's file the same shadowing and fading.
 
 ## Known limitations
 
