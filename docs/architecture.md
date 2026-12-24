@@ -30,6 +30,8 @@ Baseline: every class except `video_thumb` (the same in every profile) reliable,
 
 One source of truth: `configs/profiles/<profile>/qos_profiles.yaml`. The ROS fields feed `rover_link_common.qos.profile_for(cls, profile)`, the only place a `QoSProfile` is constructed. The Zenoh fields are rendered into `zenoh_session.json5` `qos/publication` entries by `make configs`.
 
+The e-stop state travels twice. `/rl/estop/cmd` is reliable, so on the tuned profile it uses the TCP link, and at high loss that link can stall for many seconds. Heartbeats use UDP and keep arriving meanwhile, so the 500 ms watchdog does not engage either. `Heartbeat` therefore has a field for the same state, `estop_engaged`. The reliable topic stays: it reaches a rover that connects late, and it carries the clear. Until the base sets the field and the rover acts on it, only the reliable topic stops the rover.
+
 ### Topics for two radios, thumbnails and error correction
 
 These are defined but nothing publishes them yet.
