@@ -1,4 +1,5 @@
-ros-jazzy-rmw-zenoh-cpp
+ros-jazzy-rmw-zenoh-cpp=0.2.13-*
+ros-jazzy-zenoh-cpp-vendor=0.2.13-*
 ros-jazzy-rosbag2-storage-mcap
 gstreamer1.0-tools
 gstreamer1.0-plugins-base
