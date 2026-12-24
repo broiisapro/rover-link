@@ -28,7 +28,7 @@ jobs:
             echo "round $round"
             for outage in 20 95; do
               for variant in plain nav2; do
-                uv run python announce.py "$variant" "$outage" || failed=1
+                uv run python announce2.py "$variant" "$outage" || failed=1
               done
             done
           done
