@@ -9,7 +9,7 @@ here. ROS itself only logs a warning about a missing file and carries on.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from typing import Any
 
 import yaml
@@ -31,8 +31,14 @@ def _sections(tree: Mapping[str, Any], path: str = "") -> Iterator[tuple[str, An
             yield from _sections(value, f"{path}/{str(key).strip('/')}")
 
 
-def override_file(environ: Mapping[str, str] | None = None) -> str | None:
-    """Return the path of this run's settings file, or None when there is none."""
+def override_file(
+    environ: Mapping[str, str] | None = None, *, known: Collection[str]
+) -> str | None:
+    """Return the path of this run's settings file, or None when there is none.
+
+    ``known`` holds the names of all nodes, of both sides: each side reads the
+    same file, so it also meets the sections of the other one.
+    """
     path = (os.environ if environ is None else environ).get(ENV_VAR, "")
     if not path:
         return None
@@ -47,9 +53,18 @@ def override_file(environ: Mapping[str, str] | None = None) -> str | None:
             f"{ENV_VAR} file {path} sets nothing; expected '<node name>: {{{PARAMS_KEY}: ...}}'"
         )
     for node, settings in sections:
+        name = node.strip("/")
+        if not isinstance(settings, Mapping) or not settings:
+            raise ParamsOverrideError(f"{ENV_VAR} file {path} sets nothing for {name}")
+        # ROS would skip such a section without a word.
+        if "*" not in name and name not in known:
+            raise ParamsOverrideError(
+                f"{ENV_VAR} file {path} has settings for {name}, but there is no such node; "
+                f"nodes: {', '.join(sorted(known))}"
+            )
         # Each launch file fixes the side of its link monitor. A setting keyed
         # by node name would beat that value, so it is refused.
-        if isinstance(settings, Mapping) and "side" in settings:
+        if "side" in settings:
             raise ParamsOverrideError(
                 f"{ENV_VAR} file {path} sets 'side' for {node}; the launch files set it"
             )
