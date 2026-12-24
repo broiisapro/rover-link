@@ -187,6 +187,26 @@ def test_readback_matches_delay_loss_and_rate(stack):
 
 
 @pytest.mark.docker
+def test_bursty_loss_reads_back(stack):
+    # tc takes loss probabilities as percentages. Sent as fractions they are
+    # applied 100 times too small, which only a real tc shows.
+    cond = apply_condition(
+        stack,
+        delay=100,
+        loss=10.1,
+        rate=2000,
+        loss_model="gemodel",
+        ge_p=0.0278,
+        ge_r=0.25,
+        ge_h=0.0,
+        ge_k=0.999,
+    )
+    for side in ("rover", "base"):
+        raw = readback(stack, side)
+        assert readback_matches(cond, raw), raw
+
+
+@pytest.mark.docker
 def test_clear_restores_clean_rtt(stack):
     apply_condition(stack, delay=DELAY_MS_PER_SIDE)
     clear_condition(stack)
