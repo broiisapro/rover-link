@@ -26,9 +26,13 @@ with ``ok`` true and no ``error`` when the next step was already due, so
 nothing was read back. The last line is the summary. Steps that were more than
 50 ms overdue when the player was stopped count as late there (``overdue``).
 
-Every change puts netem's Gilbert-Elliott state back to good, so no burst
-outlasts a step with ``ge_params``. Steps have to be much longer than the bursts,
-or the link loses less than the parameters say; the readback can't show that.
+Every change puts netem's Gilbert-Elliott state back to good, which ends a
+burst. A step that asks for the very same link as the one before is therefore
+not sent again when it has ``ge_params``. Any other change still cuts bursts
+short: sent every 100 ms, 6.6% loss became 1.1% (p 1%, r 10%, 50 packets a
+second). So steps with ``ge_params`` that differ have to be much longer than the
+bursts, or the link loses less than the parameters say; the readback can't show
+that.
 """
 
 from __future__ import annotations
@@ -322,6 +326,7 @@ class Player:
         self._late_ns: list[int] = []
         self._failed = 0
         self._overdue = 0
+        self._in_place: dict | None = None
 
     def stop(self) -> None:
         """Ask the player to stop; safe to call from a signal handler."""
@@ -405,8 +410,10 @@ class Player:
         """
         self._tc("del")
         self._add_tried = True
-        result = self._tc("add", "netem", *netem_args(requested_link(self._steps[0])))
+        requested = requested_link(self._steps[0])
+        result = self._tc("add", "netem", *netem_args(requested))
         self._qdisc_added = result.returncode == 0
+        self._in_place = requested if self._qdisc_added else None
         return None if self._qdisc_added else f"warm-up: tc qdisc add: {_reason(result)}"
 
     def _sleep_until(self, due_ns: int) -> bool:
@@ -422,14 +429,18 @@ class Player:
         self, index: int, due_ns: int, next_due_ns: int | None, setup_error: str | None
     ) -> None:
         requested = requested_link(self._steps[index])
-        result = self._tc("change", "netem", *netem_args(requested))
+        # Sending bursty loss again would end the burst it is in.
+        keep = "ge_params" in requested and requested == self._in_place
+        result = None if keep else self._tc("change", "netem", *netem_args(requested))
         applied_ns = self._clock.now_ns()
 
         applied = None
         errors = [setup_error] if setup_error else []
-        if result.returncode != 0:
+        if result is not None and result.returncode != 0:
+            self._in_place = None  # a call that timed out may still have worked
             errors.append(f"tc qdisc change: {_reason(result)}")
         else:
+            self._in_place = requested
             self._late_ns.append(applied_ns - due_ns)
             if next_due_ns is None or applied_ns + READBACK_MARGIN_NS < next_due_ns:
                 applied, error = self._read_back(requested)

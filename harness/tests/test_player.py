@@ -330,8 +330,42 @@ def test_ge_is_sent_as_percentages(tmp_path):
     tiny = {"p": 0.00001, "r": 1, "h": 0, "k": 1}
     rig = Rig(tmp_path, [entry(0, ge_params=GE), entry(100, ge_params=tiny)])
     rig.play()
-    sent = [c[c.index("gemodel") + 1 :][:4] for c in rig.tc.commands("change")]
+    calls = rig.tc.commands("add") + rig.tc.commands("change")
+    sent = [c[c.index("gemodel") + 1 :][:4] for c in calls]
     assert sent == [["1%", "10%", "70%", "0.1%"], ["0.001%", "100%", "100%", "0%"]]
+
+
+def test_unchanged_bursty_loss_is_not_sent_again(tmp_path):
+    """Each change ends the burst, so repeating one makes the link better than asked."""
+    same = [entry(100 * n, ge_params=GE) for n in range(4)]
+    slower = entry(400, 66, ge_params=GE)
+    rig = Rig(tmp_path, [*same, slower, {**slower, "t_ms": 500}])
+    assert rig.play() == 0
+    assert [at for at, call in rig.tc.calls if "change" in call] == [T_ZERO + 400 * MS]
+    # The steps are still read back, counted and judged like any other.
+    assert len(rig.steps) == rig.summary["steps_applied"] == 6
+    assert all(step["ok"] and step["applied"] for step in rig.steps)
+    assert rig.summary["player_ok"]
+
+
+def test_plain_loss_is_sent_at_every_step(tmp_path):
+    rig = Rig(tmp_path, [entry(0), entry(100), entry(200)])
+    rig.play()
+    assert len(rig.tc.commands("change")) == 3
+
+
+def test_bursty_loss_is_sent_again_after_a_failure(tmp_path):
+    same = [entry(100 * n, ge_params=GE) for n in range(4)]
+    rig = Rig(tmp_path, [entry(0), *same[1:]])
+    rig.tc.fail_changes = {1}
+    assert rig.play() == 1
+    assert len(rig.tc.commands("change")) == 3
+    assert [step["ok"] for step in rig.steps] == [True, False, True, True]
+
+    rig = Rig(tmp_path, same[:2])
+    rig.tc.fail_add = True
+    rig.play()
+    assert len(rig.tc.commands("change")) == 2
 
 
 def test_limit_matches_the_harness():
