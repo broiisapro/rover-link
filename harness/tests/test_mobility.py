@@ -173,7 +173,8 @@ def test_known_link_without_randomness():
     assert steps[round((stop + 50) * 10)].loss_pct == pytest.approx(50, abs=1)
 
 
-def test_shadowing_is_in_the_signal():
+@pytest.mark.parametrize("steps", [slice(200, 1500), slice(1800, 3100)], ids=["out", "back"])
+def test_shadowing_is_in_the_signal(steps):
     """Its spread and correlation, recovered from the rates of twenty drives."""
     channel = SCENARIOS["out_and_back_600m"].channel.model_dump() | {"noise_floor_dbm": -130.0}
     link = {"delay_ms": 100, "min_kbit": 1, "max_kbit": 10**6}
@@ -181,7 +182,7 @@ def test_shadowing_is_in_the_signal():
     plain = changed("out_and_back_600m", channel=channel | {"shadowing_sigma_db": 0}, link=link)
 
     def snr(scenario, seed):
-        rates = np.array([step.rate_kbit for step in schedule(scenario, seed)[200:1500]])
+        rates = np.array([step.rate_kbit for step in schedule(scenario, seed)[steps]])
         return 10 * np.log10(2 ** (rates / (0.6 * 500)) - 1)
 
     shadow_db = np.array([snr(shadowed, seed) - snr(plain, seed) for seed in range(20)])
@@ -191,14 +192,58 @@ def test_shadowing_is_in_the_signal():
     assert later == pytest.approx(math.exp(-1), abs=0.12)
 
 
+def test_a_step_sees_about_one_fade():
+    """0.2 m a step is about one fade: neighbours differ, but a stop changes nothing."""
+    channel = SCENARIOS["out_and_back_600m"].channel.model_dump()
+    # 300 m out the mean SNR is then 2 dB, where half the packets are lost.
+    channel |= {"shadowing_sigma_db": 0, "noise_floor_dbm": -108.88}
+    scenario = changed("out_and_back_600m", channel=channel)
+    drives = []
+    for seed in range(8):
+        loss = loss_of(schedule(scenario, seed))
+        stop, out, *_ = durations([3, 150, 10, 150, 3], (2,), seed)
+        arrives = round((stop + out) * 10)
+        assert np.ptp(loss[arrives + 1 : arrives + 99]) == 0  # turning on the spot
+        drives.append(loss[arrives - 200 : arrives - 1])
+
+    # Worked out here: the same drive with one fade for every 0.17 m. A step
+    # that touches two of them has a mean of both, by the time spent in each.
+    rng = np.random.default_rng(0)
+    scattered = rng.standard_normal((40_000, 2)) * math.sqrt(0.5 / 5)
+    fade_db = 10 * np.log10((scattered[:, 0] + math.sqrt(4 / 5)) ** 2 + scattered[:, 1] ** 2)
+    lost = 100 / (1 + np.exp(0.3 + fade_db))
+    fine = np.repeat(lost, 17)[: 20 * 30_000].reshape(-1, 20).mean(axis=1)  # 1 cm each
+
+    driving = np.array(drives)
+    assert driving.std() == pytest.approx(fine.std(), rel=0.08)
+    together = np.mean([np.corrcoef(drive[1:], drive[:-1])[0, 1] for drive in driving])
+    assert together == pytest.approx(np.corrcoef(fine[1:], fine[:-1])[0, 1], abs=0.08)
+
+
+def test_every_seed_and_model_has_its_own_random_numbers(monkeypatch):
+    """Neither the same fading for every seed nor one stream for both models."""
+    used = []
+    make = np.random.default_rng
+
+    def recording(seed):
+        if not isinstance(seed, np.random.Generator):
+            used.append(tuple(seed))
+        return make(seed)
+
+    monkeypatch.setattr(np.random, "default_rng", recording)
+    for seed in SEEDS:
+        schedule(SCENARIOS["ridge_occlusion"], seed)
+    assert len(used) == len(set(used)) == 2 * len(SEEDS)
+
+
 def test_a_weak_signal_is_never_an_outage():
     channel = SCENARIOS["ridge_occlusion"].channel.model_dump() | {"noise_floor_dbm": 0.0}
     steps = schedule(changed("ridge_occlusion", channel=channel), 42)
     assert loss_of(steps).max() == 99.9 and not any(step.is_outage for step in steps)
 
 
-def test_signal_model_is_the_rovers_own():
-    """The rover's simulated RSSI and the scenario must describe one radio."""
+def test_path_loss_is_the_rovers_own():
+    """The rover's simulated RSSI and the scenario must fade alike with distance."""
     sys.path.append(str(REPO_ROOT / "ros_ws/src/link_monitor"))
     from link_monitor import rssi_model
 

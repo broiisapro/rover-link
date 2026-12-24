@@ -7,9 +7,10 @@ kind: mobility
 name: ridge_occlusion
 drive: ridge_occlusion
 channel:
-  # Same signal model and defaults as the rover's own simulated RSSI.
+  # Path loss as in the rover's own simulated RSSI.
   rssi_d0_dbm: -40.0
   path_loss_exponent: 2.7
+  # Shadowing and fading are this scenario's own.
   shadowing_sigma_db: 4.0
   shadowing_d_corr_m: 20.0
   rician_k: 4.0

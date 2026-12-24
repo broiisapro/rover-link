@@ -6,7 +6,12 @@ the signal, and the signal gives the link:
 
     path loss + correlated shadowing + terrain -> SNR
     SNR -> rate, as a fixed share of the Shannon capacity of the bandwidth
-    SNR + Rician fading -> loss, averaged over the fades within one step
+    SNR + Rician fading -> loss, averaged over the fades the rover meets in a step
+
+Fading belongs to a place: the rover meets a new fade every half wavelength, so
+about one per step at 2 m/s, and the loss jumps from step to step. Standing
+still, it stays in the same fade. Shadowing and fading follow the distance
+travelled, so the way back sees other values than the way out.
 
 Only a stretch listed under ``outages`` gets exactly 100 % loss. A weak signal
 stops at 99.9 %, so an outage can be recognised from the schedule alone.
@@ -42,7 +47,9 @@ from rover_link_harness.traces.schedule import MAX_SIGNAL_LOSS_PCT, OUTAGE_LOSS_
 SCENARIO_DIR = REPO_ROOT / "configs" / "scenarios" / "mobility"
 
 STEP_MS = 100
-FADES_PER_STEP = 64
+# Half a wavelength at 900 MHz: fades that far apart are nearly independent.
+FADE_LENGTH_M = 0.17
+MOMENTS_PER_STEP = 20
 # What a practical modem gets out of the Shannon limit, roughly.
 SHANNON_SHARE = 0.6
 
@@ -139,11 +146,16 @@ def _rate_kbit(snr: np.ndarray, channel: Channel, link: Link) -> np.ndarray:
     return np.rint(np.clip(SHANNON_SHARE * capacity, link.min_kbit, link.max_kbit)).astype(int)
 
 
-def _loss_pct(snr: np.ndarray, channel: Channel, rng: np.random.Generator) -> np.ndarray:
-    fades = rician_fading_db(channel.rician_k, len(snr) * FADES_PER_STEP, rng)
-    faded = snr[:, None] + fades.reshape(len(snr), FADES_PER_STEP)
-    loss = 100.0 * packet_error_rate(faded, channel.modulation).mean(axis=1)
-    return np.minimum(loss, MAX_SIGNAL_LOSS_PCT)
+def _loss_pct(
+    snr: np.ndarray, edges_m: np.ndarray, channel: Channel, rng: np.random.Generator
+) -> np.ndarray:
+    """Mean loss of each step; ``edges_m`` is the distance travelled at its start and end."""
+    share = (np.arange(MOMENTS_PER_STEP) + 0.5) / MOMENTS_PER_STEP
+    travelled_m = edges_m[:-1, None] + np.diff(edges_m)[:, None] * share
+    fade = (travelled_m / FADE_LENGTH_M).astype(int)
+    fades_db = rician_fading_db(channel.rician_k, int(fade.max()) + 1, rng)
+    loss = 100.0 * packet_error_rate(snr[:, None] + fades_db[fade], channel.modulation)
+    return np.minimum(loss.mean(axis=1), MAX_SIGNAL_LOSS_PCT)
 
 
 def schedule(scenario: Scenario, seed: int) -> list[Step]:
@@ -152,8 +164,10 @@ def schedule(scenario: Scenario, seed: int) -> list[Step]:
     Each step has the link of the position half-way through it.
     """
     count = round(scenario.duration_s(seed) * 1000 / STEP_MS)
-    middles_s = (np.arange(count) + 0.5) * STEP_MS / 1000
-    points = scenario.path(seed).along(middles_s)
+    edges_s = np.arange(count + 1) * STEP_MS / 1000
+    path = scenario.path(seed)
+    points = path.along(edges_s[:-1] + STEP_MS / 2000)
+    edges_m = np.array([point.travelled_m for point in path.along(edges_s)])
     x_m = np.array([point.x_m for point in points])
     distance_m = np.array([math.hypot(point.x_m, point.y_m) for point in points])
     travelled_m = np.array([point.travelled_m for point in points])
@@ -172,7 +186,7 @@ def schedule(scenario: Scenario, seed: int) -> list[Step]:
     snr = snr_db(rssi_dbm + shadowing_db - terrain_db, channel.noise_floor_dbm)
 
     rates = _rate_kbit(snr, channel, scenario.link)
-    loss = _loss_pct(snr, channel, np.random.default_rng([seed, FADING_STREAM]))
+    loss = _loss_pct(snr, edges_m, channel, np.random.default_rng([seed, FADING_STREAM]))
     for outage in scenario.outages:
         loss = np.where(outage.covers(x_m), OUTAGE_LOSS_PCT, loss)
     return [
