@@ -40,13 +40,14 @@ def evaluate(tmp_path: Path, data: list[dict]) -> tuple[int, list[str]]:
     return gates.evaluate(GATES, tmp_path)
 
 
-def test_the_two_variants_differ_only_in_error_correction() -> None:
+def test_the_judged_variants_differ_only_in_error_correction() -> None:
     matrix = load_matrix(MATRIX)
     assert matrix.profiles == []
     assert {variant.name: variant.params for variant in matrix.variants} == {
         # Both are written out, so the sweep means the same whatever the default is.
         "fec_off": {"encoder_node": {"fec_enabled": False}},
         "fec_on": {"encoder_node": {"fec_enabled": True}},
+        "fec_small": {"encoder_node": {"fec_enabled": True, "low_res_kbps": 150}},
     }
     assert {variant.profile for variant in matrix.variants} == {"tuned"}
 
@@ -59,7 +60,7 @@ def test_the_conditions_are_those_of_the_full_sweep() -> None:
     conditions = load_matrix(MATRIX).conditions
     assert [condition.loss_pct for condition in conditions] == [5, 10, 20]
     assert all(condition == full[condition.id] for condition in conditions)
-    assert len(expand_cells(load_matrix(MATRIX), reps=3)) == 18
+    assert len(expand_cells(load_matrix(MATRIX), reps=3)) == 27
 
 
 def test_every_gate_names_a_cell_the_sweep_measures() -> None:
@@ -71,6 +72,16 @@ def test_every_gate_names_a_cell_the_sweep_measures() -> None:
             assert check["profile"] in labels
             assert check.get("other_profile", "tuned:fec_off") in labels
             assert check.get("condition", "l10_d100_r2000") in conditions
+
+
+def test_no_gate_judges_the_small_picture(tmp_path: Path) -> None:
+    """It changes two settings at once, so its numbers can't stand for either."""
+    data = rows(12.0, 30.0)
+    for row in data:
+        if row["profile"] == "tuned:fec_small":
+            row |= {"video_stall_pct": 100.0, "readback_ok": False, "contended": True}
+    code, lines = evaluate(tmp_path, data)
+    assert code == 0, lines
 
 
 def test_gates_pass_when_error_correction_helps(tmp_path: Path) -> None:
@@ -99,8 +110,9 @@ def test_an_invalid_cell_fails_its_gate(tmp_path: Path, column, bad, gate, varia
 
 
 def test_missing_cells_fail_a_gate(tmp_path: Path) -> None:
-    """One lucky pair out of 18 cells decides nothing."""
+    """One lucky pair of cells decides nothing."""
     data = rows(12.0, 30.0)
-    code, lines = evaluate(tmp_path, data[:-1])
+    data.remove(next(row for row in data if row["profile"] == "tuned:fec_on"))
+    code, lines = evaluate(tmp_path, data)
     assert code == 1
     assert any("8 rows, expected 9" in line for line in lines), lines
