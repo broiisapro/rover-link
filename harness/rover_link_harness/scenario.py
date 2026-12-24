@@ -6,7 +6,7 @@ stack that the file names, waits until the rover is farther from the base than
 ``deadline_s`` from then on to stand within ``tolerance_m`` of its last breadcrumb.
 Only then is the link restored. Once it has been healthy for
 ``resume_after_healthy_s`` the operator takes over again. An operator who is refused
-tries again, for up to 60 s: after a long blackout TCP waits many seconds before it
+tries again, for up to 90 s: after a long blackout TCP waits many seconds before it
 sends anything, and the resume travels over TCP. ``resume_tries`` and
 ``resumed_after_s`` (from the restored link on) show what that cost.
 
@@ -56,7 +56,7 @@ ARMED_WAIT_S = 60.0
 DRIVE_OUT_WAIT_S = 240.0
 # The rover reports an arrival after the deadline too; its own time stamp decides.
 LATE_S = 10.0
-RESUME_WAIT_S = 60.0
+RESUME_WAIT_S = 90.0
 TELEOP_WAIT_S = 5.0
 OPERATOR = "scenario"
 POLL_S = 0.2
