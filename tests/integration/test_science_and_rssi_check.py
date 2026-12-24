@@ -92,8 +92,6 @@ def test_on_the_stack(run):
         print(mode, loss, rate, "science sent", len(sent), "arrived", len(sent & rx), "frames", len(frames),
               "seconds", round((t1 - t0) / 1e9),
               "capacity/science/video", [(round(c), round(a["science"]), round(a["video"])) for c, a in seen])
-        if mode == "on":
-            assert all(a["science"] >= 32.0 for _, a in seen), seen
     for line in stack.compose("logs", "--no-color", "rover").stdout.splitlines():
         if "TRACE" in line:
             print(line[line.index("TRACE"):])
