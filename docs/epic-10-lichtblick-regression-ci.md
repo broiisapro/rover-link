@@ -8,7 +8,7 @@ Two things that need no local setup beyond Docker. A live view of the rover in a
 
 - **Dashboard.** `docker/compose.foxglove.yaml` adds one container with `foxglove_bridge` next to `base`. It shares the base's network, so it is one more local client of the base's router. The hosted [Lichtblick](https://lichtblick-suite.github.io/lichtblick) web app connects to `ws://localhost:8765`. `dashboards/lichtblick-layout.json` has six panels: trajectory, link quality, message rates, video bitrate, camera picture, and states.
 - **Checks for every pull request.** `ci.yml` runs on GitHub's ARM machines: lint and host tests, the ROS tests, all stack tests, then a smoke gate. The gate measures three conditions of the quick sweep and compares them with fixed limits in `configs/gates/ci_smoke.yaml`.
-- **Weekly comparison.** `regression.yml` runs every Monday, and on pull requests that change `configs/`, `docker/` or `ros_ws/`. It measures the whole quick sweep on both profiles, three times each, and applies `configs/gates/regression_hosted.yaml`. The job's page shows the result of every gate. `summary.csv`, `bypass.json` and `gate.txt` can be downloaded.
+- **Weekly comparison.** `regression.yml` runs every Monday, and on pull requests that change `configs/`, `docker/` or `ros_ws/`. It measures the whole quick sweep on both profiles, three times each, and applies `configs/gates/regression_hosted.yaml`. The job's page shows the result of every gate. `summary.csv`, `bypass.json` and `gate.txt` can be downloaded. When a run of the stack tests fails, the router logs and all JSONL logs are kept for 14 days as `failed-run`.
 
 ### Use it
 
@@ -42,10 +42,12 @@ uv run rover-link gate results/weekly/results/regression --gates configs/gates/r
 
 ## What GitHub's machines can do
 
+These numbers describe the machines and are no results of this project. Results are measured on a computer that does nothing else.
+
 - `tc netem` works on `ubuntu-24.04-arm` without loading a module. All stack tests run there.
 - The Docker version there is older than 28.1, so network interfaces cannot be given fixed names. The harness finds a radio by its address.
 - The smoke job with all stack tests and three conditions took 16 min 13 s. The weekly run took 30 min 36 s.
-- Video on the slow link (800 kbit/s) varies a lot between runs with the same code. Over 33 runs the share of time without a fresh picture was 25 to 48 %, and two further runs had 57 and 59 %. The limit is 50 %, so a single measurement would fail now and then for no reason. The delay of driving commands is steady: about 102 ms on the tuned profile at 20 % loss in both weekly runs, against 2.1 and 4.2 s with the stock settings.
+- Video on the slow link (800 kbit/s) varies a lot between runs with the same code. Over 33 runs the share of time without a fresh picture was 25 to 48 %, and two further runs had 57 and 59 %. The limit is 50 %, so a single measurement would fail now and then for no reason. The delay of driving commands is steady: at 20 % loss on the tuned profile it was 102 ms in both of two weekly runs.
 
 ## Interfaces for future epics
 
