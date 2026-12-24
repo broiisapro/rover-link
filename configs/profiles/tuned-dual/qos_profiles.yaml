@@ -1,0 +1,104 @@
+# Two radios: like `tuned`, except for science, video and the radio24 probe. The
+# priority also decides the radio, see endpoints.yaml.
+classes:
+  estop:
+    reliability: reliable
+    history: keep_last
+    depth: 1
+    durability: transient_local
+    deadline_ms: null
+    zenoh_priority: real_time
+    congestion_control: block
+
+  teleop:
+    reliability: best_effort
+    history: keep_last
+    depth: 1
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: interactive_high
+    congestion_control: drop
+
+  telemetry:
+    reliability: best_effort
+    history: keep_last
+    depth: 1
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: data_high
+    congestion_control: drop
+
+  # Must not block. The router waits for a blocked message, and everything else
+  # waits with it: with radio24 dead, the e-stop on radio900 stopped as well.
+  science:
+    reliability: reliable
+    history: keep_last
+    depth: 10
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: data_low
+    congestion_control: drop
+
+  # Small pictures sent while the full stream cannot get through. Only the
+  # newest matters, and they go ahead of full video.
+  video_thumb:
+    reliability: best_effort
+    history: keep_last
+    depth: 1
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: data
+    congestion_control: drop
+
+  # One step below `tuned`, so that the radio24 probe can go ahead of it.
+  video:
+    reliability: best_effort
+    history: keep_last
+    depth: 2
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: background
+    congestion_control: drop
+
+  link:
+    reliability: best_effort
+    history: keep_last
+    depth: 5
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: interactive_low
+    congestion_control: drop
+
+# The heartbeat is fire-and-forget and must not wait behind the reliable,
+# transient-local e-stop command on the same class.
+overrides:
+  /rl/estop/heartbeat:
+    reliability: best_effort
+    history: keep_last
+    depth: 1
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: real_time
+    congestion_control: block
+
+  # Reliable like its class, but not latched: an old resume must never reach a
+  # node that starts or reconnects later and hand control back by itself.
+  /rl/autonomy/resume:
+    reliability: reliable
+    history: keep_last
+    depth: 1
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: real_time
+    congestion_control: block
+
+  # Has to travel over the radio it measures. The priority of its class would
+  # send it over radio900.
+  /rl/link/probe_radio24:
+    reliability: best_effort
+    history: keep_last
+    depth: 5
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: data_low
+    congestion_control: drop

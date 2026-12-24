@@ -4,11 +4,12 @@ SHELL := /bin/bash
 export
 
 RL_IMAGE ?= rover-link:dev
+RL_NAV_IMAGE ?= rover-link:nav
 RL_BUILDER ?=
 RL_DOCKER_RUN_OPTS ?=
 COMPOSE := docker compose --project-directory . -f docker/compose.yaml
 
-.PHONY: image configs test-host test-ros test-integration viewer demo-live sweep-quick sweep-full lint fmt
+.PHONY: image image-nav configs test-host test-ros test-integration test-nav viewer demo-live sweep-quick sweep-full lint fmt
 
 image:
 	@if [ -n "$(RL_BUILDER)" ]; then \
@@ -16,6 +17,11 @@ image:
 	else \
 		docker build --platform linux/arm64 -f docker/Dockerfile -t $(RL_IMAGE) .; \
 	fi
+
+# The main image plus Nav2. It has to find $(RL_IMAGE) among the local images,
+# which a builder that runs in its own container (RL_BUILDER) cannot do.
+image-nav: image
+	docker build --platform linux/arm64 --build-arg BASE_IMAGE=$(RL_IMAGE) -f docker/Dockerfile.nav -t $(RL_NAV_IMAGE) .
 
 configs:
 	uv run python -m rover_link_harness.render_zenoh
@@ -28,6 +34,9 @@ test-ros: image
 
 test-integration:
 	uv run pytest tests/integration -m docker -q
+
+test-nav:
+	uv run pytest tests/integration -m nav -q
 
 viewer:
 	uv run rerun

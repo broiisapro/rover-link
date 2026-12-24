@@ -1,19 +1,12 @@
-"""The real bypass and failsafe check (FR-1.22).
+"""The real bypass and failsafe check.
 
 ``rover-link bypass-check`` owns the stack lifecycle here: it brings the tuned
 stack up, blacks out both radio egress paths for 5 s and tears everything down
-again. The test only asserts the K28 result and that no stack is left running.
+again. The test only asserts the reported result and that no stack is left running.
 
-The check brackets the blackout in the harness's clock while command send
-times come from the base container's clock, and its own apply/readback calls
-put the start of the counted window a few hundred milliseconds after the last
-legitimate pre-blackout send. On a loaded machine the two clocks can move
-enough that such a send is counted (observed as 2 teleop messages, at 20 Hz,
-while the harness's own ``tc`` calls took over 50 ms). The test therefore
-allows a second, fresh attempt and still requires a run with zero deliveries
-inside the window: a real bypass path reproduces on every attempt, so the
-assertion keeps its meaning. Both attempts' JSON and the counted messages'
-timing are printed when a retry happens.
+One attempt: the check takes its times inside the containers, on the clock the
+events use, so a slow machine is no reason for a command to be counted. If one
+is, the times of the counted commands are printed.
 """
 
 from __future__ import annotations
@@ -36,7 +29,6 @@ COMPOSE_BASE = [
     "-f",
     str(REPO_ROOT / "docker" / "compose.yaml"),
 ]
-ATTEMPTS = 2
 EXCLUSION_NS = bypass.EXCLUSION_NS
 
 
@@ -78,24 +70,14 @@ def _blackout_diagnostic(io: bypass.ComposeBypassIO, payload: dict) -> str:
 
 @pytest.mark.docker
 def test_bypass_check_passes_on_the_tuned_stack(tmp_path):
-    results = []
-    for attempt in range(1, ATTEMPTS + 1):
-        out = tmp_path / f"bypass-{attempt}.json"
-        # A named run directory keeps the streams available for the diagnostic.
-        io = bypass.ComposeBypassIO(repo_root=REPO_ROOT, run_id=f"it-bypass-{uuid.uuid4().hex[:8]}")
-        code = bypass.main(out=str(out), io=io, repo_root=REPO_ROOT)
-        payload = json.loads(out.read_text()) if out.exists() else None
-        results.append((attempt, code, payload))
-        if code == 0 and payload is not None and payload.get("passed") is True:
-            break
-        if attempt < ATTEMPTS:
-            print(f"bypass attempt {attempt} failed; retrying once")
-            print(out.read_text() if out.exists() else "no bypass.json written")
-            if payload is not None:
-                print(_blackout_diagnostic(io, payload))
-
-    _attempt, code, payload = results[-1]
-    assert payload is not None, f"no bypass.json after {len(results)} attempts"
+    out = tmp_path / "bypass.json"
+    # A named run directory keeps the streams available for the diagnostic.
+    io = bypass.ComposeBypassIO(repo_root=REPO_ROOT, run_id=f"it-bypass-{uuid.uuid4().hex[:8]}")
+    code = bypass.main(out=str(out), io=io, repo_root=REPO_ROOT)
+    assert out.exists(), "no bypass.json written"
+    payload = json.loads(out.read_text())
+    if code != 0:
+        print(_blackout_diagnostic(io, payload))
     assert code == 0, json.dumps(payload, indent=2)
     assert set(payload) == {
         "blackout_delivered",

@@ -1,4 +1,4 @@
-"""Publishing a sweep and rendering the README results block (FR-1.24).
+"""Publishing a sweep and rendering the README results block.
 
 The fixture is the deterministic quick-sweep tree that the other analysis
 tests use, analyzed into a real ``summary.csv``; the publication rules and the

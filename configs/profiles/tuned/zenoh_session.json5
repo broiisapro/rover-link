@@ -865,7 +865,7 @@
         config: { congestion_control: "drop", priority: "interactive_high", express: true },
       },
       {
-        key_exprs: ["*/rl/rover/state/**"],
+        key_exprs: ["*/rl/rover/state/**", "*/rl/autonomy/mode/**", "*/rl/autonomy/breadcrumbs/**"],
         config: { congestion_control: "drop", priority: "data_high" },
       },
       {
@@ -886,6 +886,10 @@
       },
       {
         key_exprs: ["*/rl/estop/heartbeat/**"],
+        config: { congestion_control: "block", priority: "real_time", express: true },
+      },
+      {
+        key_exprs: ["*/rl/autonomy/resume/**"],
         config: { congestion_control: "block", priority: "real_time", express: true },
       },
     ],

@@ -13,16 +13,17 @@ from rover_link_harness.schemas import SUMMARY_COLUMNS
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 CELL_KNOWN = FIXTURES / "cell_known"
 
+QUEUE = {"kind": "tbf", "options": {"rate": 250000, "burst": 1600, "lat": 96552}}
 MATCHING_TC = [
     {
         "kind": "netem",
         "options": {
             "delay": {"delay": 0.1, "jitter": 0.0, "correlation": 0.0},
             "loss-random": {"loss": 0.2, "correlation": 0.0},
-            "rate": {"rate": 250000},
-            "limit": 17,
+            "limit": 10000,
         },
-    }
+    },
+    QUEUE,
 ]
 MISMATCHED_TC = [
     {
@@ -30,10 +31,10 @@ MISMATCHED_TC = [
         "options": {
             "delay": {"delay": 0.05, "jitter": 0.0},
             "loss-random": {"loss": 0.2},
-            "rate": {"rate": 250000},
-            "limit": 17,
+            "limit": 10000,
         },
-    }
+    },
+    QUEUE,
 ]
 REQUIRED_TOPIC_COUNTS = {"/rl/rover/state": 5, "/rl/link/quality/rover": 3}
 

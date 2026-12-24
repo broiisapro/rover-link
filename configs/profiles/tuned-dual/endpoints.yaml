@@ -1,0 +1,33 @@
+# Zenoh router endpoints for two radios. Everything else is like `tuned`.
+#
+# Zenoh picks the link of a message by reliability first and then by priority.
+# A TCP link is the reliable one and a UDP link the best-effort one, so each
+# endpoint only names the priorities it carries (`prio=first-last`, 1 is the most
+# urgent). Together with the priorities in qos_profiles.yaml that gives:
+#
+#   radio900  estop, teleop, telemetry, link, video_thumb, the radio900 probe
+#   radio24   science, video, the radio24 probe
+#
+# Queries have the default priority 5. A node that starts later fetches a pressed
+# e-stop with one, so priority 5 has to be on radio900.
+#
+# The order matters: the router connects one endpoint after the other, and its
+# first routing messages use the first one, so radio900 over TCP comes first. A
+# radio that does not answer at the start is moved to the end.
+#
+# `rel=1` is the TCP link and `rel=0` the UDP one. Zenoh would know that by
+# itself, but it reopens a lost link only if this text matches the link exactly.
+# The entrypoint puts in the addresses. The TCP send buffer is therefore set in
+# the router file and not with '#so_sndbuf' here.
+base_router_connect:
+  - tcp/rover-radio900:7447?prio=1-5;rel=1
+  - udp/rover-radio900:7447?prio=1-5;rel=0
+  - tcp/rover-radio24:7447?prio=6-7;rel=1
+  - udp/rover-radio24:7447?prio=6-7;rel=0
+
+rover_router_listen:
+  - tcp/[::]:7447#so_sndbuf=32768
+  - udp/[::]:7447#so_sndbuf=32768
+
+base_router_listen:
+  - tcp/[::]:7447
