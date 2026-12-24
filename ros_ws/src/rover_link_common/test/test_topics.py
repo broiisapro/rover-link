@@ -1,10 +1,14 @@
 """The topic table contract."""
 
+import math
+
 import pytest
+from rclpy.serialization import deserialize_message, serialize_message
 from rover_link_common import topics
 from rover_link_common.classes import TopicClass
+from rover_link_msgs.msg import ReceiverReport, VideoFrame, VideoShard
 
-LAUNCH_NODES = {
+PUBLISHER_NODES = {
     "rover_sim/sim_node",
     "rover_sim/science_node",
     "rover_teleop/driver_node",
@@ -16,6 +20,8 @@ LAUNCH_NODES = {
     "link_monitor/monitor_node",
     "link_governor/governor_node",
     "rover_dashboard/dashboard_node",
+    "rover_teleop/resume_node",
+    "rover_autonomy/mode_manager_node",
 }
 
 EXPECTED_NAMES = {
@@ -43,6 +49,9 @@ EXPECTED_NAMES = {
     "/rl/video/mode",
     "/rl/link/probe_radio900",
     "/rl/link/probe_radio24",
+    "/rl/autonomy/resume",
+    "/rl/autonomy/mode",
+    "/rl/autonomy/breadcrumbs",
 }
 
 # Topics a healthy stack may stay silent on: they carry a message only when
@@ -55,6 +64,9 @@ NOT_WAITED_FOR = {
     "/rl/video/mode",
     "/rl/link/probe_radio900",
     "/rl/link/probe_radio24",
+    "/rl/autonomy/resume",
+    "/rl/autonomy/mode",
+    "/rl/autonomy/breadcrumbs",
 }
 
 
@@ -67,7 +79,7 @@ def test_topic_table_contract():
         assert isinstance(spec.cls, TopicClass)
         assert spec.pub in ("rover", "base")
         assert spec.sub
-        assert spec.pub_node in LAUNCH_NODES
+        assert spec.pub_node in PUBLISHER_NODES
         topics.msg_class(spec)
 
 
@@ -96,6 +108,21 @@ def test_radio_probes_reach_both_sides():
     table = topics.by_name()
     for name in ("/rl/link/probe_radio900", "/rl/link/probe_radio24"):
         assert set(table[name].sub) == {"rover", "base"}
+
+
+def test_messages_have_the_fields_error_correction_needs():
+    report = ReceiverReport.get_fields_and_field_types()
+    assert report["packet_loss_pct"] == "float"
+    # With error correction no VideoFrame is sent, so the shards carry the target.
+    frame = VideoFrame.get_fields_and_field_types()
+    shard = VideoShard.get_fields_and_field_types()
+    assert shard["bitrate_kbps"] == frame["bitrate_kbps"] == "uint32"
+
+
+def test_unknown_packet_loss_can_be_sent_as_nan():
+    report = ReceiverReport(packet_loss_pct=math.nan)
+    copy = deserialize_message(serialize_message(report), ReceiverReport)
+    assert math.isnan(copy.packet_loss_pct)
 
 
 def _write_table(tmp_path, **fields):
