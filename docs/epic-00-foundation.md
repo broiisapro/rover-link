@@ -30,7 +30,7 @@ Create every shared file and freeze every contract before parallel work starts, 
 ## Deviations from the plan
 
 - Compose is always run with `--project-directory .` from the repository root so the root `.env` and relative paths apply.
-- The netem probe prints `netem: available` or `netem: unavailable -> backend=relay` on its first line and the detail on the second.
+- The netem probe prints `netem: available` or `netem: unavailable` on its first line and the detail on the second. The userspace relay that was planned for kernels without netem was never built.
 - `qos_profiles.yaml` supports per-topic overrides (needed for the e-stop heartbeat).
 - The CI integration job runs in parallel across runners with per-run project names instead of one global queue.
 
