@@ -190,6 +190,12 @@ def test_bitrate_command_changes_frame_bytes_rate(stack):
         after = _kbps(records, after_ns - 4_000_000_000, after_ns)
         if after < 0.8 * before and 300.0 <= after <= 500.0:
             break
+    # The rate has to stay there: one that is still falling also passes
+    # through the band. This window shares no frame with the one above.
+    time.sleep(5.0)
+    records = _read_jsonl(video_tx)
+    after_ns = time.time_ns()
+    after = _kbps(records, after_ns - 4_000_000_000, after_ns)
     assert after < 0.8 * before, f"rate did not drop: {before:.1f} -> {after:.1f} kbit/s"
     assert 300.0 <= after <= 500.0, (
         f"rate after the command is {after:.1f} kbit/s, not near {LOW_BITRATE_KBPS} +/- 25%"

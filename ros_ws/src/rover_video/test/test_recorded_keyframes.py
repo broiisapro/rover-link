@@ -35,7 +35,7 @@ def test_live_encoder_frames_agree_with_its_own_keyframe_flag(codec: str, key_in
     assert detected == [unit.keyframe for unit in units]
     # The interval is a maximum, so at least every key_int-th frame is one.
     longest = max(len(run) for run in "".join("K" if k else "." for k in detected).split("K"))
-    assert detected[0] and longest < key_int
+    assert detected[0] and longest < key_int, detected
 
 
 @pytest.mark.parametrize("codec", CODECS)

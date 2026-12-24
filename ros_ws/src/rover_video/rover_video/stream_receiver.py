@@ -80,6 +80,8 @@ class StreamReceiver:
         codec = str(msg.codec) or "h264"
         data = bytes(msg.data)
         keyframe = is_keyframe(codec, data)
+        if self._dedupe.is_restart(frame_seq):
+            self._restart(frame_seq)
         self._stats.note_frame(frame_seq, t_recv_ns, len(data))
         self._request(self._requester.on_frame(frame_seq, keyframe, t_recv_ns))
 
@@ -123,6 +125,17 @@ class StreamReceiver:
         if self._decoder is not None:
             self._decoder.stop()
             self._decoder = None
+
+    def _restart(self, frame_seq: int) -> None:
+        """Forget the old frame numbers, or every new frame looks like a copy."""
+        self._log_info(
+            f"frame numbers went back from {self._dedupe.highest} to {frame_seq}: encoder restarted"
+        )
+        self._fail_pending(lambda _index, _pending: True)
+        self._core.restart()
+        self._stats = ReceiverStats()
+        self._requester = KeyframeRequester()
+        self._dedupe = DuplicateFilter()
 
     def _request(self, request: KeyframeRequest | None) -> None:
         if request is not None:
