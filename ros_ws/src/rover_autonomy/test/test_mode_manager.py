@@ -197,6 +197,28 @@ def test_a_resume_sent_too_early_is_refused_and_not_kept(world: World) -> None:
     assert world.resume() is True
 
 
+def test_a_resume_that_was_stuck_on_the_way_is_refused(world: World) -> None:
+    """After a long outage a reliable message can hang for many seconds.
+
+    By then the operator has been told that it failed.
+    """
+    world.run(5.0)
+    world.link(False)
+    world.run(5.0)
+    world.link(True)
+    world.run(5.0)
+    asked_ms = world.ms
+
+    world.run(4.1)
+    assert not world.manager.on_resume(world.ns, asked_ms * MS, "op")
+    world.run(1.0)
+    assert world.mode in (HOLD, RETURN)
+
+    asked_ms = world.ms
+    world.run(3.9)
+    assert world.manager.on_resume(world.ns, asked_ms * MS, "op")
+
+
 def test_a_resume_from_before_the_link_came_back_is_refused(world: World) -> None:
     """It waited in a queue; the operator hadn't seen where the rover went."""
     world.link(up=False)

@@ -16,7 +16,8 @@
   After 2 s of blackout the rover drives to its newest breadcrumb, or holds
   if it has none.
 - From then on only the operator ends autonomy, with a resume that was sent
-  after the link came back and arrives when it has been healthy for 2 s.
+  after the link came back and arrives when it has been healthy for 2 s. One
+  that took more than 4 s to arrive is refused.
 - The operator's e-stop turns a return into a hold.
 
 Pure and ROS-free. Times are the rover's clock in ns; a resume also carries
@@ -48,6 +49,9 @@ ANSWER_GAP_NS = 1_000_000_000
 SILENCE_NS = 2_500_000_000
 #: An answer that took longer says nothing about the link now.
 MAX_ROUND_TRIP_NS = 2_000_000_000
+#: resume_node tells the operator after 5 s that a resume failed. One that hung
+#: on the way for longer must not hand over control after that.
+MAX_RESUME_AGE_NS = 4_000_000_000
 #: Link quality comes twice a second; older values don't make a breadcrumb.
 MAX_QUALITY_AGE_NS = 1_500_000_000
 
@@ -140,6 +144,8 @@ class ModeManager:
         if self._mode not in (HOLD, RETURN) or since_ns is None:
             return False
         if t_sent_ns < since_ns or now_ns - since_ns < self._healthy_ns:
+            return False
+        if now_ns - t_sent_ns > MAX_RESUME_AGE_NS:
             return False
         self._enter(now_ns, TELEOP, f"resumed by {operator}" if operator else "resumed")
         return True
