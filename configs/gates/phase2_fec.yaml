@@ -4,8 +4,8 @@
 # Error correction costs bandwidth, so it has to earn it: at 10 % loss the video
 # must stall less with it than without it, compared by the median over the
 # repetitions. 5 and 20 % are measured to show the trend and decide nothing. The
-# other two gates only say that the cells can be trusted. How a gate is
-# evaluated is documented in phase1.yaml.
+# other gates only say that the cells can be trusted: with three repetitions there
+# are nine for each variant. How a gate is evaluated is documented in phase1.yaml.
 
 agg: median
 gates:
@@ -21,11 +21,17 @@ gates:
   - id: E2
     title: every condition read back
     checks:
-      - {scope: every_row, profile: "tuned:fec_off", column: readback_ok, op: "==", value: true}
-      - {scope: every_row, profile: "tuned:fec_on", column: readback_ok, op: "==", value: true}
+      - {scope: every_row, profile: "tuned:fec_off", column: readback_ok, op: "==", value: true, rows: 9}
+      - {scope: every_row, profile: "tuned:fec_on", column: readback_ok, op: "==", value: true, rows: 9}
 
   - id: E3
     title: every bag closed and populated
     checks:
       - {scope: every_row, profile: "tuned:fec_off", column: bag_ok, op: "==", value: true}
       - {scope: every_row, profile: "tuned:fec_on", column: bag_ok, op: "==", value: true}
+
+  - id: E4
+    title: every cell ran on a quiet machine
+    checks:
+      - {scope: every_row, profile: "tuned:fec_off", column: contended, op: "==", value: false}
+      - {scope: every_row, profile: "tuned:fec_on", column: contended, op: "==", value: false}

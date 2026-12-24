@@ -8,6 +8,9 @@ row, and optionally compare against another profile. NaN anywhere in the data a
 check uses fails that check; gates print one line each and the run exits 0 only
 when every gate passes.
 
+A check with ``rows: <n>`` fails when it selects another number of rows, for
+sweeps in which a missing cell must not go unnoticed.
+
 Rows of variants (``tuned:key3``) are experiments: a check sees them only when it
 names one as its profile, so trying a setting can neither pass nor fail a gate.
 
@@ -151,6 +154,9 @@ def evaluate_check(check: dict, rows: list[dict], agg: str) -> tuple[bool, str]:
 
     if not subject:
         return False, f"{label}: no rows in {SUMMARY_FILE}"
+    rows_wanted = check.get("rows")
+    if rows_wanted is not None and len(subject) != rows_wanted:
+        return False, f"{label}: {len(subject)} rows, expected {rows_wanted}"
 
     other_profile = check.get("other_profile")
     if other_profile is not None:
