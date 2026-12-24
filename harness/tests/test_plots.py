@@ -18,6 +18,7 @@ def make_row(
     return {
         "profile": profile,
         "loss_pct": loss_pct,
+        "loss_model": "bernoulli",
         "delay_ms": delay_ms,
         "rate_kbit": rate_kbit,
         "teleop_p95_ms": teleop_p95_ms,
@@ -190,3 +191,9 @@ def test_variants_get_their_own_colours() -> None:
     assert colours["tuned"] == plots.PROFILE_COLORS["tuned"]
     assert len(set(colours.values())) == 4
     assert plots.profile_colors(reversed(names)) == colours
+
+
+def test_bursty_loss_is_not_drawn_on_the_random_loss_curve() -> None:
+    row = {"delay_ms": 100, "rate_kbit": 2000, "loss_pct": 10.1}
+    rows = [row | {"loss_model": "gemodel"}, row | {"loss_model": "bernoulli"}]
+    assert plots.select_context(rows, plots.LOSS_CONTEXT) == rows[1:]

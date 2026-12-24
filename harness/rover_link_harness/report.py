@@ -26,6 +26,7 @@ import pandas as pd
 from rover_link_harness.schemas import SUMMARY_COLUMNS
 
 REPORT_FILE = "report.md"
+COUNT_KEYS: tuple[str, ...] = ("run_count", "condition_count", "reps")
 BYPASS_FILE = "bypass.json"
 TELEOP_CONDITION = "l20_d100_r2000"
 VIDEO_CONDITION = "l5_d100_r800"
@@ -65,6 +66,14 @@ def read_meta(directory: Path) -> dict[str, Any] | None:
     return json.loads(path.read_text())
 
 
+def meta_count(meta: dict[str, Any] | None, key: str) -> int:
+    """One of the :data:`COUNT_KEYS` of ``meta.json``; missing is an error, not a guess."""
+    value = (meta or {}).get(key)
+    if value is None:
+        raise ValueError(f"meta.json has no {key}")
+    return int(value)
+
+
 def _is_nan(value: Any) -> bool:
     if value is None or isinstance(value, bool):
         return value is None
@@ -99,11 +108,11 @@ def render_report(rows: list[dict[str, Any]], meta: dict[str, Any] | None = None
         "",
         f"Backend(s): {', '.join(backends) if backends else 'unknown'}.",
     ]
-    if meta is not None and meta.get("run_count") is not None:
+    if meta is not None and all(meta.get(key) is not None for key in COUNT_KEYS):
         lines += [
             "",
             f"Runs: {meta['run_count']}; conditions: {meta['condition_count']}; "
-            f"repetitions per profile and condition: {meta.get('reps', 1)}.",
+            f"repetitions per profile and condition: {meta['reps']}.",
         ]
     lines += [
         "",
