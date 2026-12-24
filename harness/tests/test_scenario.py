@@ -231,7 +231,7 @@ def test_the_operator_waits_until_the_link_has_been_healthy(rover, play):
         ({"last_crumb_m": 80.0, "target_m": 80.0}, "hardly any way back"),
         ({"arms_after_restore": False}, "the link did not come back"),
         ({"resumes_by_itself": True}, "without the operator"),
-        ({"refused_times": 99}, "within 60 s: NOT RESUMED: the link"),
+        ({"refused_times": 99}, "within 90 s: NOT RESUMED: the link"),
         ({"resumed_by": "somebody"}, "resumed by somebody"),
         ({"after_resume": None}, "no TELEOP"),
     ],
