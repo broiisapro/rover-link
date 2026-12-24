@@ -1,9 +1,9 @@
-"""Rover-side teleop receiver (FR-1.6).
+"""Rover-side teleop receiver.
 
 Appends one line per received ``TeleopCommand`` to ``teleop_rx.jsonl``, with
 ``stale`` true when the command was already older than 300 ms by ``t_sent_ns``
 when it arrived. Staleness is recorded, not filtered: the simulator owns the
-acting-on-stale decision (FR-1.5).
+acting-on-stale decision.
 """
 
 from __future__ import annotations

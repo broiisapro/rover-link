@@ -1,4 +1,4 @@
-"""The committed 2x3 dashboard blueprint (FR-1.21).
+"""The committed 2x3 dashboard blueprint.
 
 Six views in a three-column grid, so the viewer lays them out as two rows:
 trajectory and pose with breadcrumbs and goal, link scalars, class rates, video

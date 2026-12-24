@@ -1,4 +1,4 @@
-"""Science payload generation and the budget-gated sample source (FR-1.8).
+"""Science payload generation and the budget-gated sample source.
 
 The payload of sample ``seq`` is a deterministic 32 KiB block derived from
 ``RL_SEED`` and the sequence number, so the same run reproduces the same

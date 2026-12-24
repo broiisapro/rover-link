@@ -1,4 +1,4 @@
-"""Rover simulator node (FR-1.5, FR-1.7 rover side).
+"""Rover simulator node.
 
 Integrates differential-drive kinematics at 50 Hz from the latest accepted
 ``TeleopCommand``; commands older than 300 ms are discarded with a log line.

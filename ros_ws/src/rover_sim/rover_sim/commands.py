@@ -1,4 +1,4 @@
-"""Latest-command filter implementing the 300 ms staleness rule of FR-1.5.
+"""Latest-command filter implementing the 300 ms staleness rule.
 
 Pure, clock-injected and ROS-free so the rule is unit-testable. The receiver
 records ``stale`` on every command; this filter is what the simulator uses to

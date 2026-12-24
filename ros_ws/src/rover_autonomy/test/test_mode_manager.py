@@ -197,6 +197,28 @@ def test_a_resume_sent_too_early_is_refused_and_not_kept(world: World) -> None:
     assert world.resume() is True
 
 
+def test_a_resume_that_was_stuck_on_the_way_is_refused(world: World) -> None:
+    """After a long outage a reliable message can hang for many seconds.
+
+    By then the operator has been told that it failed.
+    """
+    world.run(5.0)
+    world.link(False)
+    world.run(5.0)
+    world.link(True)
+    world.run(5.0)
+    asked_ms = world.ms
+
+    world.run(4.1)
+    assert not world.manager.on_resume(world.ns, asked_ms * MS, "op")
+    world.run(1.0)
+    assert world.mode in (HOLD, RETURN)
+
+    asked_ms = world.ms
+    world.run(3.9)
+    assert world.manager.on_resume(world.ns, asked_ms * MS, "op")
+
+
 def test_a_resume_from_before_the_link_came_back_is_refused(world: World) -> None:
     """It waited in a queue; the operator hadn't seen where the rover went."""
     world.link(up=False)
@@ -242,14 +264,62 @@ def test_heartbeats_without_the_way_back_are_not_a_healthy_link(world: World) ->
     assert world.mode == RETURN
 
 
-def test_losing_only_the_way_back_is_a_blackout_too(world: World) -> None:
-    """The operator sees nothing any more, although commands still arrive."""
+def test_losing_only_the_way_back_stops_the_rover_where_it_is(world: World) -> None:
+    """The operator sees nothing any more, although commands still arrive.
+
+    A dead link_monitor looks the same, and driving away on a good link would be
+    wrong. Heartbeats still arrive, so the operator can at least stop the rover.
+    """
     world.answers = False
     world.run(2.4)
     assert world.mode == TELEOP
     world.run(3)
 
-    assert world.modes() == [TELEOP, DEGRADED, RETURN]
+    assert world.modes() == [TELEOP, DEGRADED, HOLD]
+    assert world.changes[-1][2] == "no answer from the base"
+
+    world.answers = True
+    world.run(3)
+    assert world.resume() is True
+
+
+def test_a_restarted_manager_waits_for_the_operator() -> None:
+    """It can't know what happened before, not even whether the rover was holding."""
+    world = World()
+    world.manager = ModeManager(restarted=True)
+    world.run(30)
+    assert world.modes() == [HOLD]
+    assert world.crumbs == []
+
+    assert world.resume() is True
+    assert world.mode == TELEOP
+
+
+def test_a_resume_from_the_future_is_refused(world: World) -> None:
+    """The two clocks differ, so nobody can tell how old it is."""
+    world.link(up=False)
+    world.run(5)
+    world.link(up=True)
+    world.run(5)
+
+    assert world.resume(sent_ms=world.ms + 101) is False
+    assert world.resume(sent_ms=world.ms + 100) is True
+
+
+def test_a_pause_of_the_computer_does_not_start_a_return(world: World) -> None:
+    """Answers may be waiting; the timer can come first after such a pause."""
+    world.link(up=False)
+    world.run(1)
+    assert world.mode == DEGRADED
+
+    world.ms += 5000
+    world.manager.update(world.ns)
+    assert world.mode == DEGRADED
+
+    world.run(1.9)
+    assert world.mode == DEGRADED
+    world.run(0.3)
+    assert world.mode == RETURN
 
 
 def test_dead_heartbeats_on_a_working_link_do_not_start_a_return(world: World) -> None:
@@ -347,16 +417,17 @@ def test_a_second_blackout_works_like_the_first(world: World) -> None:
     assert world.modes() == [TELEOP] + [DEGRADED, RETURN, TELEOP] * 2
 
 
-@pytest.mark.parametrize("way_back_only", [False, True])
+@pytest.mark.parametrize("heartbeats_outlast_s", [0.0, 2.0])
 def test_the_return_never_ends_where_the_link_was_already_dead(
-    world: World, way_back_only: bool
+    world: World, heartbeats_outlast_s: float
 ) -> None:
     """Loss is measured 2 s late, so here it stays at 0 % after the link died."""
     world.speed = 5.0
     world.run(4)
     died_at = world.x
     world.answers = False
-    world.heartbeats = way_back_only
+    world.run(heartbeats_outlast_s)
+    world.heartbeats = False
     world.run(10)
 
     assert world.mode == RETURN
@@ -386,9 +457,9 @@ def test_a_clock_set_back_does_not_strand_the_machine(world: World) -> None:
     world.run(1)
     assert world.mode == DEGRADED
     back = world.ns - 5_000 * MS
-    world.manager.update(back)
-    world.manager.update(back + 1900 * MS)
-    assert world.mode == DEGRADED
+    for ms in range(0, 2000, 100):
+        world.manager.update(back + ms * MS)
+        assert world.mode == DEGRADED, ms
     world.manager.update(back + 2000 * MS)
     assert world.mode == RETURN
 
