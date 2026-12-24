@@ -101,8 +101,9 @@ class FakePlayers:
             return self.done(cmd)
         if args[:2] == ["exec", "-T"] and args[3:5] == ["ros2", "param"]:
             path = self.factory.repo / env["RL_PARAMS_OVERRIDE"].removeprefix("/")
-            tree = yaml.safe_load(path.read_text())["driver_node"]
-            return self.done(cmd, stdout=yaml.safe_dump({"/driver_node": tree}))
+            node = args[-1]
+            tree = yaml.safe_load(path.read_text())[node.strip("/")]
+            return self.done(cmd, stdout=yaml.safe_dump({node: tree}))
         if args[:2] == ["exec", "-T"] and args[3] == "getent":
             return self.done(cmd, stdout=f"172.24.0.2 {args[5]}\n")
         if args[:2] == ["exec", "-T"] and args[3] == "ip":
@@ -259,11 +260,48 @@ def test_a_scenario_starts_its_drive_with_the_schedule(rig):
     scenario = load_scenario(SCENARIO_DIR / "crater_descent.yaml")
     assert measured.seed == 7
     assert measured.t_end_ns - measured.t_warm_ns == int(scenario.duration_s(7) * 1e9)
-    assert measured.params_override == {
-        "driver_node": {"teleop_profile": "crater_descent", "hold_drive": True}
+    assert measured.params_override["driver_node"] == {
+        "teleop_profile": "crater_descent",
+        "hold_drive": True,
     }
     assert rig.players.released_ns == [measured.t_warm_ns + 20_000_000]
     assert (cell / "drive_release.json").is_file()
+
+
+@pytest.mark.parametrize("profile", ["baseline", "tuned"])
+def test_the_signal_strength_of_a_scenario_follows_its_channel_model(profile):
+    matrix = realism.RealismMatrix(kind="realism", profiles=[profile], scenarios=["crater_descent"])
+    [subject] = realism.subjects(matrix, seed=7)
+    asked = realism.cell_spec(subject, profile, 1).params_override
+    signal = asked["link_monitor_rover"]
+    assert signal == asked["link_monitor_base"]
+    channel = load_scenario(SCENARIO_DIR / "crater_descent.yaml").channel
+    assert signal == {
+        "rssi_source": "channel-model",
+        "rssi_d0_dbm": channel.rssi_d0_dbm,
+        "path_loss_exponent": channel.path_loss_exponent,
+        "shadowing_sigma_db": channel.shadowing_sigma_db,
+        "shadowing_d_corr_m": channel.shadowing_d_corr_m,
+        "rician_k": channel.rician_k,
+    }
+    # The node takes no whole number where it declares a decimal one.
+    assert all(isinstance(value, float) for name, value in signal.items() if name != "rssi_source")
+    # Both nodes know each of these settings, or the cell would fail.
+    known = yaml.safe_load((REPO_ROOT / "ros_ws/src/link_monitor/config/params.yaml").read_text())
+    assert set(signal) < set(known["/**"]["ros__parameters"])
+
+
+def test_the_rover_is_told_nothing_about_where_the_link_gets_worse():
+    """Neither the seed of the fades nor the terrain or the outages (they are in its file)."""
+    for name in ("crater_descent", "ridge_occlusion", "out_and_back_600m"):
+        [subject] = realism.subjects(
+            realism.RealismMatrix(kind="realism", profiles=["tuned"], scenarios=[name]), seed=7
+        )
+        text = json.dumps(realism.cell_spec(subject, "tuned", 1).params_override)
+        secret = load_scenario(SCENARIO_DIR / f"{name}.yaml").channel.seed
+        assert str(secret) not in text
+        for word in ("seed", "noise", "terrain", "outage", "extra_loss", "x_m"):
+            assert word not in text, word
 
 
 def test_a_trace_cell_keeps_the_usual_drive(rig):

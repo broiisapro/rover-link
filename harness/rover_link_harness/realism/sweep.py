@@ -77,6 +77,7 @@ START_FILE = "start.json"
 SOURCE_FILE = "realism.json"
 PLAYER_LOG = "player_log.jsonl"
 PLAN_FILE = "realism_plan.json"
+MONITORS = ("link_monitor_rover", "link_monitor_base")
 RELEASE_FILE = "drive_release.json"
 PLAYERS = tuple(f"impair-{side}" for side in SIDES)
 
@@ -179,6 +180,8 @@ class Subject:
     duration_s: float
     source: dict[str, Any]
     drive: str | None = None
+    # Settings of the link monitors, which come with a drive.
+    signal: dict[str, str | float] = dataclasses.field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -267,7 +270,8 @@ def _scenario(name: str, seed: int) -> Subject:
         "seed": seed,
     }
     steps = tuple(scenario_schedule(scenario, seed))
-    return Subject(scenario.name, steps, scenario.duration_s(seed), source, scenario.drive)
+    signal = scenario.channel.signal_settings()
+    return Subject(scenario.name, steps, scenario.duration_s(seed), source, scenario.drive, signal)
 
 
 def subjects(matrix: RealismMatrix, seed: int, data_dir: Path | str = DATA_DIR) -> list[Subject]:
@@ -311,13 +315,16 @@ def first_step(steps: Sequence[Step]) -> ConditionParams:
 
 
 def cell_spec(subject: Subject, profile: str, rep: int) -> CellSpec:
-    held = {"driver_node": {"teleop_profile": subject.drive, "hold_drive": True}}
+    settings = None
+    if subject.drive:
+        settings = {"driver_node": {"teleop_profile": subject.drive, "hold_drive": True}}
+        settings |= {node: dict(subject.signal) for node in MONITORS}
     return CellSpec(
         condition_id=subject.name,
         profile=profile,
         rep=rep,
         params=first_step(subject.steps),
-        params_override=held if subject.drive else None,
+        params_override=settings,
     )
 
 

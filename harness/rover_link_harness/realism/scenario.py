@@ -82,6 +82,21 @@ class Channel(_Strict):
             raise ValueError(f"unknown modulation {self.modulation!r}")
         return self
 
+    def signal_settings(self) -> dict[str, str | float]:
+        """What the link monitors need for a signal strength of the same kind.
+
+        They compute it from the rover's own position with random numbers of their
+        own. The seed stays here: with it the rover could work out its next fades.
+        """
+        return {
+            "rssi_source": "channel-model",
+            "rssi_d0_dbm": self.rssi_d0_dbm,
+            "path_loss_exponent": self.path_loss_exponent,
+            "shadowing_sigma_db": self.shadowing_sigma_db,
+            "shadowing_d_corr_m": self.shadowing_d_corr_m,
+            "rician_k": self.rician_k,
+        }
+
 
 class Link(_Strict):
     delay_ms: NotNegative
