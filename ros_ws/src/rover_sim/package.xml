@@ -7,9 +7,13 @@
   <maintainer email="moksh.siruvani@gmail.com">Moksh Siruvani</maintainer>
   <license>Apache-2.0</license>
 
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>rcl_interfaces</exec_depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>rover_link_common</exec_depend>
   <exec_depend>rover_link_msgs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
 
