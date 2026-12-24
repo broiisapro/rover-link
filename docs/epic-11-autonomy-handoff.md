@@ -86,7 +86,7 @@ uv run rover-link down
 
 `configs/scenarios/autonomy_handoff.yaml` describes one whole handoff: the rover drives straight out (`out_of_range`), the link dies completely at 80 m, and the rover has 60 s from then to stand within 1 m of its last breadcrumb. Then the link returns and the operator resumes. The simulated signal allows breadcrumbs up to about 50 m, so there is a real way back.
 
-`tests/integration/test_autonomy_handoff.py` plays it on the real stack. It needs the image with Nav2, which CI doesn't build. It passed in all of its last five runs on a development machine that other work was using. In the four that were timed, the rover had 27 to 29 m of way back, stopped 0.43 to 0.46 m from the breadcrumb and was there 32 to 34 s after the blackout. The operator had control 41 to 56 s after it; in three of the four, two resumes were refused first because they had hung for 8 to 16 s. These are pass or fail checks, not published results.
+`tests/integration/test_autonomy_handoff.py` plays it on the real stack. It needs the image with Nav2, which the checks of a pull request don't build; a weekly job does. It passed in all of its last five runs on a development machine that other work was using. In the four that were timed, the rover had 27 to 29 m of way back, stopped 0.43 to 0.46 m from the breadcrumb and was there 32 to 34 s after the blackout. The operator had control 41 to 56 s after it; in three of the four, two resumes were refused first because they had hung for 8 to 16 s. These are pass or fail checks, not published results.
 
 ## How it is tested
 
