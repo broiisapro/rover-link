@@ -2,6 +2,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -207,13 +208,15 @@ def test_stack_steps_are_skipped_only_on_a_clear_no() -> None:
     assert {"probe", "modprobe", "netem"} <= ids
 
 
-def _part(tmp_path: Path, part: int, parts: int, *options: str) -> set[str]:
+def _part(
+    tmp_path: Path, part: int, parts: int, *options: str, tests: Path = ROOT / "tests"
+) -> set[str]:
     """The files one machine would test, from the script itself with a stand-in for uv."""
     fake = tmp_path / "uv"
     fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
     fake.chmod(0o755)
     (tmp_path / "tests").unlink(missing_ok=True)
-    (tmp_path / "tests").symlink_to(ROOT / "tests")
+    (tmp_path / "tests").symlink_to(tests)
     ran = subprocess.run(
         [ROOT / ".github/integration-tests.sh", str(part), str(parts), *options],
         cwd=tmp_path,
@@ -222,7 +225,7 @@ def _part(tmp_path: Path, part: int, parts: int, *options: str) -> set[str]:
         text=True,
     )
     assert ran.returncode == 0, ran.stderr
-    given = re.findall(r"^tests/integration/test_\w+\.py$", ran.stdout, re.MULTILINE)
+    given = re.findall(r"^tests/integration/\S+\.py$", ran.stdout, re.MULTILINE)
     assert len(given) == len(set(given))
     return set(given)
 
@@ -236,6 +239,32 @@ def test_the_machines_together_run_every_integration_test_once(tmp_path: Path) -
     files = {f"tests/integration/{f.name}" for f in (ROOT / "tests/integration").glob("test_*.py")}
     assert set().union(*dealt) == files
     assert sum(map(len, dealt)) == len(files)
+
+
+def test_the_machines_find_every_file_that_pytest_finds(tmp_path: Path) -> None:
+    folder = tmp_path / "other" / "integration"
+    (folder / "sub").mkdir(parents=True)
+    for name in ("test_a.py", "b_test.py", "sub/test_c.py", "conftest.py", "helper.py"):
+        (folder / name).write_text("def test_it(): pass\n", encoding="utf-8")
+    listed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "--rootdir",
+            folder.parent,
+            folder,
+        ],
+        cwd=folder.parent,
+        capture_output=True,
+        text=True,
+    )
+    collected = set(re.findall(r"^(\S+\.py)::", listed.stdout, re.MULTILINE))
+    assert len(collected) == 3, listed.stdout + listed.stderr
+    dealt = [_part(tmp_path, part, 2, tests=folder.parent) for part in (1, 2)]
+    assert set().union(*dealt) == {f"tests/{name}" for name in collected}
 
 
 def test_runners_without_netem_skip_every_test_that_impairs_the_link(tmp_path: Path) -> None:
@@ -276,9 +305,6 @@ def test_no_message_field_is_a_reserved_word() -> None:
         if line.strip() and not line.startswith("#")
     ]
     assert [field for field in fields if field[1] in CPP_RESERVED] == []
-
-
-ROOT = Path(__file__).resolve().parents[2]
 
 
 def _bridge() -> dict:

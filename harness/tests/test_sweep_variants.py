@@ -102,15 +102,16 @@ def write_matrix(tmp_path, **changes) -> Path:
 
 
 def test_variants_run_next_to_the_profiles_in_every_condition(matrix):
+    """Repeats alternate: a slow change of the machine must not look like a setting."""
     labels = [cell.label() for cell in expand_cells(matrix, reps=2)]
     assert labels[:8] == [
         "a baseline rep01",
-        "a baseline rep02",
         "a tuned rep01",
-        "a tuned rep02",
         "a tuned:key3 rep01",
-        "a tuned:key3 rep02",
         "a tuned:careful rep01",
+        "a baseline rep02",
+        "a tuned rep02",
+        "a tuned:key3 rep02",
         "a tuned:careful rep02",
     ]
     assert len(labels) == 16
@@ -154,8 +155,8 @@ def test_the_settings_file_is_a_ros_file_and_only_its_cell_uses_it(setup, matrix
     assert ctx.compose.run.ups == [
         "",
         "",
-        "/runs/test-run/a/tuned--key3/rep01/params_override.yaml",
-        "/runs/test-run/a/tuned--careful/rep01/params_override.yaml",
+        "/runs/test-run/cell003/params_override.yaml",
+        "/runs/test-run/cell004/params_override.yaml",
     ]
     out = factory.out_root / "a"
     assert yaml.safe_load((out / "tuned--careful/rep01/params_override.yaml").read_text()) == {

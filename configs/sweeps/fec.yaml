@@ -1,0 +1,51 @@
+# Error correction for video, on against off: 5, 10 and 20 % loss on the tuned
+# profile, with the same link as those conditions of the full sweep. Run it with
+# three repetitions, because one run of 60 s says little about random loss:
+#
+#   uv run rover-link sweep configs/sweeps/fec.yaml --out results/fec --reps 3
+#   uv run rover-link analyze results/fec
+#   uv run rover-link gate results/fec --gates configs/gates/phase2_fec.yaml
+#
+# 3 conditions x 5 variants x 3 repetitions = 45 cells, about 60 minutes.
+#
+# Every variant names the setting, so the comparison stays the same when the
+# default changes. The gates compare fec_on with fec_off, which differ in nothing
+# else. fec_small also sends a smaller picture: error correction leaves it so few
+# bits that the full size falls apart. The stall number can't show that, and no
+# gate judges this variant. aware_off and fec_aware are the same pair with a
+# governor that tells steady loss from congestion. The default one goes down to
+# 150 kbit/s above 5 % loss, although the lost frames are repaired. No gate judges
+# them either. The schema is documented in configs/sweeps/full.yaml and, for
+# variants, in harness/rover_link_harness/sweep.py.
+duration_s: 60
+warmup_s: 5
+rerun_mode: "off"
+conditions:
+  - id: l5_d100_r2000
+    loss_pct: 5
+    delay_ms: 100
+    rate_kbit: 2000
+  - id: l10_d100_r2000
+    loss_pct: 10
+    delay_ms: 100
+    rate_kbit: 2000
+  - id: l20_d100_r2000
+    loss_pct: 20
+    delay_ms: 100
+    rate_kbit: 2000
+variants:
+  - name: fec_off
+    profile: tuned
+    params: {encoder_node: {fec_enabled: false}}
+  - name: fec_on
+    profile: tuned
+    params: {encoder_node: {fec_enabled: true}}
+  - name: fec_small
+    profile: tuned
+    params: {encoder_node: {fec_enabled: true, low_res_kbps: 150}}
+  - name: aware_off
+    profile: tuned
+    params: {encoder_node: {fec_enabled: false}, governor_node: {loss_aware: true}}
+  - name: fec_aware
+    profile: tuned
+    params: {encoder_node: {fec_enabled: true}, governor_node: {loss_aware: true}}

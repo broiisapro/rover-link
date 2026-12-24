@@ -1,0 +1,32 @@
+# What an outage of the video radio does. Two radios, profile `tuned-dual`:
+#
+#   uv run rover-link sweep configs/sweeps/failover.yaml --out results/failover --reps 3
+#   uv run rover-link analyze results/failover
+#   uv run rover-link gate results/failover --gates configs/gates/phase2_failover.yaml
+#
+# radio900 is a slow long-range radio for control, radio24 a fast one for video
+# and science. radio24 goes dead 15 s into the measured window and comes back 5 s
+# later. `outage_loss` has the loss both radios normally have; `outage_clean` has
+# none, which tells a slow switch from one that was only unlucky.
+#
+# 2 conditions x 3 repetitions = 6 cells, about 6 minutes. The results are in
+# summary_phase2.csv (columns: harness/rover_link_harness/failover.py).
+duration_s: 40
+warmup_s: 5
+rerun_mode: "off"
+conditions:
+  - id: outage_clean
+    networks:
+      radio900: {loss_pct: 0, delay_ms: 30, rate_kbit: 250}
+      radio24: {loss_pct: 0, delay_ms: 5, rate_kbit: 10000}
+    events:
+      - {t_s: 15, network: radio24, action: blackout}
+      - {t_s: 20, network: radio24, action: restore}
+  - id: outage_loss
+    networks:
+      radio900: {loss_pct: 1, delay_ms: 30, rate_kbit: 250}
+      radio24: {loss_pct: 5, delay_ms: 5, rate_kbit: 10000}
+    events:
+      - {t_s: 15, network: radio24, action: blackout}
+      - {t_s: 20, network: radio24, action: restore}
+profiles: [tuned-dual]

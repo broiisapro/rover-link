@@ -293,6 +293,25 @@ def test_analyze_writes_summary_bags_and_meta(tmp_path: Path) -> None:
     assert meta["docker_stats"]["containers"] == ["rl-test-rover-1"]
 
 
+def test_cells_with_a_router_restart_are_named(tmp_path: Path) -> None:
+    """``tuned`` starts a stuck router again and ``baseline`` doesn't, so say when it did."""
+    for profile in ("baseline", "tuned"):
+        make_cell(tmp_path, condition_id="c01_l5_d100", profile=profile)
+    assert analysis.analyze(tmp_path)["meta"]["router_restarts"] == {}
+    assert "Router restarts: none." in (tmp_path / "report.md").read_text()
+
+    cell = tmp_path / "c01_l5_d100" / "tuned" / "rep01"
+    for side, events in {
+        "rover": ["session_lost", "router_restarted"],
+        "base": ["router_restarted"],
+    }.items():
+        lines = [json.dumps({"event": event, "t_ns": 1}) + "\n" for event in events]
+        (cell / side / "zenoh_events.jsonl").write_text("".join(lines))
+
+    assert analysis.analyze(tmp_path)["meta"]["router_restarts"] == {"c01_l5_d100/tuned#1": 2}
+    assert "Router restarts: 2, in c01_l5_d100/tuned#1 (2)." in (tmp_path / "report.md").read_text()
+
+
 def test_analyze_skips_cells_without_done_marker(tmp_path: Path) -> None:
     make_cell(tmp_path, condition_id="c01_l5_d100", profile="tuned", done=True)
     make_cell(tmp_path, condition_id="c02_l10_d100_r2000", profile="tuned", done=False)
