@@ -276,3 +276,61 @@ def test_no_message_field_is_a_reserved_word() -> None:
         if line.strip() and not line.startswith("#")
     ]
     assert [field for field in fields if field[1] in CPP_RESERVED] == []
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _bridge() -> dict:
+    return yaml.safe_load((ROOT / "docker/compose.foxglove.yaml").read_text())["services"]
+
+
+def _bridge_parameters() -> dict:
+    command = _bridge()["foxglove"]["command"]
+    pairs = [command[i + 1].split(":=", 1) for i, word in enumerate(command) if word == "-p"]
+    return {name: yaml.safe_load(value) for name, value in pairs}
+
+
+def _layout_paths() -> set[str]:
+    """Every message path the browser layout subscribes to."""
+    layout = json.loads((ROOT / "dashboards/lichtblick-layout.json").read_text())
+    paths = set()
+    for panel in layout["configById"].values():
+        paths |= {path["value"] for path in panel.get("paths", [])}
+        if "xAxisPath" in panel:
+            paths.add(panel["xAxisPath"]["value"])
+        if "imageMode" in panel:
+            paths.add(panel["imageMode"]["imageTopic"])
+    return paths
+
+
+def test_browser_dashboard_pulls_nothing_extra_over_the_radio() -> None:
+    topics = yaml.safe_load((ROOT / "configs/topics.yaml").read_text())["topics"]
+    at_base = {topic["name"] for topic in topics if "base" in (topic["pub"], *topic["sub"])}
+    offered = _bridge_parameters()["topic_whitelist"]
+    assert len(offered) == len(set(offered))
+    assert set(offered) <= at_base
+    assert set(offered) == {re.split(r"[.{]", path)[0] for path in _layout_paths()}
+
+
+def test_browser_dashboard_reads_fields_that_exist() -> None:
+    types = {
+        topic["name"]: topic["type"].split("/")[-1]
+        for topic in yaml.safe_load((ROOT / "configs/topics.yaml").read_text())["topics"]
+    }
+    for path in _layout_paths():
+        topic, *names = re.findall(r"^[^.{]+|(?<=[.{])\w+", path)
+        if names:
+            source = ROOT / f"ros_ws/src/rover_link_msgs/msg/{types[topic]}.msg"
+            fields = set(re.findall(r"^\S+ (\w+)$", source.read_text(), re.MULTILINE))
+            assert set(names) <= fields, path
+
+
+def test_browser_dashboard_can_only_read_and_only_from_this_computer() -> None:
+    # Without this list the bridge would also accept messages from the browser.
+    assert _bridge_parameters()["capabilities"] == ["connectionGraph"]
+    assert all(port.startswith("127.0.0.1:") for port in _bridge()["base"]["ports"])
+    base = yaml.safe_load((ROOT / "docker/compose.yaml").read_text())["services"]["base"]
+    assert "ports" not in base
+    own = _bridge()["foxglove"]["environment"]
+    assert own == {name: base["environment"][name] for name in own}
