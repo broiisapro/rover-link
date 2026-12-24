@@ -464,6 +464,7 @@ def test_gates_and_contended_cells_are_shown_but_are_not_errors(session):
     (session.fake / "contended").write_text("True")
     result = session.run()
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "Not everything is fine" in session.summary()
     assert "- one: gate failed: G1 p95 500 <= 400" in session.summary()
     assert "- one: contended cells: 2" in session.summary()
     assert "GATES: 0/1 PASSED" in result.stdout
