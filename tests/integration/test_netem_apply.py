@@ -11,12 +11,13 @@ The measurements are chosen so that host load cannot change the verdict:
 - delay is read from the *minimum* RTT of a 20-packet sample. Queueing on a
   loaded machine inflates the average but cannot lower the minimum, so min
   stays a direct measurement of the configured delay.
-- loss uses 300 packets at 50 per second. With 20 % independently per
+- loss uses 1200 packets at 50 per second. With 20 % independently per
   direction the round-trip survival probability is 0.8 x 0.8 = 0.64, so the
-  expected loss is 36 %; 300 samples put one standard deviation at 2.8
-  percentage points, and the assertion band is mean +- 3 sigma. One-sided
-  application (20 % loss, 5.8 sigma below the band) and double application
-  (1 - 0.8^4 = 59 %, 8 sigma above it) both fail it.
+  expected loss is 36 %; 1200 samples put one standard deviation at 1.4
+  percentage points, and the assertion band of 30 to 42 % is 4.3 of them on
+  each side, so chance alone practically never fails it (with 300 packets it
+  did, about once in 40 runs). One-sided application (20 %) and double
+  application (1 - 0.8^4 = 59 %) are both far outside the band.
 - every ``docker compose exec`` retries a few times: a transient
   ``No such exec instance`` after the Docker daemon restarts is an
   infrastructure failure, not a netem result.
@@ -54,7 +55,7 @@ DELAY_MS_PER_SIDE = 100
 DELAY_LOW_MS = 170.0
 DELAY_HIGH_MS = 230.0
 
-LOSS_SAMPLES = 300
+LOSS_SAMPLES = 1200
 LOSS_INTERVAL_S = 0.02
 LOSS_LOW_PCT = 30.0
 LOSS_HIGH_PCT = 42.0
@@ -178,6 +179,9 @@ def test_loss_is_applied(stack):
         f"loss 20 %/side: {stats.loss_pct:.1f} % over {stats.sent} round trips "
         f"(expected 36 %, band {LOSS_LOW_PCT:.0f}-{LOSS_HIGH_PCT:.0f} %)"
     )
+    # Shown when the test fails: which side dropped too much or too little?
+    for side in ("rover", "base"):
+        print(f"{side}: {_exec(stack, side, 'tc', '-s', 'qdisc', 'show', timeout=30.0).stdout}")
     assert stats.sent == LOSS_SAMPLES, stats
     assert LOSS_LOW_PCT <= stats.loss_pct <= LOSS_HIGH_PCT, stats
 
@@ -195,6 +199,26 @@ def test_rate_readback_is_500_kbit(stack):
 @pytest.mark.docker
 def test_readback_matches_delay_loss_and_rate(stack):
     cond = apply_condition(stack, delay=100, loss=5.0, rate=2000)
+    for side in ("rover", "base"):
+        raw = readback(stack, side)
+        assert readback_matches(cond, raw), raw
+
+
+@pytest.mark.docker
+def test_bursty_loss_reads_back(stack):
+    # tc takes loss probabilities as percentages. Sent as fractions they are
+    # applied 100 times too small, which only a real tc shows.
+    cond = apply_condition(
+        stack,
+        delay=100,
+        loss=10.1,
+        rate=2000,
+        loss_model="gemodel",
+        ge_p=0.0278,
+        ge_r=0.25,
+        ge_h=0.0,
+        ge_k=0.999,
+    )
     for side in ("rover", "base"):
         raw = readback(stack, side)
         assert readback_matches(cond, raw), raw

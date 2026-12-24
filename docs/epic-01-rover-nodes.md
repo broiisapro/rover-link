@@ -90,6 +90,11 @@ outage stays behind the plan by the distance it missed.
   the simulator refuses to act on a command older than 300 ms, logging each
   discard. A command exactly at 300 ms is still accepted; the tests pin that
   boundary independently of the module constant.
+- **Commands expire.** An accepted command drives the rover for 500 ms after it
+  was sent (`cmd_timeout_ms`, 0 for no limit); then the rover stands still until
+  the next one. Heartbeats can arrive while commands don't, and until this rule
+  the rover then kept following its last command. It is not a failsafe: nothing
+  is logged as one and nothing has to be re-armed.
 - **The failsafe engages on startup silence.** Silence is measured from
   `start_ns` until the first heartbeat, so a rover whose heartbeat path is dead
   from the start reports `LINK_LOSS` and never acts on teleop commands. A stack
@@ -100,6 +105,14 @@ outage stays behind the plan by the distance it missed.
   state and heartbeats never clear it; leaving it returns to `ARMED` and the
   next tick re-evaluates the link, so a clear during a blackout is immediately
   followed by `failsafe_engaged`.
+- **The operator's stop travels twice.** The e-stop command is reliable, so on
+  a lossy link it can wait behind retransmissions for many seconds, while
+  heartbeats keep arriving and keep the failsafe quiet. Every heartbeat
+  therefore carries the operator's state too, and the rover stops on whichever
+  arrives first. A heartbeat never lifts a stop; that takes the command. Because
+  the two paths overtake each other, `EstopGate` orders messages by the base's
+  send stamp: a heartbeat sent before the last clear can't engage the stop
+  again, and a "not engaged" repeat sent before the stop can't undo it.
 - **Initial latched e-stop.** `heartbeat_node` publishes one `EStop` with
   `reason: initial_state` at startup. Readiness requires one message per
   subscribed topic on a fresh stack, and the command is transient-local, so a
@@ -120,8 +133,8 @@ outage stays behind the plan by the distance it missed.
 
 - `/sim_node` parameter `tier_hz` (float, 10/5/2 only, others rejected with a
   reason) and `/science_node` parameter `science_rate_kbps` (float, 0 =
-  unlimited) are the governor's levers (K30); the governor already writes both
-  at runtime.
+  unlimited) are the governor's levers; the governor already writes both at
+  runtime, through a parameter client.
 - `estop_events.jsonl` events (`failsafe_engaged`, `failsafe_rearmed`,
   `operator_estop`, `operator_clear`) are the failsafe evidence for the sweep
   metrics and the bypass check.
@@ -135,10 +148,10 @@ outage stays behind the plan by the distance it missed.
 
 ## Deviations from the plan
 
-- PRD §4 names `rover_teleop/receiver_node.py`; the foundation's frozen entry
-  point (and K15's `pub_node` table) calls it `teleop_receiver_node`. Same
-  node, same behaviour.
-- `science_rate_kbps` is a `DOUBLE` (K30), so the literal
+- The plan named this node `rover_teleop/receiver_node.py`; the entry point set
+  up in the foundation, which the rover launch file starts, is
+  `teleop_receiver_node`. Same node, same behaviour.
+- `science_rate_kbps` is declared as a `DOUBLE`, so the literal
   `ros2 param set /science_node science_rate_kbps 64` is rejected
   (`Wrong parameter type, expected 'Type.DOUBLE' got 'Type.INTEGER'`); the
   checkpoint was run as `64.0`.
@@ -153,7 +166,7 @@ outage stays behind the plan by the distance it missed.
 
 - Heartbeat delivery is best-effort depth 1 by design. Under a heavily loaded
   host a delivery gap above 500 ms trips the failsafe (one 730 ms gap observed
-  while six agents and CI shared the machine); it re-arms automatically, and
+  while other builds and CI shared the machine); it re-arms automatically, and
   published sweeps run solo.
 - `estop_events.jsonl` can legitimately be empty on a clean start; consumers
   must not require events, only validate those that exist.

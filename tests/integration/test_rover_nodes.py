@@ -230,6 +230,25 @@ def test_drive_is_chosen_at_startup_only(stack):
 
 
 @pytest.mark.docker
+def test_rover_stands_still_without_commands_while_heartbeats_arrive(stack):
+    _wait_for_estop_state(stack, "rover", expected=0, timeout_s=20.0)
+    _wait_for_motion(stack, moving=True, timeout_s=20.0)
+
+    paused = stack.exec("base", "pkill", "-STOP", "-f", "driver_node")
+    assert paused.returncode == 0, paused.stderr
+    try:
+        _wait_for_motion(stack, moving=False, timeout_s=20.0)
+        for _ in range(4):
+            fields = _state_fields(stack, "rover")
+            assert float(fields["v"]) == float(fields["w"]) == 0.0, fields
+            assert fields["estop_state"] == "0", fields
+    finally:
+        stack.exec("base", "pkill", "-CONT", "-f", "driver_node")
+
+    _wait_for_motion(stack, moving=True, timeout_s=20.0)
+
+
+@pytest.mark.docker
 def test_failsafe_when_base_stops(stack):
     _wait_for_estop_state(stack, "rover", expected=0, timeout_s=20.0)
 
