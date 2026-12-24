@@ -47,6 +47,7 @@ from rover_link_harness.metrics import (
     latency_ms,
     percentile,
     profile_label,
+    router_restarts,
     window,
 )
 from rover_link_harness.schemas import ConditionJson
@@ -198,11 +199,7 @@ def summarize_failover(cell_dir: Path) -> FailoverRow:
         "profile": profile_label(condition.profile, condition.variant),
         "rep": condition.rep,
         "video_radio24_pct": _video_share_pct(condition, cell_dir, healthy_until_ns),
-        "router_restarts": sum(
-            event["event"] == "router_restarted"
-            for side in ("rover", "base")
-            for event in _read_jsonl(cell_dir / side / "zenoh_events.jsonl")
-        ),
+        "router_restarts": router_restarts(cell_dir),
     }
     row |= dict.fromkeys((name for name in FAILOVER_COLUMNS if name not in row), NAN)
 

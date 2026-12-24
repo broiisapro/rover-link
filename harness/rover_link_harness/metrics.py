@@ -216,6 +216,15 @@ def _host_stats(cell_dir: Path) -> dict | None:
     return _read_json(cell_dir / "host_stats.json")
 
 
+def router_restarts(cell_dir: Path) -> int:
+    """How often a router had to be started again in the cell, on both sides together."""
+    return sum(
+        event["event"] == "router_restarted"
+        for side in ("rover", "base")
+        for event in _read_jsonl(cell_dir / side / "zenoh_events.jsonl")
+    )
+
+
 def is_contended(cell_dir: Path) -> bool:
     stats = _host_stats(cell_dir)
     if not stats:
