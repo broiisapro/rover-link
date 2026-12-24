@@ -15,6 +15,7 @@ import time
 from pathlib import Path, PurePosixPath
 
 import pytest
+from rover_link_harness.compose import Compose
 from rover_link_harness.impair.netem import default_limit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -141,6 +142,8 @@ def trace_stack(tmp_path):
         up = compose(env, "up", "-d", timeout=600.0)
         assert up.returncode == 0, up.stderr
         for side in SIDES:
+            # A session opened before the local router listens fails for good.
+            Compose(repo_root=REPO_ROOT, env=env).wait_for_router(side)
             ready = compose(env, "exec", "-T", side, "/opt/rl/ready.sh", "--timeout", "60")
             assert ready.returncode == 0, ready.stdout + ready.stderr
         yield env, tmp_path, steps
