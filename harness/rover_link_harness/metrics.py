@@ -201,7 +201,11 @@ def _readback_ok(condition: ConditionJson) -> bool:
         payload = readback.get(side)
         if not payload:
             return False
-        if not readback_matches(condition.params, payload):
+        if condition.networks is None:
+            links = [(condition.params, payload)]
+        else:
+            links = [(params, payload.get(radio)) for radio, params in condition.networks.items()]
+        if not all(shown and readback_matches(params, shown) for params, shown in links):
             return False
     return True
 
@@ -268,6 +272,9 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
     science_rx = _read_jsonl(cell_dir / "base" / "science_rx.jsonl")
     video_rx = _read_jsonl(cell_dir / "base" / "video_rx.jsonl")
     video_tx = _read_jsonl(cell_dir / "rover" / "video_tx.jsonl")
+    # Thumbnails have frame numbers of their own, and stalls are about full video.
+    video_rx = [record for record in video_rx if record.get("stream", "full") == "full"]
+    video_tx = [record for record in video_tx if record.get("stream", "full") == "full"]
     bitrate = _read_jsonl(cell_dir / "rover" / "bitrate.jsonl")
     link_quality = _read_jsonl(cell_dir / "rover" / "link_quality.jsonl")
     estop_events = _read_jsonl(cell_dir / "rover" / "estop_events.jsonl")
