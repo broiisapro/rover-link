@@ -1,0 +1,198 @@
+{
+  "configById": {
+    "Plot!trajectory": {
+      "paths": [
+        {
+          "value": "/rl/rover/state.y",
+          "label": "driven",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": false,
+      "isSynced": false,
+      "xAxisVal": "custom",
+      "sidebarDimension": 240,
+      "lichtblickPanelTitle": "Trajectory",
+      "xAxisPath": {
+        "value": "/rl/rover/state.x",
+        "enabled": true,
+        "timestampMethod": "receiveTime"
+      }
+    },
+    "Plot!link": {
+      "paths": [
+        {
+          "value": "/rl/link/quality/rover.rtt_p50_ms",
+          "label": "RTT p50 ms, rover",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/rl/link/quality/base.rtt_p50_ms",
+          "label": "RTT p50 ms, base",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/rl/link/quality/rover.probe_loss_pct",
+          "label": "loss %, rover",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/rl/link/quality/base.probe_loss_pct",
+          "label": "loss %, base",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/rl/link/quality/rover.rssi_dbm",
+          "label": "RSSI dBm, rover",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/rl/link/quality/base.rssi_dbm",
+          "label": "RSSI dBm, base",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/rl/link/radio_health{radio==\"radio900\"}.rtt_ms",
+          "label": "RTT ms, radio900",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/rl/link/radio_health{radio==\"radio900\"}.loss_pct",
+          "label": "loss %, radio900",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/rl/link/radio_health{radio==\"radio24\"}.rtt_ms",
+          "label": "RTT ms, radio24",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/rl/link/radio_health{radio==\"radio24\"}.loss_pct",
+          "label": "loss %, radio24",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": false,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "sidebarDimension": 240,
+      "lichtblickPanelTitle": "Link scalars",
+      "followingViewWidth": 60
+    },
+    "SourceInfo!rates": {
+      "lichtblickPanelTitle": "Topic rates"
+    },
+    "Plot!bitrate": {
+      "paths": [
+        {
+          "value": "/rl/video/frames.bitrate_kbps",
+          "label": "target kbit/s",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/rl/link/quality/base.rx_kbps",
+          "label": "all received kbit/s",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": false,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "sidebarDimension": 240,
+      "lichtblickPanelTitle": "Video bitrate",
+      "followingViewWidth": 60
+    },
+    "Image!video": {
+      "imageMode": {
+        "imageTopic": "/rl/video/thumb"
+      },
+      "lichtblickPanelTitle": "Decoded video"
+    },
+    "StateTransitions!states": {
+      "isSynced": true,
+      "paths": [
+        {
+          "value": "/rl/rover/state.estop_state",
+          "label": "emergency stop",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/rl/video/stats.stall_active",
+          "label": "video stalled",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/rl/video/mode.mode",
+          "label": "video mode",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "value": "/rl/autonomy/mode.mode",
+          "label": "rover mode",
+          "enabled": true,
+          "timestampMethod": "receiveTime"
+        }
+      ],
+      "lichtblickPanelTitle": "States and modes"
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": {
+    "speed": 1
+  },
+  "layout": {
+    "direction": "column",
+    "splitPercentage": 50,
+    "first": {
+      "direction": "row",
+      "splitPercentage": 33.3,
+      "first": "Plot!trajectory",
+      "second": {
+        "direction": "row",
+        "splitPercentage": 50,
+        "first": "Plot!link",
+        "second": "SourceInfo!rates"
+      }
+    },
+    "second": {
+      "direction": "row",
+      "splitPercentage": 33.3,
+      "first": "Plot!bitrate",
+      "second": {
+        "direction": "row",
+        "splitPercentage": 50,
+        "first": "Image!video",
+        "second": "StateTransitions!states"
+      }
+    }
+  }
+}
