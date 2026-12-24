@@ -32,7 +32,8 @@ def evaluate(folder: Path, changes=None, condition="outage_loss", reps=(2,), tab
     summary, failover = [], []
     for cell in expand_cells(load_matrix(MATRIX), reps=3):
         key = {"condition_id": cell.condition_id, "profile": cell.profile, "rep": cell.rep}
-        row = dict.fromkeys(SUMMARY_COLUMNS, 0) | key | {"readback_ok": True, "bag_ok": True}
+        good = {"readback_ok": True, "bag_ok": True, "contended": False}
+        row = dict.fromkeys(SUMMARY_COLUMNS, 0) | key | good
         extra = key | GOOD
         if cell.condition_id == condition and cell.rep in reps:
             for name, value in (changes or {}).items():
@@ -84,9 +85,14 @@ def test_a_good_sweep_passes(tmp_path):
         ("F2", {"recovery_ms": float("nan")}, (1,)),
         ("F3", {"teleop_p95_ratio": 1.21}, (1, 2)),
         ("F3", {"teleop_p95_ratio": float("nan")}, (1,)),
+        # The delay is that of the commands that arrive: few of them can be fast.
+        ("F3", {"teleop_delivery_outage": 0.94}, (1, 2)),
+        ("F3", {"teleop_delivery_outage": float("nan")}, (1,)),
+        ("F3", {"failsafe_trips": 1}, (3,)),
         ("F4", {"video_radio24_pct": 94.9}, (1, 2)),
         ("F5", {"readback_ok": False}, (2,)),
         ("F6", {"bag_ok": False}, (2,)),
+        ("F7", {"contended": True}, (2,)),
     ],
 )
 def test_each_gate_fails_on_its_own(tmp_path, condition, gate, changes, reps):
@@ -96,7 +102,8 @@ def test_each_gate_fails_on_its_own(tmp_path, condition, gate, changes, reps):
 
 def test_exactly_at_the_limits_passes(tmp_path):
     limits = {"failover_ms": 2000, "recovery_ms": 3000, "teleop_p95_ratio": 1.2}
-    code, _, lines = evaluate(tmp_path, limits | {"video_radio24_pct": 95}, reps=(1, 2, 3))
+    limits |= {"video_radio24_pct": 95, "teleop_delivery_outage": 0.95}
+    code, _, lines = evaluate(tmp_path, limits, reps=(1, 2, 3))
     assert code == 0, lines
 
 
@@ -113,6 +120,16 @@ def test_a_cell_missing_in_the_table_is_not_ignored(tmp_path):
     code, lines = gates.evaluate(GATES, tmp_path)
     assert code == 1
     assert sum(line.startswith("FAIL") for line in lines) == 4
+
+
+def test_a_sweep_that_is_not_complete_fails(tmp_path):
+    evaluate(tmp_path)
+    for name in ("summary.csv", "summary_phase2.csv"):
+        table = pd.read_csv(tmp_path / name)
+        table[table["rep"] < 3].to_csv(tmp_path / name, index=False)
+    code, lines = gates.evaluate(GATES, tmp_path)
+    assert code == 1
+    assert "4 rows, expected 6" in "\n".join(lines)
 
 
 def test_a_session_list_can_use_them(monkeypatch, tmp_path, capsys):

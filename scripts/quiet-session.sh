@@ -341,7 +341,7 @@ run_sweep() { # sets RESULT
   for file in $OVERLAYS; do args+=(--compose "$file"); done
   GATE_LINE="${GATES:+not evaluated}"
   # Tables of an earlier attempt must not pass for tables of this one.
-  rm -f "$dir/summary.csv" "$dir/bags.json" "$dir/meta.json" "$dir/report.md" "$dir/gates.txt"
+  rm -f "$dir/summary.csv" "$dir/summary_phase2.csv" "$dir/bags.json" "$dir/meta.json" "$dir/report.md" "$dir/gates.txt"
   # The runner prints at least one line per cell, and one every 30 s while it waits.
   run_child "$CLONE" "$LOG" "$LOG" $((UNIT * 3 + 600)) "$ROVER_LINK" "${args[@]}"
   local before="$CHILD_BEFORE" peak="$CHILD_PEAK" after="$CHILD_AFTER" seconds="$CHILD_SECONDS"
@@ -364,7 +364,7 @@ run_sweep() { # sets RESULT
       RESULT=failed
       add_note "the analysis failed, see $(basename "$analysis")"
       # A half-written table is worse than none.
-      rm -f "$dir/summary.csv" "$dir/report.md"
+      rm -f "$dir/summary.csv" "$dir/summary_phase2.csv" "$dir/report.md"
     else
       rows=$(($(wc -l <"$dir/summary.csv") - 1))
       if [ "$rows" -ne "$DONE_CELLS" ]; then
