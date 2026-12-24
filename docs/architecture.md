@@ -65,6 +65,8 @@ These are defined but nothing publishes them yet.
 
 - `/rl/video/thumb_stream` is not `/rl/video/thumb`, which carries decoded pictures from the base receiver to the dashboard.
 - The rover sends a radio probe with `origin` `rover`; the base answers on the same topic with `origin` `base`, so the answer crosses the radio under test too. Each side answers only the other side's probes.
+- `/rl/video/shard` needs a longer queue than the 2 messages of its class, because all pieces of a frame arrive close together. `rover_video/shard_qos.py` sets it once error correction is in.
+- With error correction on, no `VideoFrame` is sent. `VideoShard` therefore carries the encoder's target too (`bitrate_kbps`), and `ReceiverReport` has `packet_loss_pct`: the loss before any repair, NaN when it is unknown or whole frames are sent. `frame_loss_pct` counts what is still missing after the repair.
 - `configs/topics.yaml` has two optional fields. `radio` (`radio900` or `radio24`) pins a topic to one radio on a two-radio profile, whatever its class says; single-radio profiles ignore it. `wait_ready: false` marks a topic a healthy stack may stay silent on, so `ready.sh` does not wait for it; every topic in this table has it, and so does `/rl/video/keyframe_request`.
 - `schemas.py` lists the logs every cell has in `STREAMS`, and those a cell has only when the feature that writes them ran in `OPTIONAL_STREAMS`: `radio_health.jsonl` and `video_mode.jsonl`. `video_tx` and `video_rx` records may carry `stream` (`full`, the default, or `thumbnail`) and error-correction counts; `condition.json` may carry `variant`, `params_override`, `networks` and `events`.
 
