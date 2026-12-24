@@ -1,6 +1,7 @@
 """Base-side heartbeat and explicit e-stop command (FR-1.7).
 
-Publishes ``Heartbeat`` at 10 Hz on ``/rl/estop/heartbeat`` and the current
+Publishes ``Heartbeat`` on ``/rl/estop/heartbeat``, ``heartbeat_hz`` times a
+second and twice each when ``heartbeat_burst`` is on, and the current
 ``EStop`` state on ``/rl/estop/cmd`` once a second. The state is also published
 immediately whenever the ``estop_engaged`` parameter changes value. The
 periodic republish is what lets a late-joining rover learn the operator state
@@ -17,10 +18,12 @@ subscriber can never observe a state that was never set.
 
 from __future__ import annotations
 
+import math
 import os
+from collections.abc import Callable
 
 import rclpy
-from rcl_interfaces.msg import SetParametersResult
+from rcl_interfaces.msg import ParameterDescriptor, SetParametersResult
 from rclpy.executors import ExternalShutdownException
 from rover_link_common import events
 from rover_link_common.classes import TopicClass
@@ -28,7 +31,13 @@ from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import EStop, Heartbeat
 
-RATE_HZ = 10.0
+DEFAULT_HZ = 10.0
+#: The rover stops after 500 ms of silence. Below 5 Hz two lost heartbeats would
+#: be enough for that; above 50 Hz they would compete with what they protect.
+MIN_HZ = 5.0
+MAX_HZ = 50.0
+#: Far enough from the original that one short loss doesn't take both.
+BURST_GAP_S = 0.005
 REPUBLISH_HZ = 1.0
 HEARTBEAT_TOPIC = "/rl/estop/heartbeat"
 ESTOP_TOPIC = "/rl/estop/cmd"
@@ -62,6 +71,42 @@ def heartbeat_message(latch: EstopLatch, seq: int, t_sent_ns: int) -> Heartbeat:
     return Heartbeat(seq=seq, t_sent_ns=t_sent_ns, estop_engaged=latch.engaged)
 
 
+def period_s(heartbeat_hz: object) -> float:
+    """The time between heartbeats; ValueError for a rate the rover can't rely on."""
+    number = isinstance(heartbeat_hz, (int, float)) and not isinstance(heartbeat_hz, bool)
+    if not number or math.isnan(heartbeat_hz) or not MIN_HZ <= heartbeat_hz <= MAX_HZ:
+        raise ValueError(
+            f"heartbeat_hz must be a number from {MIN_HZ:g} to {MAX_HZ:g}, not {heartbeat_hz!r}"
+        )
+    return 1.0 / heartbeat_hz
+
+
+class HeartbeatSender:
+    """Numbers and sends heartbeats, and can send the last one again."""
+
+    def __init__(
+        self,
+        publish: Callable[[Heartbeat], None],
+        latch: EstopLatch,
+        clock: Callable[[], int] = events.now_ns,
+    ) -> None:
+        self._publish = publish
+        self._latch = latch
+        self._clock = clock
+        self._seq = 0
+        self._last: Heartbeat | None = None
+
+    def beat(self) -> None:
+        self._seq += 1
+        self._last = heartbeat_message(self._latch, self._seq, self._clock())
+        self._publish(self._last)
+
+    def repeat(self) -> None:
+        """Send an exact copy of the last heartbeat."""
+        if self._last is not None:
+            self._publish(self._last)
+
+
 def main() -> None:
     rclpy.init()
     node = rclpy.create_node("heartbeat_node")
@@ -80,12 +125,28 @@ def main() -> None:
 
         node.declare_parameter("estop_engaged", False)
         latch = EstopLatch(bool(node.get_parameter("estop_engaged").value))
-        state = {"seq": 0}
+        # Dynamic typing, so that both 20 and 20.0 work in a settings file.
+        node.declare_parameter("heartbeat_hz", DEFAULT_HZ, ParameterDescriptor(dynamic_typing=True))
+        node.declare_parameter("heartbeat_burst", False)
+        fixed = {
+            name: node.get_parameter(name).value for name in ("heartbeat_hz", "heartbeat_burst")
+        }
+        try:
+            period = period_s(fixed["heartbeat_hz"])
+        except ValueError as exc:
+            node.get_logger().error(str(exc))
+            raise SystemExit(2) from exc
+        sender = HeartbeatSender(heartbeat_pub.publish, latch)
 
         def publish_estop() -> None:
             estop_pub.publish(estop_message(latch, events.now_ns()))
 
         def on_set_parameters(params: list) -> SetParametersResult:
+            for parameter in params:
+                if parameter.name in fixed and parameter.value != fixed[parameter.name]:
+                    return SetParametersResult(
+                        successful=False, reason=f"{parameter.name} is read once at startup"
+                    )
             for parameter in params:
                 if parameter.name != "estop_engaged":
                     continue
@@ -98,14 +159,25 @@ def main() -> None:
 
         node.add_on_set_parameters_callback(on_set_parameters)
 
-        def beat() -> None:
-            state["seq"] += 1
-            heartbeat_pub.publish(heartbeat_message(latch, state["seq"], events.now_ns()))
+        def repeat() -> None:
+            repeat_timer.cancel()
+            sender.repeat()
 
-        node.create_timer(1.0 / RATE_HZ, beat)
+        repeat_timer = node.create_timer(BURST_GAP_S, repeat)
+        repeat_timer.cancel()
+
+        def beat() -> None:
+            sender.beat()
+            if fixed["heartbeat_burst"]:
+                repeat_timer.reset()
+
+        node.create_timer(period, beat)
         node.create_timer(1.0 / REPUBLISH_HZ, publish_estop)
         publish_estop()
-        node.get_logger().info("heartbeat and e-stop command ready")
+        node.get_logger().info(
+            f"heartbeat and e-stop command ready: {fixed['heartbeat_hz']:g} Hz, "
+            f"burst {'on' if fixed['heartbeat_burst'] else 'off'}"
+        )
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass

@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-from rover_teleop.heartbeat_node import EstopLatch, estop_message, heartbeat_message
+import pytest
+from rover_teleop.heartbeat_node import (
+    EstopLatch,
+    HeartbeatSender,
+    estop_message,
+    heartbeat_message,
+    period_s,
+)
 
 
 def test_initial_state_is_cleared_with_initial_reason() -> None:
@@ -54,3 +61,47 @@ def test_every_heartbeat_carries_the_current_state() -> None:
 
     latch.update(False)
     assert heartbeat_message(latch, 9, 300).estop_engaged is False
+
+
+def test_each_beat_has_a_new_number_and_stamp() -> None:
+    sent: list = []
+    clock = iter([100, 200])
+    sender = HeartbeatSender(sent.append, EstopLatch(), clock=lambda: next(clock))
+
+    sender.beat()
+    sender.beat()
+
+    assert [(m.seq, m.t_sent_ns) for m in sent] == [(1, 100), (2, 200)]
+
+
+def test_a_repeat_is_an_exact_copy_even_if_the_operator_acted_in_between() -> None:
+    """The copy keeps its stamp, so it must keep the state of that moment too."""
+    sent: list = []
+    latch = EstopLatch()
+    sender = HeartbeatSender(sent.append, latch, clock=lambda: 100)
+
+    sender.beat()
+    latch.update(True)
+    sender.repeat()
+
+    assert len(sent) == 2
+    assert sent[0] == sent[1]
+    assert sent[1].estop_engaged is False
+
+
+def test_repeat_before_the_first_beat_sends_nothing() -> None:
+    sent: list = []
+    HeartbeatSender(sent.append, EstopLatch(), clock=lambda: 100).repeat()
+
+    assert sent == []
+
+
+@pytest.mark.parametrize(("hz", "period"), [(10.0, 0.1), (20, 0.05), (5.0, 0.2)])
+def test_period_from_rate(hz: float, period: float) -> None:
+    assert period_s(hz) == pytest.approx(period)
+
+
+@pytest.mark.parametrize("hz", [0, -1.0, 2.0, 4.9, 1000.0, float("nan"), True, "20"])
+def test_rates_the_failsafe_cannot_live_with_are_refused(hz: object) -> None:
+    with pytest.raises(ValueError, match="heartbeat_hz"):
+        period_s(hz)
