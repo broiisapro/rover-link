@@ -13,8 +13,8 @@ resume line: any row marked ``contended``, a sweep that does not cover the
 whole matrix in ``configs/sweeps/full.yaml`` (same conditions, profiles and
 repetitions for every cell), fewer than ``MIN_REPS`` repetitions per cell, or
 run counts in ``meta.json`` that are missing or disagree with ``summary.csv``.
-Variants of a matrix profile (``tuned:<name>``) may be in the set and follow the
-same rules, but the resume line and both tables show only the stock profiles.
+Variants listed in the matrix (``tuned:<name>``) follow the same rules, but the
+resume line and both tables show only the profiles themselves.
 ``--allow-partial`` publishes anyway; it exists for tests and for a clearly
 labelled work-in-progress set.
 
@@ -51,7 +51,7 @@ from rover_link_harness.report import (
     read_summary,
     render_resume_line,
 )
-from rover_link_harness.sweep import Matrix, load_matrix
+from rover_link_harness.sweep import Matrix, expand_cells, load_matrix
 
 SUMMARY_FILE = "summary.csv"
 META_FILE = "meta.json"
@@ -100,11 +100,6 @@ def _label(row: dict) -> str:
     return f"{row.get('condition_id')}/{row.get('profile')}#{row.get('rep')}"
 
 
-def base_profile(profile: str) -> str:
-    """The profile a variant such as ``tuned:<name>`` is derived from."""
-    return profile.split(":", 1)[0]
-
-
 def check_publication(
     rows: list[dict],
     meta: dict[str, Any],
@@ -125,12 +120,10 @@ def check_publication(
             + (" ..." if len(contended) > 5 else "")
         )
 
-    expected = {
-        (condition.id, profile) for condition in matrix.conditions for profile in matrix.profiles
-    }
+    expected = {(cell.condition_id, cell.profile_label()) for cell in expand_cells(matrix)}
     counts = Counter((str(row.get("condition_id")), str(row.get("profile"))) for row in rows)
     missing = sorted(expected - set(counts))
-    extra = sorted(cell for cell in counts if (cell[0], base_profile(cell[1])) not in expected)
+    extra = sorted(set(counts) - expected)
     if missing:
         problems.append(
             f"{len(missing)} matrix cells are missing: "

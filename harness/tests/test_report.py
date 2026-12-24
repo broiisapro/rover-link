@@ -171,7 +171,7 @@ def test_resume_line_ignores_variants_of_a_profile() -> None:
     for row in resume_rows():
         if row["profile"] == "tuned":
             variant = {"teleop_p95_ms": 1.0, "video_stall_pct": 0.0, "contended": True}
-            rows.append(row | variant | {"profile": "tuned:no-fec"})
+            rows.append(row | variant | {"profile": "tuned:no_fec"})
 
     assert report.render_resume_line(rows, {"failsafe_ms": 520.0}) == EXPECTED_LINE
 

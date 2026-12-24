@@ -16,7 +16,7 @@ import pandas as pd
 import pytest
 from rover_link_harness import analysis, publish
 from rover_link_harness.report import render_resume_line
-from rover_link_harness.sweep import load_matrix
+from rover_link_harness.sweep import Variant, load_matrix
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 GENERATOR = FIXTURES / "quick_sweep" / "make_quick_sweep.py"
@@ -175,7 +175,7 @@ def variant_rows(matrix, *, reps: int = 3, contended: bool = False) -> list[dict
     return [
         {
             "condition_id": matrix.conditions[0].id,
-            "profile": "tuned:no-fec",
+            "profile": "tuned:no_fec",
             "rep": rep,
             "contended": contended,
         }
@@ -183,8 +183,16 @@ def variant_rows(matrix, *, reps: int = 3, contended: bool = False) -> list[dict
     ]
 
 
-def test_check_publication_accepts_variants_of_a_matrix_profile() -> None:
-    matrix = load_matrix(QUICK_MATRIX)
+def with_variant(matrix):
+    """The matrix cut to one condition, with the variant of ``variant_rows`` planned."""
+    variant = Variant(
+        name="no_fec", profile="tuned", params={"encoder_node": {"fec_enabled": False}}
+    )
+    return matrix.model_copy(update={"conditions": matrix.conditions[:1], "variants": [variant]})
+
+
+def test_check_publication_accepts_the_variants_of_the_matrix() -> None:
+    matrix = with_variant(load_matrix(QUICK_MATRIX))
     rows = matrix_rows(matrix) + variant_rows(matrix)
 
     problems = publish.check_publication(rows, full_meta(matrix) | {"run_count": len(rows)}, matrix)
@@ -192,19 +200,35 @@ def test_check_publication_accepts_variants_of_a_matrix_profile() -> None:
     assert problems == []
 
 
+def test_check_publication_refuses_a_variant_that_is_missing_or_not_planned() -> None:
+    plain = load_matrix(QUICK_MATRIX)
+    planned = with_variant(plain)
+    rows = matrix_rows(planned)
+    meta = full_meta(planned) | {"run_count": len(rows)}
+    assert publish.check_publication(rows, meta, planned) == [
+        "1 matrix cells are missing: c00_clean_d50/tuned:no_fec"
+    ]
+
+    rows = matrix_rows(plain) + variant_rows(plain)
+    meta = full_meta(plain) | {"run_count": len(rows)}
+    assert publish.check_publication(rows, meta, plain) == [
+        "1 cells are not in the matrix: c00_clean_d50/tuned:no_fec"
+    ]
+
+
 def test_check_publication_holds_variants_to_the_same_rules() -> None:
-    matrix = load_matrix(QUICK_MATRIX)
+    matrix = with_variant(load_matrix(QUICK_MATRIX))
     rows = matrix_rows(matrix) + variant_rows(matrix, reps=2, contended=True)
 
     problems = publish.check_publication(rows, full_meta(matrix) | {"run_count": len(rows)}, matrix)
 
     assert len(problems) == 2
     assert "2 contended cells" in problems[0]
-    assert "c00_clean_d50/tuned:no-fec=2" in problems[1]
+    assert "c00_clean_d50/tuned:no_fec=2" in problems[1]
 
 
 def test_a_variant_does_not_stand_in_for_a_missing_tuned_cell() -> None:
-    matrix = load_matrix(QUICK_MATRIX)
+    matrix = with_variant(load_matrix(QUICK_MATRIX))
     first = matrix.conditions[0].id
     rows = [
         row

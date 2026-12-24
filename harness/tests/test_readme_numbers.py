@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+import yaml
 from rover_link_harness import analysis, plots, publish, report, site
 from rover_link_harness.cli import app
 from rover_link_harness.schemas import SUMMARY_COLUMNS
@@ -78,12 +79,23 @@ def test_publish_then_readme_renders_the_numbers(fixture_sweep: Path, tmp_path: 
 
 
 @pytest.fixture()
+def variant_matrix(tmp_path: Path) -> Path:
+    """The full matrix with one variant of the tuned profile planned as well."""
+    data = yaml.safe_load(FULL_MATRIX.read_text())
+    params = {"encoder_node": {"fec_enabled": False}}
+    data["variants"] = [{"name": "no_fec", "profile": "tuned", "params": params}]
+    path = tmp_path / "matrix.yaml"
+    path.write_text(yaml.safe_dump(data))
+    return path
+
+
+@pytest.fixture()
 def full_sweep(fixture_sweep: Path, tmp_path: Path) -> Path:
     """An analyzed full-matrix set, three repetitions, plus a variant of the tuned profile."""
     matrix = load_matrix(FULL_MATRIX)
     template = pd.read_csv(fixture_sweep / "summary.csv").iloc[0].to_dict()
     # Different numbers in every cell, so that a mixed-up row or column shows.
-    slowdown = {"baseline": 3.0, "tuned": 1.0, "tuned:no-fec": 0.01}
+    slowdown = {"baseline": 3.0, "tuned": 1.0, "tuned:no_fec": 0.01}
     rows = []
     for index, condition in enumerate(matrix.conditions, 1):
         for profile, factor in slowdown.items():
@@ -119,13 +131,15 @@ def _page_rows(html: str) -> list[list[str]]:
 
 
 def test_readme_site_and_resume_line_agree_on_a_published_full_sweep(
-    full_sweep: Path, tmp_path: Path
+    full_sweep: Path, variant_matrix: Path, tmp_path: Path
 ) -> None:
     out = tmp_path / "published"
     readme_path = tmp_path / "README.md"
     readme_path.write_text(f"{publish.BEGIN_MARKER}\nTBD\n{publish.END_MARKER}\n")
 
-    assert publish.main(["publish", str(full_sweep), str(out)]) == 0
+    assert (
+        publish.main(["publish", str(full_sweep), str(out), "--matrix", str(variant_matrix)]) == 0
+    )
     published_report = (out / "report.md").read_bytes()
     printed = CliRunner().invoke(app, ["report", str(out), "--resume-line"])
     assert publish.main(["readme", str(out), str(readme_path)]) == 0
