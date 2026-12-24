@@ -2,11 +2,15 @@
 
 A gates file (``configs/gates/phase1.yaml``) lists gates; each gate is either a
 list of checks against ``summary.csv`` or a ``bypass`` block read from
-``bypass.json``. Checks select rows by condition and/or profile,
+``bypass.json``. Sweeps with two radios also have ``summary_phase2.csv``; its
+columns are used like those of ``summary.csv``. Checks select rows by condition and/or profile,
 aggregate a column over reps (median) or apply the comparison to every selected
 row, and optionally compare against another profile. NaN anywhere in the data a
 check uses fails that check; gates print one line each and the run exits 0 only
 when every gate passes.
+
+A check with ``rows: <n>`` fails when it selects another number of rows, for
+sweeps in which a missing cell must not go unnoticed.
 
 Rows of variants (``tuned:key3``) are experiments: a check sees them only when it
 names one as its profile, so trying a setting can neither pass nor fail a gate.
@@ -30,7 +34,10 @@ from typing import Any
 import pandas as pd
 import yaml
 
+from rover_link_harness.failover import FAILOVER_FILE
+
 SUMMARY_FILE = "summary.csv"
+CELL = ["condition_id", "profile", "rep"]
 BYPASS_FILE = "bypass.json"
 
 # Below this delivery ratio a cell's latency is undefined and the analysis
@@ -151,6 +158,11 @@ def evaluate_check(check: dict, rows: list[dict], agg: str) -> tuple[bool, str]:
 
     if not subject:
         return False, f"{label}: no rows in {SUMMARY_FILE}"
+    if column not in subject[0]:
+        return False, f"{column} is in neither {SUMMARY_FILE} nor {FAILOVER_FILE}"
+    rows_wanted = check.get("rows")
+    if rows_wanted is not None and len(subject) != rows_wanted:
+        return False, f"{label}: {len(subject)} rows, expected {rows_wanted}"
 
     other_profile = check.get("other_profile")
     if other_profile is not None:
@@ -217,13 +229,25 @@ def evaluate_bypass(gate: dict, directory: Path) -> tuple[bool, str]:
     )
 
 
+def read_rows(directory: Path) -> list[dict]:
+    """The cells of ``summary.csv``, with their columns of ``summary_phase2.csv``.
+
+    A cell that is missing there gets NaN, which fails every check.
+    """
+    table = pd.read_csv(directory / SUMMARY_FILE)
+    extra = directory / FAILOVER_FILE
+    if extra.exists():
+        table = table.merge(pd.read_csv(extra), on=CELL, how="left", validate="one_to_one")
+    return table.to_dict("records")
+
+
 def evaluate(gates_path: Path, directory: Path) -> tuple[int, list[str]]:
     """Evaluate every gate and return the exit code and the output lines."""
     summary_path = directory / SUMMARY_FILE
     if not summary_path.exists():
         raise ValueError(f"{summary_path} not found")
     config = yaml.safe_load(gates_path.read_text())
-    rows = pd.read_csv(summary_path).to_dict("records")
+    rows = read_rows(directory)
     agg = config.get("agg", "median")
 
     lines: list[str] = []

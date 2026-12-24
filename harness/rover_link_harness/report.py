@@ -113,6 +113,16 @@ def render_report(rows: list[dict[str, Any]], meta: dict[str, Any] | None = None
             f"Runs: {meta['run_count']}; conditions: {meta['condition_count']}; "
             f"repetitions per profile and condition: {meta['reps']}.",
         ]
+    restarts = (meta or {}).get("router_restarts")
+    if restarts is not None:
+        where = ", ".join(f"{cell} ({count})" for cell, count in sorted(restarts.items()))
+        total = f"{sum(restarts.values())}, in {where}" if restarts else "none"
+        lines += [
+            "",
+            f"Router restarts: {total}. The tuned profiles start a router again when it has "
+            "lost track of the other side, which stops all traffic for a second or two. "
+            "The baseline has nothing like it.",
+        ]
     lines += [
         "",
         SEEDING_NOTE,
