@@ -40,6 +40,10 @@ Create every shared file and freeze every contract before parallel work starts, 
 - The tuned profile's Zenoh files are still stock copies; Epic 06 tunes them.
 - Probe result on the development machine (Apple M5, Docker Desktop, kernel 6.12.76-linuxkit): **netem available**. A 100 ms egress delay raised ping RTT from about 0.5 ms to about 104 ms; Gilbert–Elliott loss and normal-distribution jitter were accepted.
 
+## Note, 24 December 2026
+
+The image now pins rmw_zenoh 0.2.13 (Zenoh 1.10.1). Until then the version was not pinned, so new images had already moved on from the 0.2.11 named above while the baseline profile still held the stock files of 0.2.11. The October measurements were made with 0.2.11.
+
 ## Later note (24 December 2026): where CI runs
 
 The self-hosted macOS runners are gone. `host-tests`, `ros-build-test` and `integration-smoke` now run on GitHub's `ubuntu-24.04-arm` machines for every pull request that is ready for review, for every push to `main`, and by hand. Three machines share the integration tests, dealt out by `.github/integration-tests.sh`. The tests that need the image with Nav2 run once a week in `regression.yml`. They run side by side, and a fourth job, `required`, passes only when all three did. `runs/` is kept in the repository because Docker on Linux creates a missing mount source as root, and the harness could then not write into it.
