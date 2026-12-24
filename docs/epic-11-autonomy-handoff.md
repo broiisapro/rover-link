@@ -36,8 +36,8 @@ Yes. Measured with a throwaway bridge node that let Nav2 drive the exact kinemat
 
 Both goals were reached: about 32 m away, in 32 and 33 s, ending 0.41 and 0.47 m from the goal with a goal tolerance of 0.5 m. Nav2 was active about 3 s after launch.
 
-These are single runs of 15 to 20 s on a development machine that other work was using (load average 6 to 8 on 10 cores). They show that Nav2 fits with a lot of room, not what it costs exactly. The 0.09 cores of the script that sent the goal are included.
+Each CPU figure is one window of 15 or 20 s, the driving ones taken while the rover was under way. All of it ran once, on a development machine that other work was using (load average 6 to 8 on 10 cores). They show that Nav2 fits with a lot of room, not what it costs exactly. The 0.09 cores of the script that sent the goal are included. The bridge, the settings and the raw output were throwaway and are not in the repository.
 
 What ran: `controller_server` (Regulated Pure Pursuit, 10 Hz, 1 m/s), `planner_server` (NavFn), `behavior_server`, `bt_navigator` and one lifecycle manager. The world is empty, so there was no map server and no laser scan. The global costmap was a fixed 400 m square with 0.5 m cells in the `odom` frame, the local one a rolling 6 m square; both had only the inflation layer. A heavier controller, a map or a sensor would cost more and has not been measured.
 
-The image with Nav2 is about twice the size of the main one, which is why it is separate (`make image-nav`).
+The image with Nav2 is about twice the size of the main one (6.4 GB against 3.2 GB as Docker lists them), which is why it is separate (`make image-nav`).
