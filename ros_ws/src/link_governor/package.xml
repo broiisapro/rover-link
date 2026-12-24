@@ -7,6 +7,7 @@
   <maintainer email="moksh.siruvani@gmail.com">Moksh Siruvani</maintainer>
   <license>Apache-2.0</license>
 
+  <exec_depend>rcl_interfaces</exec_depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>rover_link_common</exec_depend>
   <exec_depend>rover_link_msgs</exec_depend>
