@@ -8,6 +8,7 @@ import re
 import shutil
 from pathlib import Path
 
+import yaml
 from rover_link_harness import render_zenoh
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -58,6 +59,12 @@ def test_publication_entries_cover_classes_and_overrides():
     assert entries["*/rl/video/frames/**"] == {
         "congestion_control": "drop",
         "priority": "data_low",
+    }
+    # The resume order keeps the priority of its class.
+    assert entries["*/rl/autonomy/resume/**"] == {
+        "congestion_control": "block",
+        "priority": "real_time",
+        "express": True,
     }
     # Thumbnails go ahead of full video and behind telemetry.
     assert entries["*/rl/video/thumb_stream/**"] == {
@@ -180,3 +187,15 @@ def test_rendered_block_is_valid_json():
     parsed = json.loads(quoted)
     # One entry per class and one per overridden topic.
     assert len(parsed["publication"]) == len(qos["classes"]) + len(qos["overrides"])
+
+
+def test_tuned_base_router_connects_tcp_before_udp():
+    """Only a router with exit_on_failure waits for one link before the next."""
+    router = (REPO_ROOT / "configs/profiles/tuned/zenoh_router.json5").read_text(encoding="utf-8")
+    connect = router[router.index("\n  connect: {") : router.index("\n  listen: {")]
+    assert re.search(r"^\s+exit_on_failure: \{ router: true,", connect, re.MULTILINE)
+    assert re.search(r"^\s+timeout_ms: \{ router: -1,", connect, re.MULTILINE)
+
+    endpoints = (REPO_ROOT / "configs/profiles/tuned/endpoints.yaml").read_text(encoding="utf-8")
+    links = yaml.safe_load(endpoints)["base_router_connect"]
+    assert [link.split("/")[0] for link in links] == ["tcp", "udp"]
