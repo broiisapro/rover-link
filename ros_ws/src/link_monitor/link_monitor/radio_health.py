@@ -12,6 +12,7 @@ radio starts as down, because nothing has been heard over it yet.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import asdict, dataclass
 
 from link_monitor.window import LinkWindow
@@ -62,6 +63,8 @@ class RadioProbe:
         self._last_reply_ns = 0
         self._last_answered = 0
         self._in_a_row = 0
+        # The node counts received bytes on another thread than everything else.
+        self._lock = threading.Lock()
 
     def next_probe(self, now_ns: int) -> tuple[int, int]:
         """Allocate the next probe and register its send time."""
@@ -81,17 +84,20 @@ class RadioProbe:
 
     def add_rx_bytes(self, nbytes: int, now_ns: int) -> None:
         """Count bytes this side received over the radio."""
-        self.window.add_rx_bytes(nbytes, int(now_ns))
+        with self._lock:
+            self.window.add_rx_bytes(nbytes, int(now_ns))
 
     def health(self, now_ns: int) -> RadioHealthSample:
         """The verdict at ``now_ns``; call it regularly, it also notices silence."""
         now = int(now_ns)
-        if now - self._last_reply_ns > self.outage_ns:
+        # A wall clock that was set back must not keep a dead radio up.
+        if abs(now - self._last_reply_ns) > self.outage_ns:
             self.up = False
             self._in_a_row = 0
         elif self._in_a_row >= REPLIES_TO_RECOVER:
             self.up = True
-        stats = self.window.stats(now)
+        with self._lock:
+            stats = self.window.stats(now)
         return RadioHealthSample(
             t_ns=now,
             radio=self.radio,
