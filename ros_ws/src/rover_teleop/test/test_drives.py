@@ -16,7 +16,7 @@ from rover_teleop.profile import (
     loop_duration,
 )
 
-NAMED = ("out_and_back_600m", "ridge_occlusion", "crater_descent")
+NAMED = ("out_and_back_600m", "ridge_occlusion", "crater_descent", "out_of_range")
 SEEDS = (0, 1, 7, 42, 1234)
 SECOND = 1_000_000_000
 
@@ -77,7 +77,7 @@ def test_default_drive_is_unchanged() -> None:
     assert command_at(expanded, loop_duration(expanded) + 1.0) == expanded[0]
 
 
-def test_committed_drives_are_the_three_named_ones() -> None:
+def test_committed_drives_are_the_named_ones() -> None:
     assert drive_names() == NAMED
 
 

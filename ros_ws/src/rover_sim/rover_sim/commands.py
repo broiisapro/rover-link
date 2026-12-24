@@ -33,6 +33,8 @@ class CommandFilter:
     #: How long after its sending a command drives; 0 means without limit.
     timeout_ns: int = DEFAULT_TIMEOUT_NS
     since_ns: int = 0
+    #: Commands sent earlier are refused: they are from before control was given back.
+    not_before_ns: int = 0
     linear_x: float = 0.0
     angular_z: float = 0.0
     last_seq: int = -1
@@ -53,7 +55,7 @@ class CommandFilter:
         A command is stale when ``now_ns - t_sent_ns`` exceeds the threshold,
         so a command exactly at the threshold is still accepted.
         """
-        if now_ns - t_sent_ns > self.threshold_ns:
+        if now_ns - t_sent_ns > self.threshold_ns or t_sent_ns < self.not_before_ns:
             self.discarded += 1
             return False
         if t_sent_ns - now_ns > MAX_AHEAD_NS:

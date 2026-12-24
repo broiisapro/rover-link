@@ -156,8 +156,10 @@ def main() -> None:
         def on_mode(message: LinkMode) -> None:
             before = drive.mode
             if drive.on_mode(events.now_ns(), message.mode):
-                # The last command from before the outage must not come back.
-                state["filter"] = CommandFilter(timeout_ns=cmd_timeout_ns)
+                # Nothing sent before control was given back may drive the rover.
+                state["filter"] = CommandFilter(
+                    timeout_ns=cmd_timeout_ns, not_before_ns=events.now_ns()
+                )
             if drive.mode != before:
                 node.get_logger().info(f"mode: {before} -> {drive.mode}")
 

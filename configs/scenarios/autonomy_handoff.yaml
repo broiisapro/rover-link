@@ -1,0 +1,19 @@
+# The rover drives out of range, loses the link and has to get itself back.
+#
+# Its simulated signal is good enough for breadcrumbs up to about 50 m from the
+# base. The link dies at 80 m, so there are normally 20 to 30 m to drive back.
+kind: scenario
+name: autonomy_handoff
+profile: tuned
+# The image with Nav2, which also starts the mode manager.
+compose: [docker/compose.nav.yaml]
+# By its name in configs/teleop_profile.yaml.
+drive: {teleop_profile: out_of_range}
+# Both directions lose every packet once the rover is farther out than this.
+blackout: {when: distance_from_base_m_gt, value: 80.0}
+# From the start of the blackout until the rover stands within tolerance_m of its
+# last breadcrumb. The link stays dead until then.
+deadline_s: 60
+tolerance_m: 1.0
+# How long the link has to work again before the operator may take over.
+resume_after_healthy_s: 2
