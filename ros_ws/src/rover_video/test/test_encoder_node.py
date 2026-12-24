@@ -187,6 +187,7 @@ def test_rejected_force_key_unit_event_is_not_logged() -> None:
 def test_keyframe_interval_defaults_per_profile() -> None:
     assert key_int_max_for("baseline", 0) == 15
     assert key_int_max_for("tuned", 0) == 10
+    assert key_int_max_for("tuned-dual", 0) == 10
     assert key_int_max_for("unknown", 0) == 15
 
 
@@ -258,6 +259,7 @@ def test_duplication_rejects_invalid_settings() -> None:
 
 def test_duplication_limit_is_tuned_only() -> None:
     assert duplicate_limit_for("tuned", 400) == 400
+    assert duplicate_limit_for("tuned-dual", 400) == 400
     assert duplicate_limit_for("baseline", 400) == 0
     assert duplicate_limit_for("baseline", 0) == 0
     assert duplicate_limit_for("tuned", 0) == 0

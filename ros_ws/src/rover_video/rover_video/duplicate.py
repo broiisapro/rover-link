@@ -18,15 +18,19 @@ DUPLICATE_SPACING_S = 1.0 / 30.0
 MAX_PENDING_DUPLICATES = 30
 
 
+# The one with two radios is tuned in every other respect too.
+TUNED_PROFILES = ("tuned", "tuned-dual")
+
+
 def duplicate_limit_for(profile: str, requested: int) -> int:
-    """The effective duplication threshold: tuned only, 0 disables.
+    """The effective duplication threshold: tuned profiles only, 0 disables.
 
     The baseline profile never duplicates, even when the shared parameter file
     carries a limit for the tuned profile.
     """
     if int(requested) < 0:
         raise ValueError("duplicate_max_kbps must not be negative")
-    if profile != "tuned":
+    if profile not in TUNED_PROFILES:
         return 0
     return int(requested)
 

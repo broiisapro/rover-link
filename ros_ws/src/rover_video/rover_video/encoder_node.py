@@ -63,7 +63,7 @@ from rover_link_msgs.msg import (
     VideoShard,
 )
 
-from rover_video.duplicate import FrameDuplicator, duplicate_limit_for
+from rover_video.duplicate import TUNED_PROFILES, FrameDuplicator, duplicate_limit_for
 from rover_video.keyframe import ForceKeyframeLimiter
 from rover_video.low_rate import LowRateInterval, SmallPicture
 from rover_video.pipeline import KEY_INT_MAX, AccessUnit, EncoderPipeline
@@ -82,7 +82,7 @@ LINK_QUALITY_TOPIC = "/rl/link/quality/rover"
 # at 15 fps, every access unit in between needs the keyframe as reference);
 # the tuned profile shortens it so a lost frame is concealed for less time
 # even when a keyframe request is itself lost on the lossy link.
-PROFILE_KEY_INT_MAX = {"baseline": 15, "tuned": 10}
+PROFILE_KEY_INT_MAX = {"baseline": 15} | dict.fromkeys(TUNED_PROFILES, 10)
 
 # 60 Hz drain keeps publish latency low without busy-waiting; the encoder
 # produces at 15 fps, so each tick normally finds 0 or 1 access units.
