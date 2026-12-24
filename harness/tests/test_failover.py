@@ -257,6 +257,18 @@ def test_a_cell_without_an_outage_of_the_video_radio(cell, events):
     assert row.video_radio24_pct > 99
 
 
+def test_router_restarts_of_both_sides_are_counted(cell):
+    folder = cell.write()
+    assert summarize_failover(folder).router_restarts == 0
+    for side, names in (
+        ("rover", ["session_lost", "router_restarted"]),
+        ("base", ["router_restarted", "session_restored", "router_restarted"]),
+    ):
+        lines = [json.dumps({"event": name, "t_ns": 1}) + "\n" for name in names]
+        (folder / side / "zenoh_events.jsonl").write_text("".join(lines))
+    assert summarize_failover(folder).router_restarts == 3
+
+
 def test_stalls_are_about_full_video_only(cell):
     """Both streams count their frames from 0: one must not hide the other."""
     row = summarize_cell(cell.write())

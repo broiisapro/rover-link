@@ -21,6 +21,8 @@ two tables share ``condition_id``, ``profile`` and ``rep``.
   all video used ``radio24``. NaN when the video hardly changed, when that number is
   less certain than ``MAX_ERROR``, or when ``radio900`` was full at any time: then
   it sends the same however much video there is.
+- ``router_restarts``: how often a router had to be restarted in the cell, on both
+  sides together. The times above then include the restart.
 
 NaN fails every gate.
 """
@@ -101,6 +103,7 @@ class FailoverRow(BaseModel):
     teleop_p95_ratio: float
     teleop_delivery_outage: float
     video_radio24_pct: float
+    router_restarts: int
 
 
 FAILOVER_COLUMNS: tuple[str, ...] = tuple(FailoverRow.model_fields)
@@ -166,6 +169,11 @@ def summarize_failover(cell_dir: Path) -> FailoverRow:
         "profile": profile_label(condition.profile, condition.variant),
         "rep": condition.rep,
         "video_radio24_pct": _video_share_pct(condition, cell_dir, healthy_until_ns),
+        "router_restarts": sum(
+            event["event"] == "router_restarted"
+            for side in ("rover", "base")
+            for event in _read_jsonl(cell_dir / side / "zenoh_events.jsonl")
+        ),
     }
     row |= dict.fromkeys((name for name in FAILOVER_COLUMNS if name not in row), NAN)
 
