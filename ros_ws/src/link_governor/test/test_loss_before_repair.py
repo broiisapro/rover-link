@@ -55,6 +55,17 @@ def test_no_climb_while_repair_hides_ten_percent_loss():
     assert max(d.capacity_kbps for d in decisions) <= start.capacity_kbps
 
 
+def test_repaired_loss_above_five_percent_ends_at_the_minimum_bitrate():
+    """The plain rule cannot tell steady loss from a queue, repaired or not.
+    ``loss_aware`` can, so there the same link keeps its bitrate."""
+    plain = _repaired(GovernorCore(load_budget("tuned")), range(60), lambda _: 10.0)
+    aware = _repaired(
+        GovernorCore(load_budget("tuned"), settings=LOSS_AWARE), range(60), lambda _: 10.0
+    )
+    assert plain[-1].bitrate_kbps == 150
+    assert aware[-1].bitrate_kbps >= 2000
+
+
 def test_the_bitrate_is_cut_even_with_budget_to_spare():
     abr = AbrController(initial_kbps=1000)
     link = SimpleNamespace(rtt_p50_ms=100.0)

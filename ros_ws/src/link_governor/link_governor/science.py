@@ -57,7 +57,12 @@ MAX_AGE_S = 2.0
 IDLE_MIN_S = 3.0
 DRAINING_KBPS = 50.0
 # A sample reaches the governor within milliseconds unless the router is full.
+# One late sample can be a busy computer; behind a full router the next is late too.
 BLOCKED_S = 1.0
+BLOCKED_SAMPLES = 2
+# After a late sample the next one may take long: at 5 kbit/s one needs 52 s.
+# When none has come for this long, the source has stopped.
+GIVE_UP_S = 60.0
 
 
 @dataclass(frozen=True)
@@ -81,7 +86,7 @@ class ScienceFloor:
         self._sent: deque[tuple[float, float]] = deque()
         self._sample_kbit = 0.0
         self._last_sent_s: float | None = None
-        self._rover_wait_s = 0.0
+        self._late_in_a_row = 0
         self._arrivals: tuple[float, float] | None = None
         self._video: deque[float] = deque(maxlen=VIDEO_READINGS)
         self._delivered: deque[float] = deque(maxlen=AVERAGE_READINGS)
@@ -92,7 +97,7 @@ class ScienceFloor:
 
     def note_sample(self, nbytes: int, sent_s: float, now_s: float) -> None:
         """A sample the science node sent at ``sent_s`` got here at ``now_s``."""
-        self._rover_wait_s = max(0.0, now_s - sent_s)
+        self._late_in_a_row = self._late_in_a_row + 1 if now_s - sent_s > BLOCKED_S else 0
         self._sample_kbit = nbytes * 8.0 / 1000.0
         self._sent.append((now_s, self._sample_kbit))
         self._last_sent_s = now_s
@@ -115,6 +120,10 @@ class ScienceFloor:
         self._last_update_s = now_s
         while self._sent and self._sent[0][0] <= now_s - LINK_WINDOW_S:
             self._sent.popleft()
+        if self._late_in_a_row and now_s - self._last_sent_s > GIVE_UP_S:
+            self._late_in_a_row = 0
+            self._queue_kbit = 0.0
+            self._draining = False
 
         delivered = self._delivered_kbps(float(video_rx_kbps), now_s, report_age_s)
         if delivered is not None:
@@ -125,7 +134,7 @@ class ScienceFloor:
         # A gate set to a low rate lets samples through rarely. That is waiting.
         period_s = self._sample_kbit / rate_kbps if rate_kbps > 0.0 else math.inf
         # Behind a full router the next one comes even later.
-        wait_s = 2.0 * self._rover_wait_s if self._blocked else 0.0
+        wait_s = GIVE_UP_S if self._late_in_a_row else 0.0
         recent = now_s - self._last_sent_s <= max(IDLE_MIN_S, 2.0 * period_s + 1.0, wait_s)
         arriving = delivered is not None and delivered > DRAINING_KBPS
         self._waiting = recent or self._draining or (self._waiting and arriving)
@@ -133,7 +142,7 @@ class ScienceFloor:
 
     @property
     def _blocked(self) -> bool:
-        return self._rover_wait_s > BLOCKED_S
+        return self._late_in_a_row >= BLOCKED_SAMPLES
 
     def _delivered_kbps(
         self, video_rx_kbps: float, now_s: float, report_age_s: float
