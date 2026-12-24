@@ -115,6 +115,16 @@ jobs:
             echo "netem: not available, even after \`modprobe sch_netem\`. Only the tests that do not need it ran." >> "$GITHUB_STEP_SUMMARY"
             echo "::warning::netem is not available on this runner; only the integration tests that do not need it run"
           fi
+      - name: smoke gate
+        if: steps.netem.outputs.available == 'true'
+        run: |
+          uv run rover-link bypass-check --out results/ci_smoke/bypass.json
+          for condition in c00_clean_d50 c03_l20_d100_r2000 c04_l5_d100_r800; do
+            uv run rover-link run-condition configs/sweeps/quick.yaml \
+              --condition "$condition" --profile tuned --out results/ci_smoke
+          done
+          uv run rover-link analyze results/ci_smoke
+          uv run rover-link gate results/ci_smoke --gates configs/gates/ci_smoke.yaml
       - name: integration tests
         if: steps.netem.outputs.available == 'true'
         run: make test-integration
@@ -127,16 +137,6 @@ jobs:
             --ignore=tests/integration/test_sweep_smoke.py \
             --ignore=tests/integration/test_link_monitor.py \
             --ignore=tests/integration/test_zenoh_priority.py
-      - name: smoke gate
-        if: steps.netem.outputs.available == 'true'
-        run: |
-          uv run rover-link bypass-check --out results/ci_smoke/bypass.json
-          for condition in c00_clean_d50 c03_l20_d100_r2000 c04_l5_d100_r800; do
-            uv run rover-link run-condition configs/sweeps/quick.yaml \
-              --condition "$condition" --profile tuned --out results/ci_smoke
-          done
-          uv run rover-link analyze results/ci_smoke
-          uv run rover-link gate results/ci_smoke --gates configs/gates/ci_smoke.yaml
 
   required:
     name: required
