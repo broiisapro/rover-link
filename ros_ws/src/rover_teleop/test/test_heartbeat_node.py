@@ -96,12 +96,12 @@ def test_repeat_before_the_first_beat_sends_nothing() -> None:
     assert sent == []
 
 
-@pytest.mark.parametrize(("hz", "period"), [(10.0, 0.1), (20, 0.05), (5.0, 0.2)])
+@pytest.mark.parametrize(("hz", "period"), [(10.0, 0.1), (20, 0.05), (6.25, 0.16)])
 def test_period_from_rate(hz: float, period: float) -> None:
     assert period_s(hz) == pytest.approx(period)
 
 
-@pytest.mark.parametrize("hz", [0, -1.0, 2.0, 4.9, 1000.0, float("nan"), True, "20"])
+@pytest.mark.parametrize("hz", [0, -1.0, 2.0, 5.0, 5.9, 1000.0, float("nan"), True, "20"])
 def test_rates_the_failsafe_cannot_live_with_are_refused(hz: object) -> None:
     with pytest.raises(ValueError, match="heartbeat_hz"):
         period_s(hz)
