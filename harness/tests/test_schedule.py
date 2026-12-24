@@ -131,13 +131,20 @@ def test_schedule_time_alignment(tmp_path):
         interface="eth0",
     )
     clock.stop = player.stop
-    player.run(io.StringIO())
+    log = io.StringIO()
+    player.run(log)
 
     asked = [f"{step.rate_kbit}kbit" for step in steps]
     # The link already has step 0's settings during the warm-up, and keeps the
     # last step's until the player is stopped.
     assert rates[0] == (-5000, asked[0])
-    assert rates[1:] == list(zip(range(0, 5000, 100), asked, strict=True))
+    changes = [n for n in range(1, len(asked)) if asked[n] != asked[n - 1]]
+    assert len(changes) > 40
+    assert set(rates[1:]) >= {(n * 100, asked[n]) for n in changes}
+    assert all(rate == asked[int(at // 100)] for at, rate in rates[1:])
+    lines = [json.loads(line) for line in log.getvalue().splitlines()][:-1]
+    assert [(line["applied_ns"] - t_warm_ns) // ms for line in lines] == list(range(0, 5000, 100))
+    assert [line["requested"]["rate_kbit"] for line in lines] == [s.rate_kbit for s in steps]
     assert clock.now >= t_warm_ns + 60_000 * ms
 
 
