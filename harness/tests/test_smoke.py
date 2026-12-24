@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -128,3 +129,21 @@ def test_skipping_happens_in_steps_so_every_job_reports() -> None:
         assert "needs.changes" not in jobs[name]["if"], f"{name} would be skipped as a whole"
         for step in jobs[name]["steps"]:
             assert "if" in step, f"{name}: {step.get('name', step.get('uses'))} always runs"
+
+
+def test_runners_without_netem_skip_every_test_that_impairs_the_link() -> None:
+    root = CI_WORKFLOW.parents[2]
+    needs_netem = {
+        path.relative_to(root).as_posix()
+        for path in (root / "tests" / "integration").glob("test_*.py")
+        if re.search(r'netem|"apply"|bypass', path.read_text(encoding="utf-8"))
+    }
+    assert "tests/integration/test_session_stability.py" in needs_netem
+
+    (step,) = [
+        step
+        for step in _ci_workflow()["jobs"]["integration-smoke"]["steps"]
+        if step.get("name") == "integration tests that do not need netem"
+    ]
+    skipped = set(re.findall(r"--ignore=(\S+)", step["run"]))
+    assert needs_netem <= skipped, f"would fail there: {sorted(needs_netem - skipped)}"
