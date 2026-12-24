@@ -14,10 +14,10 @@
 # An endpoint cannot also say `rel=`. That needs a ';', and ZENOH_CONFIG_OVERRIDE
 # is split at every ';'.
 base_router_connect:
-  - tcp/rover-radio900:7447?prio=1-4#so_sndbuf=32768
-  - udp/rover-radio900:7447?prio=1-5#so_sndbuf=32768
-  - tcp/rover-radio24:7447?prio=5-7#so_sndbuf=32768
-  - udp/rover-radio24:7447?prio=6-7#so_sndbuf=32768
+  - tcp/rover-radio24:7447?prio=1-4#so_sndbuf=32768
+  - udp/rover-radio24:7447?prio=1-5#so_sndbuf=32768
+  - tcp/rover-radio900:7447?prio=5-7#so_sndbuf=32768
+  - udp/rover-radio900:7447?prio=6-7#so_sndbuf=32768
 
 rover_router_listen:
   - tcp/[::]:7447#so_sndbuf=32768
