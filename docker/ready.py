@@ -23,7 +23,14 @@ from rover_link_common.paths import config_dir
 from rover_link_common.qos import profile_for
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-UDP_LINK = re.compile(r"New transport link (?:opened|accepted) .*\bsrc: udp/")
+# How the router logs, at debug level, that a link opens and that it ends.
+LINK_UP = re.compile(
+    r"New transport link (?:opened from (?P<self1>\w+) to (?P<peer1>\w+)"
+    r"|accepted from (?P<peer2>\w+) to (?P<self2>\w+))"
+    r":.*?\bsrc: (?P<src>\w+/\S+), dst: (?P<dst>\w+/\S+),"
+)
+LINK_LOST = re.compile(r"[RT]X task failed: (?P<src>udp/\S+) => (?P<dst>udp/.+?:\d+):")
+SESSION_LOST = re.compile(r"\[(?P<self>\w+)\] Closing transport with peer: (?P<peer>\w+)")
 
 
 def udp_links_wanted(profile: str) -> int:
@@ -34,12 +41,30 @@ def udp_links_wanted(profile: str) -> int:
 
 
 def udp_links_up(router_log: Path) -> int:
-    """How many UDP links this side's router has logged since it started."""
+    """How many addresses of the other side this router now has a UDP link to.
+
+    Each radio has its own address, so one radio's link counts once even if it
+    was opened twice. A router that was started again has a new ID, and the links
+    of the old one are gone.
+    """
     try:
         text = router_log.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return 0
-    return sum(bool(UDP_LINK.search(line)) for line in ANSI.sub("", text).splitlines())
+    newest = None
+    links: dict[tuple[str, str], tuple[str, str]] = {}
+    for line in ANSI.sub("", text).splitlines():
+        if match := LINK_UP.search(line):
+            newest = match["self1"] or match["self2"]
+            peer = match["peer1"] or match["peer2"]
+            links[match["src"], match["dst"]] = (newest, peer)
+        elif match := LINK_LOST.search(line):
+            links.pop((match["src"], match["dst"]), None)
+        elif match := SESSION_LOST.search(line):
+            gone = (match["self"], match["peer"])
+            links = {link: ends for link, ends in links.items() if ends != gone}
+    alive = [dst for (_, dst), (own, _) in links.items() if own == newest]
+    return len({dst.rpartition(":")[0] for dst in alive if dst.startswith("udp/")})
 
 
 def main(argv: list[str] | None = None) -> int:
