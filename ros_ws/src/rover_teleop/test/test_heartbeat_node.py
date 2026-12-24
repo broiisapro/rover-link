@@ -1,4 +1,4 @@
-"""Heartbeat node: e-stop latch and republish helpers (FR-1.7)."""
+"""Heartbeat node: e-stop latch and republish helpers."""
 
 from __future__ import annotations
 

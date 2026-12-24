@@ -27,6 +27,7 @@ setup(
             "heartbeat_node = rover_teleop.heartbeat_node:main",
             "teleop_receiver_node = rover_teleop.teleop_receiver_node:main",
             "base_logger_node = rover_teleop.base_logger_node:main",
+            "resume_node = rover_teleop.resume_node:main",
         ],
     },
 )
