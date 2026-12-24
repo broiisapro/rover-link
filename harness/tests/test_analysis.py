@@ -1,6 +1,7 @@
 import json
 import math
 import shutil
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -11,6 +12,9 @@ from rover_link_harness.metrics import summarize_cell
 from rover_link_harness.schemas import SUMMARY_COLUMNS
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
+sys.path.insert(0, str(FIXTURES / "realism"))
+from make_cells import steps_from, write_cell  # noqa: E402
+
 CELL_KNOWN = FIXTURES / "cell_known"
 
 QUEUE = {"kind": "tbf", "options": {"rate": 250000, "burst": 1600, "lat": 96552}}
@@ -335,3 +339,19 @@ def test_main_prints_completion(tmp_path: Path, capsys: pytest.CaptureFixture) -
     assert code == 0
     assert out.startswith("ANALYZE COMPLETE: 1 cells")
     assert "summary.csv" in out
+
+
+def test_analyze_writes_the_realism_tables_only_for_traces(tmp_path: Path) -> None:
+    """The gates and the report of phase 4 start from these files."""
+    fixed, traces = tmp_path / "fixed", tmp_path / "traces"
+    make_cell(fixed, condition_id="c01_l5_d100", profile="tuned", load_avg=2.0)
+    for profile in ("baseline", "tuned"):
+        steps = steps_from([(10, 0, 2000)])
+        write_cell(traces, "t", steps, latency_ms=lambda step: 110.0, profile=profile)
+
+    assert analysis.main(directory=str(fixed)) == 0
+    assert analysis.main(directory=str(traces)) == 0
+
+    assert not list(fixed.glob("*_realism.csv"))
+    assert list(pd.read_csv(traces / "summary_realism.csv")["profile"]) == ["baseline", "tuned"]
+    assert (traces / "windows_realism.csv").is_file()
