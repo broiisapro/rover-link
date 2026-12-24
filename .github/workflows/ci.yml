@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: make image
-      - run: ./start_loop.sh ${{ matrix.order }} 24
+      - run: ./start_loop.sh ${{ matrix.order }} 45
       - uses: actions/upload-artifact@v4
         if: always()
         with:

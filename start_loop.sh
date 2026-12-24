@@ -15,8 +15,10 @@ for i in $(seq 1 "$cycles"); do
   esac
   ok=1; t0=$(date +%s)
   for side in rover base; do
+    # As the tests do: a session made before the local router listens never connects.
+    for _ in $(seq 1 150); do dc exec -T "$side" ss -tln 2>/dev/null | grep -q ':7447' && break; sleep 0.2; done
     out=$(dc exec -T "$side" /opt/rl/ready.sh --timeout 30 2>&1); rc=$?
-    [ $rc = 0 ] || { ok=0; echo "  $side: $(grep 'NOT READY' <<<"$out")"; }
+    [ $rc = 0 ] || { ok=0; echo "  $side: $(tail -n 1 <<<"$out")"; }
   done
   echo "$order $i $profile $([ $ok = 1 ] && echo READY || echo FAILED) $(( $(date +%s) - t0 ))s load $(cut -d' ' -f1 /proc/loadavg)"
   if [ $ok = 0 ]; then
