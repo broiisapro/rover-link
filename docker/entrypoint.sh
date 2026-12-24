@@ -44,6 +44,9 @@ fi
 mkdir -p "$run_dir/$side"
 router_log="$run_dir/$side/zenohd.log"
 events_file="$run_dir/$side/zenoh_events.jsonl"
+restart_flag="$(mktemp -u)"
+router_links="$(mktemp)"
+live_config="$(mktemp --suffix=.json5)"
 
 # Router overrides: the endpoints from endpoints.yaml plus scouting disabled.
 # The rover router connects to nothing; the base router connects to the rover.
@@ -61,22 +64,94 @@ parts = [
     "scouting/gossip/enabled=false",
     f"listen/endpoints={json.dumps(list(data[f'{side}_router_listen']))}",
 ]
-if side == "base":
-    parts.append(f"connect/endpoints={json.dumps(list(data['base_router_connect']))}")
+connect = list(data["base_router_connect"])
+# The override is split at every ';', so router_links writes such a list.
+if side == "base" and not any(";" in endpoint for endpoint in connect):
+    parts.append(f"connect/endpoints={json.dumps(connect)}")
 print(";".join(parts))
 PY
 )"
 
+# Several links to one router need two things that a fixed list cannot give.
+#
+# Zenoh reopens a lost link only if the link's own address is, letter for
+# letter, in its list: numbers instead of names, `rel=` spelled out, no '#'.
+# Otherwise a radio that comes back is never used again.
+#
+# It also opens the links one after the other and waits for each, so a radio
+# that is down would block the ones behind it. The radios that answer come
+# first. Opening them all at once is no way out: the first routing messages can
+# then be lost over UDP, and nothing gets through at all.
+cat >"$router_links" <<'PY'
+import json
+import re
+import socket
+import sys
+import time
+
+import yaml
+
+config, endpoints, side, out, wait_s = sys.argv[1:6]
+with open(endpoints, encoding="utf-8") as handle:
+    links = list(yaml.safe_load(handle)["base_router_connect"])
+with open(config, encoding="utf-8") as handle:
+    text = handle.read()
+
+if side == "base" and any(";" in link for link in links):
+    parts = [re.fullmatch(r"(\w+)/([^:/]+):(\d+)(\?[^#]*)", link).groups() for link in links]
+    hosts = {(host, int(port)): None for _, host, port, _ in parts}
+    answered = []
+    deadline = time.monotonic() + float(wait_s)
+    while not answered and time.monotonic() < deadline:
+        for host, port in hosts:
+            try:
+                hosts[host, port] = socket.gethostbyname(host)
+                socket.create_connection((hosts[host, port], port), timeout=1).close()
+                answered.append((host, port))
+            except OSError:
+                pass
+        time.sleep(0.2)
+    for host, port in hosts:
+        if (host, port) not in answered:
+            print(f"entrypoint: {host} does not answer; its links come last", flush=True)
+    parts.sort(key=lambda part: (part[1], int(part[2])) not in answered)
+    # Without an address the name has to do. The link then opens later, but is
+    # not reopened once it is lost.
+    links = [
+        f"{protocol}/{hosts[host, int(port)] or host}:{port}{options}"
+        for protocol, host, port, options in parts
+    ]
+    empty = re.compile(r'^    endpoints: \[\n\s*// "<proto>/<address>"\n    \],', re.MULTILINE)
+    text, count = empty.subn(lambda _: f"    endpoints: {json.dumps(links)},", text)
+    if count != 1:
+        sys.exit(f"entrypoint: no place for the connect endpoints in {config}")
+with open(out, "w", encoding="utf-8") as handle:
+    handle.write(text)
+PY
+
 # The router runs in its own session so signals reach the whole ros2-run
 # process group. RUST_LOG at zenoh_transport=debug is what makes the router
-# log the transport open/close lines the scraper below matches.
+# log the transport open/close lines the scraper below matches. When the router
+# exits it is started again only if the scraper asked for that.
+: >"$router_log"
 RUST_LOG="${RUST_LOG:-zenoh_transport=debug,zenoh=info}" \
-ZENOH_ROUTER_CONFIG_URI="$router_config" \
+ZENOH_ROUTER_CONFIG_URI="$live_config" \
 ZENOH_CONFIG_OVERRIDE="$router_override" \
-setsid ros2 run rmw_zenoh_cpp rmw_zenohd >"$router_log" 2>&1 &
+setsid bash -c '
+  while true; do
+    rm -f "$1"
+    python3 "$2" "$3" "$4" "$5" "$ZENOH_ROUTER_CONFIG_URI" 5 || exit
+    code=0
+    ros2 run rmw_zenoh_cpp rmw_zenohd || code=$?
+    if [ ! -e "$1" ]; then
+      echo "entrypoint: zenoh router exited with code $code" >&3
+      exit "$code"
+    fi
+  done
+' router "$restart_flag" "$router_links" "$router_config" "$endpoints_config" "$side" 3>&1 >>"$router_log" 2>&1 &
 router_pid=$!
 
-for _ in $(seq 1 50); do
+for _ in $(seq 1 75); do
   if ss -tln 2>/dev/null | awk '{print $4}' | grep -qE '[:.]7447$'; then
     break
   fi
@@ -87,7 +162,7 @@ for _ in $(seq 1 50); do
   sleep 0.2
 done
 if ! ss -tln 2>/dev/null | awk '{print $4}' | grep -qE '[:.]7447$'; then
-  echo "entrypoint: zenoh router did not listen on 7447 within 10 s; see $router_log" >&2
+  echo "entrypoint: zenoh router did not listen on 7447 within 15 s; see $router_log" >&2
   kill -TERM -- "-$router_pid" 2>/dev/null || true
   exit 1
 fi
@@ -98,13 +173,53 @@ fi
 #   close: "Closing transport with peer: <remote>"
 # Only router-to-router transports are radio-link events; local client
 # sessions are ignored.
-python3 -u - "$router_log" "$events_file" <<'PY' &
+#
+# It also restarts a router that has lost track of the other one. Zenoh 1.10.1
+# can close a dead session a second time after the new one is open, and then
+# drops the live router from its routing. Both links stay up, almost nothing is
+# forwarded, and it does not recover (eclipse-zenoh/zenoh#2864). The router then
+# logs about 90 of the lines below per second. A single burst of 15 was seen on
+# a link that went on working, so a restart takes 50 within 5 seconds.
+#
+# These lines can come from the healthy router: it no longer understands what
+# the other one sends. Restarting either of the two is enough, because a new
+# router has a new ID and both then build up their routing from nothing.
+#
+# baseline stands for the stock settings, so it gets no such help.
+python3 -u - "$router_log" "$events_file" "$restart_flag" "$profile" <<'PY' &
 import json
+import os
 import re
+import signal
 import sys
 import time
+from collections import deque
+from pathlib import Path
 
-log_path, events_path = sys.argv[1], sys.argv[2]
+log_path, events_path, restart_flag, profile = sys.argv[1:5]
+lost_track = re.compile(
+    r"Cannot find link|Could not find corresponding link in routers network"
+    r"|unknown link mapping|unknown routing context id|from unknown router node_id"
+    r"|unknown node mapping|Cannot find local psid for context"
+)
+LINES, WITHIN_S, PAUSE_S = 50, 5.0, 30.0
+recent = deque(maxlen=LINES)
+last_restart = float("-inf")
+
+
+def restart_router(events):
+    print("entrypoint: the router lost track of the other side; restarting it", flush=True)
+    Path(restart_flag).touch()
+    for comm in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            if comm.read_text().strip() == "rmw_zenohd":
+                os.kill(int(comm.parent.name), signal.SIGKILL)
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+    record = {"event": "router_restarted", "t_ns": time.time_ns()}
+    events.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+
 ansi = re.compile(r"\x1b\[[0-9;]*m")
 opened = re.compile(r"New transport opened between \S+ and (\S+) - whatami: (\w+)")
 closed = re.compile(r"Closing transport with peer: (\S+)")
@@ -118,6 +233,15 @@ with open(log_path, encoding="utf-8", errors="replace") as log, \
             time.sleep(0.2)
             continue
         line = ansi.sub("", line)
+        if lost_track.search(line):
+            now = time.monotonic()
+            recent.append(now)
+            enough = len(recent) == LINES and now - recent[0] <= WITHIN_S
+            if profile != "baseline" and enough and now - last_restart > PAUSE_S:
+                last_restart = now
+                recent.clear()
+                restart_router(events)
+            continue
         match = opened.search(line)
         if match:
             zid, kind = match.group(1), match.group(2)
@@ -140,8 +264,27 @@ set -m
 ros2 launch rover_link_bringup "${side}.launch.py" &
 launch_pid=$!
 
+# RL_EXTRA_LAUNCH="<package> <launch file>" starts a second launch file next to
+# this side's own nodes. If the image does not have it, or if it ends early, the
+# side keeps running: driving by hand must not depend on it.
+extra_pid=""
+if [ -n "${RL_EXTRA_LAUNCH:-}" ]; then
+  read -r extra_package extra_file <<<"$RL_EXTRA_LAUNCH"
+  extra_prefix="$(ros2 pkg prefix "$extra_package" 2>/dev/null || true)"
+  if [ -n "$extra_prefix" ] && [ -f "$extra_prefix/share/$extra_package/launch/$extra_file" ]; then
+    echo "entrypoint: also launching $extra_package $extra_file"
+    ros2 launch "$extra_package" "$extra_file" &
+    extra_pid=$!
+  else
+    echo "entrypoint: $extra_package $extra_file is not in this image; continuing without it"
+  fi
+fi
+
 forward_sigint() {
   kill -INT "$launch_pid" 2>/dev/null || true
+  if [ -n "$extra_pid" ]; then
+    kill -INT "$extra_pid" 2>/dev/null || true
+  fi
 }
 trap forward_sigint INT TERM
 
@@ -152,6 +295,12 @@ status=0
 while kill -0 "$launch_pid" 2>/dev/null; do
   wait "$launch_pid" || status=$?
 done
+if [ -n "$extra_pid" ]; then
+  kill -INT "$extra_pid" 2>/dev/null || true
+  while kill -0 "$extra_pid" 2>/dev/null; do
+    wait "$extra_pid" || true
+  done
+fi
 
 kill -TERM "$scraper_pid" 2>/dev/null || true
 kill -TERM -- "-$router_pid" 2>/dev/null || true

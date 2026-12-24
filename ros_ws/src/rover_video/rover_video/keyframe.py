@@ -1,4 +1,4 @@
-"""Receiver-driven keyframe requests (decision K48).
+"""Receiver-driven keyframe requests.
 
 A lost access unit makes every following frame non-displayable until the next
 keyframe (FR-1.11), and the encoder only emits a keyframe every
@@ -13,6 +13,12 @@ next regular keyframe is due, so asking immediately shortens the time to the
 first displayable frame. It also makes the request topic observable from a
 healthy stack, which the readiness contract wants from every topic a side
 subscribes to.
+
+With intra refresh the encoder answers a request with a refresh cycle instead
+of a keyframe. The receiver then asks until a cycle has started and stays quiet
+while no further frame is lost. x264 lets a running cycle finish before it
+starts a requested one, so repeated requests cannot keep a cycle from
+completing, whichever of them the rate limit lets through.
 
 Both halves are pure state machines so the request cadence and the encoder
 rate limit are unit-testable without a ROS graph or a GStreamer pipeline.
@@ -74,7 +80,10 @@ class KeyframeRequester:
         return self._last_seq
 
     def on_frame(self, frame_seq: int, keyframe: bool, t_ns: int) -> KeyframeRequest | None:
-        """Feed one received frame; return a request if one is due."""
+        """Feed one received frame; return a request if one is due.
+
+        ``keyframe`` is also true for the start of a refresh cycle.
+        """
         seq = int(frame_seq)
         if self._last_seq is None:
             # First frame of the stream: ask for a keyframe to anchor it.
