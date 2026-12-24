@@ -24,4 +24,4 @@ jobs:
       - run: uv run rover-link probe
       - name: tests
         run: |
-          uv run pytest tests/integration/test_long_blackout.py -m docker -q -rA -s
+          uv run pytest tests/integration/test_long_blackout.py tests/integration/test_radio_health.py -m docker -q -rA -s
