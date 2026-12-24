@@ -254,6 +254,22 @@ class ConditionJson(BaseModel):
     networks: dict[Radio, ConditionParams] | None = None
     events: list[NetworkEvent] | None = None
 
+    @model_validator(mode="after")
+    def _two_radios_are_described_as_two(self) -> "ConditionJson":
+        if (self.profile == "tuned-dual") != (self.networks is not None):
+            raise ValueError("networks goes with profile 'tuned-dual', and only with it")
+        if self.networks is None:
+            if self.events:
+                raise ValueError("events change one of two radios, so they need networks")
+            return self
+        if set(self.networks) != {"radio900", "radio24"}:
+            raise ValueError("networks must describe radio900 and radio24")
+        for side, radios in self.readback.items():
+            # A radio may be missing: the analysis marks such a cell as not checked.
+            if not isinstance(radios, dict) or not set(radios) <= set(self.networks):
+                raise ValueError(f"readback of {side} must be keyed by radio")
+        return self
+
 
 class ProbeResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
