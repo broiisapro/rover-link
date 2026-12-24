@@ -1,0 +1,103 @@
+"""When the start script restarts a router that lost track of the other side.
+
+Runs the script's own watcher on a made-up router log. There is no router on this
+machine, so the flag file and the event stand for the restart.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+ENTRYPOINT = Path(__file__).resolve().parents[2] / "docker" / "entrypoint.sh"
+LIMITS = "LINES, WITHIN_S, PAUSE_S = 50, 5.0, 30.0"
+ERRORS = [
+    "Cannot find link 0",
+    "Received LinkState from 31431f4e with unknown node mapping 0",
+    "Cannot find local psid for context 0 on link 0",
+    "Received router declaration with unknown routing context id 0",
+]
+
+
+class Watcher:
+    def __init__(self, folder: Path, profile: str) -> None:
+        script = ENTRYPOINT.read_text(encoding="utf-8")
+        (code,) = re.findall(
+            r"python3 -u - \"\$router_log\" [^\n]*<<'PY' &\n(.*?)\nPY\n", script, re.DOTALL
+        )
+        # The same rules on a shorter clock, so that this takes seconds.
+        assert LIMITS in code
+        code = code.replace(LIMITS, "LINES, WITHIN_S, PAUSE_S = 50, 1.0, 3.0")
+        self.log, self.events = folder / "zenohd.log", folder / "events.jsonl"
+        self.log.touch()
+        arguments = [str(self.log), str(self.events), str(folder / "flag"), profile]
+        self.process = subprocess.Popen([sys.executable, "-u", "-c", code, *arguments])
+
+    def write(self, count: int, error: str = ERRORS[0]) -> None:
+        with self.log.open("a", encoding="utf-8") as log:
+            log.writelines(f"ERROR zenoh::net: {error}\n" for _ in range(count))
+
+    def restarts(self) -> int:
+        time.sleep(0.6)  # the watcher looks every 0.2 s
+        lines = self.events.read_text(encoding="utf-8").splitlines()
+        return sum(json.loads(line)["event"] == "router_restarted" for line in lines)
+
+
+@pytest.fixture
+def watch(tmp_path) -> Iterator:
+    running = []
+
+    def start(profile: str = "tuned") -> Watcher:
+        watcher = Watcher(tmp_path, profile)
+        running.append(watcher.process)
+        deadline = time.monotonic() + 10
+        while not watcher.events.exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        return watcher
+
+    yield start
+    for process in running:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.parametrize("error", ERRORS)
+def test_fifty_errors_at_once_restart_the_router(watch, error):
+    watcher = watch()
+    watcher.write(49, error)
+    assert watcher.restarts() == 0
+    watcher.write(1, error)
+    assert watcher.restarts() == 1
+
+
+def test_errors_spread_over_a_longer_time_do_not(watch):
+    watcher = watch()
+    for _ in range(3):
+        watcher.write(20)
+        time.sleep(0.7)
+    assert watcher.restarts() == 0
+
+
+def test_a_second_restart_waits(watch):
+    watcher = watch()
+    watcher.write(60)
+    assert watcher.restarts() == 1
+    watcher.write(60)
+    assert watcher.restarts() == 1
+    time.sleep(3)
+    watcher.write(60)
+    assert watcher.restarts() == 2
+
+
+def test_baseline_gets_no_help(watch):
+    watcher = watch("baseline")
+    watcher.write(200)
+    assert watcher.restarts() == 0
