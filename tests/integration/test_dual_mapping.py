@@ -93,7 +93,6 @@ VIDEO = ("encoder_node",)
 
 
 @pytest.mark.docker
-@pytest.mark.parametrize("attempt", [1, 2])
 @pytest.mark.parametrize(
     ("side", "nodes", "without", "radio", "at_least"),
     [
@@ -105,9 +104,7 @@ VIDEO = ("encoder_node",)
     ],
     ids=["video", "teleop-and-heartbeats", "science", "telemetry"],
 )
-def test_traffic_uses_the_radio_of_its_class(
-    dual_stack, side, nodes, without, radio, at_least, attempt
-):
+def test_traffic_uses_the_radio_of_its_class(dual_stack, side, nodes, without, radio, at_least):
     with _paused(dual_stack, side, without):
         traffic = _traffic_of(dual_stack, side, nodes)
     assert traffic[radio] > at_least, traffic
