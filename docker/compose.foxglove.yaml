@@ -43,6 +43,9 @@ services:
       - port:=8765
       - -p
       - capabilities:=[connectionGraph]
+      # On by default: CPU and memory of this machine, which is not rover data.
+      - -p
+      - sysinfo:=false
       - -p
       - >-
         topic_whitelist:=[
