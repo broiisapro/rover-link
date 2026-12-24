@@ -77,11 +77,11 @@ class GovernorCore:
     ) -> None:
         self.cfg = cfg
         # The bitrate starts from the same conservative value as the capacity
-        # estimate (K51). When a profile ships a capacity section, its
+        # estimate. When a profile ships a capacity section, its
         # ``initial_kbps`` is the single configured start for both: a bitrate
         # that opened above the estimate would fill the queue before the
-        # first receiver report arrives, which is the burst the decision
-        # removes. Without a capacity section the historical 2000 default is
+        # first receiver report arrives, which is the burst this start
+        # avoids. Without a capacity section the historical 2000 default is
         # kept, so baseline and the pure unit tests are unchanged.
         start_kbps = (
             int(round(capacity_cfg.initial_kbps)) if capacity_cfg is not None else int(initial_kbps)

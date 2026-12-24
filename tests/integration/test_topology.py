@@ -206,7 +206,7 @@ class ProfileStack:
                 result = self.exec(side, "/opt/rl/ready.sh", timeout=120.0)
                 # Zenoh 1.8 sometimes raises while closing the probe session
                 # after printing READY; the topics are ready, so accept that.
-                if result.returncode == 0 or result.stdout.startswith("READY:"):
+                if result.returncode == 0 or re.search(r"^READY:", result.stdout, re.MULTILINE):
                     break
                 time.sleep(1.0)
             else:
@@ -401,7 +401,7 @@ def _wait_for_ready(stack) -> None:
         _wait_for_router(stack, side)
         for _attempt in range(3):
             result = stack.exec(side, "/opt/rl/ready.sh", timeout=90.0)
-            if result.returncode == 0 or result.stdout.startswith("READY:"):
+            if result.returncode == 0 or re.search(r"^READY:", result.stdout, re.MULTILINE):
                 break
             time.sleep(1.0)
         else:

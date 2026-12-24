@@ -3,16 +3,21 @@ import math
 import pytest
 from pydantic import ValidationError
 from rover_link_harness.schemas import (
+    OPTIONAL_STREAMS,
     STREAMS,
     SUMMARY_COLUMNS,
     BitrateEvent,
+    BreadcrumbEvent,
     ConditionJson,
     ConditionParams,
     EstopEvent,
     GEParams,
     HeartbeatRx,
     LinkQualityEvent,
+    ModeEvent,
+    NetworkEvent,
     ProbeResult,
+    RadioHealthEvent,
     Readback,
     ScienceRx,
     ScienceTx,
@@ -21,6 +26,7 @@ from rover_link_harness.schemas import (
     TelemetryTx,
     TeleopRx,
     TeleopTx,
+    VideoModeEvent,
     VideoRx,
     VideoTx,
     ZenohEvent,
@@ -87,6 +93,45 @@ SAMPLES = {
     },
     EstopEvent: {"event": "failsafe_engaged", "t_ns": 1_700_000_005_000_000_000},
     ZenohEvent: {"event": "session_lost", "t_ns": 1_700_000_005_000_000_000},
+    RadioHealthEvent: {
+        "t_ns": 1_700_000_005_000_000_000,
+        "radio": "radio24",
+        "up": False,
+        "loss_pct": 100.0,
+        "rtt_ms": 12.0,
+        "rx_kbps": 0.0,
+        "last_reply_ns": 1_700_000_004_000_000_000,
+    },
+    VideoModeEvent: {
+        "t_ns": 1_700_000_005_000_000_000,
+        "mode": "thumbnail",
+        "reason": "radio24 down",
+    },
+    ModeEvent: {
+        "t_ns": 1_700_000_005_000_000_000,
+        "mode": "AUTONOMY_RETURN",
+        "reason": "no link for 2 s",
+        "target_x": 120.5,
+        "target_y": -4.0,
+    },
+    BreadcrumbEvent: {
+        "t_ns": 1_700_000_005_000_000_000,
+        "x": 120.5,
+        "y": -4.0,
+        "rssi_dbm": -72.0,
+        "probe_loss_pct": 1.0,
+    },
+    NetworkEvent: {
+        "t_s": 10.0,
+        "network": "radio24",
+        "action": "apply",
+        "params": {
+            "loss_pct": 5.0,
+            "loss_model": "bernoulli",
+            "delay_ms": 5,
+            "jitter_ms": 0,
+        },
+    },
     GEParams: {"p": 0.01, "r": 0.1, "h": 0.7, "k": 0.001},
     ConditionParams: {
         "loss_pct": 20.0,
@@ -234,3 +279,91 @@ def test_stream_table_names() -> None:
         "estop_events.jsonl",
         "zenoh_events.jsonl",
     }
+
+
+def test_optional_stream_table_names() -> None:
+    assert set(OPTIONAL_STREAMS) == {
+        "radio_health.jsonl",
+        "video_mode.jsonl",
+        "mode_events.jsonl",
+        "breadcrumbs.jsonl",
+    }
+    # The two tables never overlap: a log is either in every cell or it is not.
+    assert not set(OPTIONAL_STREAMS) & set(STREAMS)
+
+
+def test_unknown_link_mode_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        ModeEvent.model_validate({**SAMPLES[ModeEvent], "mode": "LOST"})
+
+
+def test_video_records_without_the_new_fields_mean_the_full_stream() -> None:
+    assert VideoTx.model_validate(SAMPLES[VideoTx]).stream == "full"
+    assert VideoRx.model_validate(SAMPLES[VideoRx]).stream == "full"
+
+
+def test_video_records_accept_thumbnails_and_error_correction() -> None:
+    sent = VideoTx.model_validate(
+        {**SAMPLES[VideoTx], "stream": "thumbnail", "fec_k": 8, "fec_m": 2}
+    )
+    received = VideoRx.model_validate(
+        {**SAMPLES[VideoRx], "stream": "full", "fec_k": 8, "fec_m": 2, "shards_rx": 9}
+    )
+    assert (sent.stream, sent.fec_k, sent.fec_m) == ("thumbnail", 8, 2)
+    assert received.shards_rx == 9
+
+    with pytest.raises(ValidationError):
+        VideoTx.model_validate({**SAMPLES[VideoTx], "stream": "thumb"})
+
+
+def test_condition_accepts_two_radios_and_a_variant() -> None:
+    params = SAMPLES[ConditionJson]["params"]
+    netem = [{"kind": "netem"}]
+    condition = ConditionJson.model_validate(
+        {
+            **SAMPLES[ConditionJson],
+            "profile": "tuned-dual",
+            "variant": "key3",
+            "params_override": {"encoder_node": {"key_int_max": 3}},
+            "networks": {"radio900": params, "radio24": params},
+            "events": [
+                {"t_s": 10.0, "network": "radio24", "action": "blackout"},
+                {"t_s": 15.0, "network": "radio24", "action": "restore"},
+            ],
+            "readback": {
+                "rover": {"radio900": netem, "radio24": netem},
+                "base": {"radio900": netem, "radio24": netem},
+            },
+        }
+    )
+    assert condition.networks is not None and condition.networks["radio24"].delay_ms == 100
+    assert condition.events is not None and condition.events[0].action == "blackout"
+
+
+def test_condition_without_the_new_fields_still_validates() -> None:
+    condition = ConditionJson.model_validate(SAMPLES[ConditionJson])
+    assert condition.variant is None
+    assert condition.params_override is None
+    assert condition.networks is None
+    assert condition.events is None
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"t_s": 1.0, "network": "radio5", "action": "blackout"},
+        {"t_s": 1.0, "network": "radio24", "action": "explode"},
+        {"t_s": -1.0, "network": "radio24", "action": "blackout"},
+        # `apply` has to say what to apply, and only `apply` may.
+        {"t_s": 1.0, "network": "radio24", "action": "apply"},
+        {
+            "t_s": 1.0,
+            "network": "radio24",
+            "action": "restore",
+            "params": SAMPLES[ConditionParams],
+        },
+    ],
+)
+def test_bad_network_events_are_rejected(event: dict) -> None:
+    with pytest.raises(ValidationError):
+        NetworkEvent.model_validate(event)
