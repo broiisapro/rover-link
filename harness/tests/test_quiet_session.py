@@ -25,7 +25,9 @@ SCRIPT = ROOT / "scripts" / "quiet-session.sh"
 
 UPTIME = r"""
 { read -r load; IFS= read -r -d '' rest; } < "$FAKE/loads"
-[ -z "$rest" ] || printf '%s' "$rest" > "$FAKE/loads"
+# Whole or not at all: the watcher is killed at any moment, also in the middle of this.
+new="$FAKE/loads.$$"
+[ -z "$rest" ] || { printf '%s' "$rest" > "$new" && mv -f "$new" "$FAKE/loads"; }
 if [ -e "$FAKE/linux" ]; then
   echo " 10:00:00 up 1 day,  2 users,  load average: $load, 9.00, 9.00"
 else
@@ -555,11 +557,13 @@ def test_a_failed_analysis_leaves_no_old_table(session):
     (session.fake / "fail-one-2").touch()
     assert session.run().returncode == 1
     assert (session.out / "results/one/summary.csv").exists()
+    (session.work / "results/one/summary_phase2.csv").write_text("condition_id\n")
     (session.fake / "fail-one-2").unlink()
     (session.fake / "fail-analysis").touch()
     result = session.run("--resume")
     assert result.returncode == 1
     assert not (session.out / "results/one/summary.csv").exists()
+    assert not (session.out / "results/one/summary_phase2.csv").exists()
     assert not (session.out / "results/one/gates.txt").exists()
     assert "the analysis failed" in session.summary()
 

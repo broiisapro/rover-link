@@ -33,7 +33,7 @@ COMPOSE_BASE = [
     str(REPO_ROOT / "docker" / "compose.yaml"),
 ]
 LOSS_PCT = 5.0
-# The ABR starts conservatively (K51) and probes upward, then backs off when a
+# The ABR starts conservatively and probes upward, then backs off when a
 # receiver report shows loss, so the first minute is a transient. This test is
 # a steady-state resilience check: wait until the displayable-frame rate has
 # stopped moving (two consecutive 10 s windows within 15 %), with a floor on
@@ -44,7 +44,7 @@ SETTLE_MAX_S = 100.0
 STABLE_WINDOW_S = 10.0
 STABLE_TOLERANCE = 0.15
 MEASURE_S = 30.0
-# The 12.0 bound came from a single wave-04 measurement (12.3). Four
+# The 12.0 bound came from a single early measurement (12.3). Four
 # quiet-machine runs of this test on main (2026-10-26, load 2.8-4.8) measured
 # 11.6, 11.7, 11.8 and 12.0 displayable fps with the target pinned at the
 # 150 kbit/s floor: 5 % per-direction loss plus the receiver's keyframe

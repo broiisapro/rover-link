@@ -1,7 +1,7 @@
 """Stack control: canonical compose invocation, up/down/status (FR-1.16).
 
 Every harness module runs Docker through :class:`Compose`, which builds the
-canonical invocation from decision K13::
+one invocation used everywhere::
 
     docker compose --project-directory <repo> -f <repo>/docker/compose.yaml ...
 
@@ -103,6 +103,8 @@ class Compose:
                 raise ComposeError(f"compose file not found: {path}")
         # Set by up(), so one instance can run stacks on different profiles.
         self.profile_files: list[Path] = []
+        # Overlays of the stack that is being removed, see down().
+        self.running_files: list[Path] = []
 
     def files(self) -> list[Path]:
         """The compose files of this stack, base first, each of them once.
@@ -114,7 +116,7 @@ class Compose:
         implied = [path for path in self.profile_files if path.resolve() not in requested]
         unique: dict[Path, Path] = {}
         base = self.repo_root / "docker" / "compose.yaml"
-        for path in (base, *implied, *self.compose_files):
+        for path in (base, *self.running_files, *implied, *self.compose_files):
             unique.setdefault(path.resolve(), path)
         return list(unique.values())
 
@@ -204,19 +206,24 @@ class Compose:
                 )
             time.sleep(0.2)
 
-    def up(self, *, profile: str = "tuned", run_dir: str | None = None) -> None:
-        """Start both containers and wait until both sides report ready."""
+    def _profile_overlays(self, profile: str) -> list[Path]:
+        """The overlays a profile cannot run without; an error if one is missing."""
         if profile not in PROFILES:
             raise ComposeError(f"unknown profile: {profile!r}")
-        profile_files = [self.repo_root / file for file in PROFILE_COMPOSE_FILES.get(profile, ())]
-        for path in profile_files:
+        paths = [self.repo_root / file for file in PROFILE_COMPOSE_FILES.get(profile, ())]
+        for path in paths:
             if not path.is_file():
                 raise ComposeError(
                     f"compose file not found: {path} (needed by profile {profile!r})"
                 )
-        self.profile_files = profile_files
+        return paths
+
+    def up(self, *, profile: str = "tuned", run_dir: str | None = None) -> None:
+        """Start both containers and wait until both sides report ready."""
+        profile_files = self._profile_overlays(profile)
         run_dir = run_dir or self.env.get("RL_RUN_DIR") or DEFAULT_RUN_DIR
         self._require_docker()
+        self.profile_files = profile_files
         self.run_compose(
             "up",
             "-d",
@@ -233,44 +240,68 @@ class Compose:
                 except ComposeError:
                     pass
                 raise ComposeError(f"stack not ready on {side}: {reason}")
-        print(f"STACK UP: profile={profile} run_dir={run_dir}")
+        line = f"STACK UP: profile={profile} run_dir={run_dir}"
+        if self.env.get("RL_PARAMS_OVERRIDE"):
+            line += f" params_override={self.env['RL_PARAMS_OVERRIDE']}"
+        print(line)
+
+    def _recorded_overlays(self) -> list[Path]:
+        """The overlays the running stack was started with, as Compose recorded them.
+
+        Every container carries its own list. They can differ, because Compose
+        keeps a container that a second ``up`` did not change.
+        """
+        result = self.compose_output(
+            "ps", "-a", "--format", f'{{{{.Label "{CONFIG_FILES_LABEL}"}}}}'
+        )
+        if result.returncode != 0:
+            return []
+        # The first file of each stack is the base file.
+        names = dict.fromkeys(
+            name for line in result.stdout.splitlines() for name in line.split(",")[1:]
+        )
+        return [Path(name) for name in names]
+
+    def remove_other_stack(self, profile: str) -> None:
+        """Remove a running stack that has overlays this profile's does not have.
+
+        ``compose up`` would replace its containers and leave its networks. Call
+        it once before the first ``up`` of a command.
+        """
+        overlays = [*self._profile_overlays(profile), *self.compose_files]
+        wanted = {path.resolve() for path in overlays}
+        others = [p for p in self._recorded_overlays() if p.resolve() not in wanted]
+        if others:
+            names = ", ".join(path.name for path in others)
+            print(f"Removing the running stack first; it was started with {names}")
+            self.adopt_running_files()
+            self.down()
 
     def adopt_running_files(self) -> None:
-        """Layer the overlays the running stack was started with.
+        """Layer the running stack's overlays, so that its networks go too.
 
         ``compose down`` removes orphaned containers but only the networks
-        named in its files, so without the overlays their networks would stay.
-        Compose records the files on every container. An overlay that cannot be
-        used any more must not stop the containers from being removed.
+        named in its files. An overlay that cannot be used any more is left
+        out: it must not stop the rest from being removed.
         """
+        self.running_files = []
         try:
-            result = self.compose_output(
-                "ps", "-a", "--format", f'{{{{.Label "{CONFIG_FILES_LABEL}"}}}}'
-            )
-            if result.returncode != 0:
-                return
-            # The first file of each stack is the base file.
-            names = dict.fromkeys(
-                name for line in result.stdout.splitlines() for name in line.split(",")[1:]
-            )
-            if not names:
-                return
-            missing = [name for name in names if not Path(name).is_file()]
-            if missing:
-                reason = f"not found: {', '.join(missing)}"
-            else:
-                self.compose_files = [Path(name) for name in names]
-                check = self.compose_output("config", "--quiet")
-                if check.returncode == 0:
-                    return
-                reason = one_line(check.stderr) or one_line(check.stdout) or "no output"
+            for path in self._recorded_overlays():
+                if not path.is_file():
+                    reason = "not found"
+                else:
+                    self.running_files.append(path)
+                    check = self.compose_output("config", "--quiet")
+                    if check.returncode == 0:
+                        continue
+                    self.running_files.pop()
+                    reason = one_line(check.stderr) or one_line(check.stdout) or "no output"
+                print(
+                    f"WARNING: {path} ignored, its networks may be left behind: {reason}",
+                    file=sys.stderr,
+                )
         except KeyboardInterrupt:
-            reason = "interrupted"
-        self.compose_files = []
-        print(
-            f"WARNING: overlays ignored, their networks may be left behind: {reason}",
-            file=sys.stderr,
-        )
+            pass
 
     def down(self) -> None:
         """Stop the stack and remove the project, even after an interrupt."""
@@ -292,6 +323,7 @@ class Compose:
                 f"WARNING: compose stop failed, project removed anyway: {stop_error}",
                 file=sys.stderr,
             )
+        self.running_files = []
         print("STACK DOWN")
 
     def status(self) -> int:
@@ -335,14 +367,15 @@ def main(
         run=run, repo_root=repo_root, env=env, start=start, compose_files=compose_files
     )
     if action == "up":
+        profile = str(options.get("profile", "tuned"))
+        compose.remove_other_stack(profile)
         compose.up(
-            profile=str(options.get("profile", "tuned")),
+            profile=profile,
             run_dir=str(options["run_dir"]) if options.get("run_dir") else None,
         )
         return 0
     if action == "down":
-        if not compose_files:
-            compose.adopt_running_files()
+        compose.adopt_running_files()
         compose.down()
         return 0
     if action == "status":

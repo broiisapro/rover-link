@@ -3,9 +3,12 @@
 #
 # Every gate holds with and without loss. The two switching times are checked in
 # every repetition, because each of them is one event: a picture that comes back
-# too late once in three outages is a failure. The other two are statistics and
-# use the median. A value that is missing fails its gate. The columns are
-# explained in harness/rover_link_harness/failover.py, gates in phase1.yaml.
+# too late once in three outages is a failure. So is a stop by the failsafe. The
+# others are statistics and use the median. F3 looks at three things because the
+# delay alone is that of the commands that arrive: with most of them lost, the
+# rest can still be fast. A value that is missing fails its gate, and so does a
+# sweep with fewer than its six cells. The columns are explained in
+# harness/rover_link_harness/failover.py, gates in phase1.yaml.
 
 agg: median
 gates:
@@ -20,10 +23,13 @@ gates:
       - {scope: every_row, column: recovery_ms, op: "<=", value: 3000}
 
   - id: F3
-    title: driving commands are at most 1.2 times as slow during the outage
+    title: "driving goes on during the outage: at most 1.2 times as slow, 95 % delivered, no stop"
     checks:
       - {condition: outage_clean, column: teleop_p95_ratio, op: "<=", value: 1.2}
       - {condition: outage_loss, column: teleop_p95_ratio, op: "<=", value: 1.2}
+      - {condition: outage_clean, column: teleop_delivery_outage, op: ">=", value: 0.95}
+      - {condition: outage_loss, column: teleop_delivery_outage, op: ">=", value: 0.95}
+      - {scope: every_row, column: failsafe_trips, op: "==", value: 0}
 
   - id: F4
     title: at least 95 % of the video uses the video radio while both work
@@ -34,9 +40,14 @@ gates:
   - id: F5
     title: every condition read back
     checks:
-      - {scope: every_row, column: readback_ok, op: "==", value: true}
+      - {scope: every_row, column: readback_ok, op: "==", value: true, rows: 6}
 
   - id: F6
     title: every bag closed and populated
     checks:
       - {scope: every_row, column: bag_ok, op: "==", value: true}
+
+  - id: F7
+    title: every cell ran on a quiet machine
+    checks:
+      - {scope: every_row, column: contended, op: "==", value: false}
