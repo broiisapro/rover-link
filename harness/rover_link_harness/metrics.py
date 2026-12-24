@@ -214,7 +214,7 @@ def _host_stats(cell_dir: Path) -> dict | None:
     return _read_json(cell_dir / "host_stats.json")
 
 
-def _contended(cell_dir: Path) -> bool:
+def is_contended(cell_dir: Path) -> bool:
     stats = _host_stats(cell_dir)
     if not stats:
         return False
@@ -329,5 +329,5 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
         readback_ok=_readback_ok(condition),
         bag_ok=_bag_ok(cell_dir),
         backend=condition.backend,
-        contended=_contended(cell_dir),
+        contended=is_contended(cell_dir),
     )
