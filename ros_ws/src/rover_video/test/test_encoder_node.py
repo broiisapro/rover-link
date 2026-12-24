@@ -11,9 +11,10 @@ from rover_video.encoder_node import (
     intra_refresh_for,
     key_int_max_for,
     low_rate_summary,
+    small_picture_summary,
     video_tx_record,
 )
-from rover_video.low_rate import LowRateInterval
+from rover_video.low_rate import LowRateInterval, SmallPicture
 from rover_video.pipeline import AccessUnit
 
 UNIT = AccessUnit(
@@ -294,3 +295,11 @@ def test_intra_refresh_is_for_h264_only() -> None:
     assert intra_refresh_for("h264", True) is True
     assert intra_refresh_for("h265", True) is False
     assert intra_refresh_for("h264", False) is False
+
+
+def test_small_picture_is_reported_with_its_size_and_threshold() -> None:
+    assert small_picture_summary(SmallPicture()) == "off"
+    assert (
+        small_picture_summary(SmallPicture(300, 320, 240))
+        == "320x240 while the target is <= 300 kbit/s"
+    )

@@ -26,6 +26,8 @@ On either profile ``low_rate_key_int`` and ``low_rate_kbps`` shorten the
 keyframe interval while the target is low, so a lost frame freezes the picture
 for less time. Both default to 0 (off). These keyframes are part of the
 regular stream: they are not rate-limited or logged like requested ones.
+``low_res_kbps`` (0, off) does the same for the picture size: at or below it
+the picture is scaled to ``low_res_width`` x ``low_res_height``.
 
 ``intra_refresh`` (H.264 only, off by default) replaces the keyframes after the
 first with a gradual refresh of the picture. A request then asks for a refresh
@@ -50,7 +52,7 @@ from rover_link_msgs.msg import BitrateCommand, KeyframeRequest, VideoFrame, Vid
 
 from rover_video.duplicate import FrameDuplicator, duplicate_limit_for
 from rover_video.keyframe import ForceKeyframeLimiter
-from rover_video.low_rate import LowRateInterval
+from rover_video.low_rate import LowRateInterval, SmallPicture
 from rover_video.pipeline import KEY_INT_MAX, AccessUnit, EncoderPipeline
 from rover_video.sender import FULL, THUMBNAIL, VideoSender
 
@@ -107,6 +109,16 @@ def low_rate_summary(
     return (
         f"at least every {low_rate.key_int} frames while the target is <= "
         f"{low_rate.max_kbps} kbit/s"
+    )
+
+
+def small_picture_summary(small_picture: SmallPicture) -> str:
+    """What the low-bitrate picture size settings amount to, for the startup log."""
+    if not small_picture.enabled:
+        return "off"
+    return (
+        f"{small_picture.width}x{small_picture.height} while the target is <= "
+        f"{small_picture.max_kbps} kbit/s"
     )
 
 
@@ -223,6 +235,9 @@ class EncoderNode(Node):
         self.declare_parameter("low_rate_key_int", 0)
         self.declare_parameter("low_rate_kbps", 0)
         self.declare_parameter("intra_refresh", False)
+        self.declare_parameter("low_res_kbps", 0)
+        self.declare_parameter("low_res_width", 320)
+        self.declare_parameter("low_res_height", 240)
         codec = str(self.get_parameter("codec").value)
         bitrate_kbps = int(self.get_parameter("bitrate_kbps").value)
         duplicate_max_kbps = int(self.get_parameter("duplicate_max_kbps").value)
@@ -245,6 +260,11 @@ class EncoderNode(Node):
             low_rate = LowRateInterval(
                 int(self.get_parameter("low_rate_key_int").value),
                 int(self.get_parameter("low_rate_kbps").value),
+            )
+            small_picture = SmallPicture(
+                int(self.get_parameter("low_res_kbps").value),
+                int(self.get_parameter("low_res_width").value),
+                int(self.get_parameter("low_res_height").value),
             )
         except ValueError as exc:
             self.get_logger().error(str(exc))
@@ -292,14 +312,19 @@ class EncoderNode(Node):
         intra_refresh = intra_refresh_for(codec, intra_refresh_requested)
         if intra_refresh_requested and not intra_refresh:
             self.get_logger().warning(f"intra_refresh needs h264; {codec} runs without it")
-        self._pipeline = EncoderPipeline(
-            codec,
-            bitrate_kbps,
-            key_int_max=key_int_max,
-            low_rate=low_rate,
-            intra_refresh=intra_refresh,
-            on_warning=self._on_pipeline_warning,
-        )
+        try:
+            self._pipeline = EncoderPipeline(
+                codec,
+                bitrate_kbps,
+                key_int_max=key_int_max,
+                low_rate=low_rate,
+                small_picture=small_picture,
+                intra_refresh=intra_refresh,
+                on_warning=self._on_pipeline_warning,
+            )
+        except ValueError as exc:
+            self.get_logger().error(str(exc))
+            raise SystemExit(2) from None
         self._pipeline.start()
         self._thumbnail_pipeline = EncoderPipeline.for_thumbnails(self._on_pipeline_warning)
         self._thumbnail_pipeline.start()
@@ -320,6 +345,7 @@ class EncoderNode(Node):
         )
         if intra_refresh:
             self.get_logger().info(f"intra refresh: one cycle every {key_int_max} frames")
+        self.get_logger().info(f"low-bitrate picture size: {small_picture_summary(small_picture)}")
         if duplicator.enabled:
             self.get_logger().info(
                 f"video duplication: every frame while the target is <= "

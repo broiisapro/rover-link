@@ -140,6 +140,24 @@ def test_a_frame_that_does_not_decode_restarts_the_wait() -> None:
         assert shown == [2, 13, 14, 15], failed
 
 
+def test_a_failed_frame_without_a_gap_hides_what_was_built_on_it() -> None:
+    """No keyframe follows to repair the picture, so a whole cycle has to."""
+    tracker = _refreshing_tracker()
+    shown = _feed(tracker, range(2, 16), starts=(2, 6, 10, 14), failed=(8,))
+    assert shown == [2, 3, 4, 5, 6, 7, 13, 14, 15]
+
+
+def test_a_failed_frame_before_the_first_cycle_counts_once_the_cycle_starts() -> None:
+    tracker = _refreshing_tracker()
+    shown = _feed(tracker, range(2, 12), starts=(5,), failed=(3,))
+    assert shown == [2, 4, 8, 9, 10, 11]
+
+
+def test_with_keyframes_a_failed_frame_hides_only_itself() -> None:
+    tracker = _refreshing_tracker()
+    assert _feed(tracker, range(2, 8), failed=(4,)) == [2, 3, 5, 6, 7]
+
+
 def test_an_idr_ends_the_wait_in_the_middle_of_a_cycle() -> None:
     tracker = _refreshing_tracker()
     assert _feed(tracker, [3, 4, 5], starts=(4,)) == []

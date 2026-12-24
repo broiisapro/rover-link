@@ -21,6 +21,10 @@ The keyframe interval is different: both encoders refuse a new ``key-int-max``
 in PLAYING. The shorter interval for low bitrates is therefore kept by asking
 for individual keyframes, just before the due frame enters the encoder.
 
+The picture size can also change while the target is low. Both encoders finish
+the frames they hold and open again for a new input size, and a newly opened
+encoder starts with a keyframe, so a change of size is always at one.
+
 With ``intra_refresh`` (H.264 only) x264 sends no keyframe after the first. A
 band of intra blocks crosses the picture once per ``key-int-max`` frames
 instead, and a forced keyframe asks for the next pass. x264 lets a running pass
@@ -43,7 +47,7 @@ gi.require_version("GstApp", "1.0")
 gi.require_version("GstVideo", "1.0")
 from gi.repository import GLib, Gst, GstApp, GstVideo  # noqa: E402
 
-from rover_video.low_rate import KeyframeCounter, LowRateInterval  # noqa: E402
+from rover_video.low_rate import KeyframeCounter, LowRateInterval, SmallPicture  # noqa: E402
 from rover_video.nal import is_keyframe  # noqa: E402
 
 Gst.init(None)
@@ -68,6 +72,7 @@ X265_OPTION_STRING = "frame-threads=4"
 # On content moving left, damage then survived the refresh. Without the early
 # decision the picture was exact where the stream says it is.
 X264_INTRA_REFRESH = 'intra-refresh=true option-string="fast-pskip=0" '
+SIZE_FILTER = "size"
 
 DEFAULT_PATTERN = "smpte"
 # Pixels per frame that the test pattern scrolls. The SMPTE bars carry enough
@@ -117,6 +122,10 @@ def timeoverlay_available() -> bool:
     return Gst.ElementFactory.find("timeoverlay") is not None
 
 
+def size_caps(width: int, height: int) -> str:
+    return f"video/x-raw,width={width},height={height}"
+
+
 def build_pipeline_description(
     codec: str = "h264",
     bitrate_kbps: int = 2000,
@@ -129,12 +138,14 @@ def build_pipeline_description(
     fps: int = FPS,
     overlay: bool | None = None,
     intra_refresh: bool = False,
+    resizable: bool = False,
     encoder_name: str = "enc",
     appsink_name: str = "sink",
 ) -> str:
     """Build the gst-launch description for the encoder pipeline.
 
     ``overlay=None`` means "use timeoverlay if this install has it".
+    ``resizable`` adds a scaler whose output size can be changed while running.
     """
     if codec not in CODECS:
         raise ValueError(f"unknown codec {codec!r} (expected one of {CODECS})")
@@ -155,6 +166,8 @@ def build_pipeline_description(
     if overlay:
         head += "timeoverlay ! "
     head += "videoconvert ! "
+    if resizable:
+        head += f"videoscale ! capsfilter name={SIZE_FILTER} caps={size_caps(width, height)} ! "
 
     if codec == "h264":
         refresh = X264_INTRA_REFRESH if intra_refresh else ""
@@ -165,11 +178,14 @@ def build_pipeline_description(
             f"video/x-h264,stream-format=byte-stream,alignment=au ! "
         )
     else:
+        # x265enc writes the stream headers once. config-interval=-1 repeats them
+        # at every keyframe, as x264enc does; otherwise a receiver that missed
+        # the first frame could never decode the stream.
         encoder = (
             f"x265enc name={encoder_name} tune=zerolatency speed-preset=ultrafast "
             f"key-int-max={key_int_max} bitrate={bitrate_kbps} "
             f'option-string="{X265_OPTION_STRING}" ! '
-            f"h265parse ! video/x-h265,stream-format=byte-stream,alignment=au ! "
+            f"h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au ! "
         )
 
     return (
@@ -189,6 +205,7 @@ class EncoderPipeline:
     ``low_rate`` shortens the keyframe interval while the target is low; it has
     no effect unless its interval is below ``key_int_max``, and none with
     ``intra_refresh``, where the encoder makes no keyframes on request.
+    ``small_picture`` lowers the picture size while the target is low.
     """
 
     def __init__(
@@ -205,6 +222,7 @@ class EncoderPipeline:
         overlay: bool | None = None,
         low_rate: LowRateInterval | None = None,
         intra_refresh: bool = False,
+        small_picture: SmallPicture | None = None,
         on_warning: Callable[[str], None] | None = None,
     ) -> None:
         if codec not in CODECS:
@@ -215,6 +233,9 @@ class EncoderPipeline:
             raise ValueError("key_int_max must be positive")
         if intra_refresh and codec != "h264":
             raise ValueError("intra_refresh needs h264")
+        if small_picture is not None and small_picture.enabled:
+            if small_picture.width > width or small_picture.height > height:
+                raise ValueError(f"low_res_width x low_res_height must fit inside {width}x{height}")
         self.codec = codec
         self.pattern = pattern
         self.horizontal_speed = int(horizontal_speed)
@@ -229,6 +250,9 @@ class EncoderPipeline:
             low_rate = LowRateInterval()
         self._low_rate = low_rate
         self._keyframe_counter = KeyframeCounter()
+        self._small_picture = small_picture if small_picture is not None else SmallPicture()
+        self._size_filter: Gst.Element | None = None
+        self._size = (self.width, self.height)
         self._on_warning = on_warning
 
         self._queue: queue.Queue[AccessUnit] = queue.Queue()
@@ -280,6 +304,7 @@ class EncoderPipeline:
             fps=self.fps,
             overlay=self.overlay,
             intra_refresh=self.intra_refresh,
+            resizable=self._small_picture.enabled,
         )
         pipeline = Gst.parse_launch(description)
         if pipeline is None:
@@ -291,6 +316,9 @@ class EncoderPipeline:
             self._teardown_pipeline()
             raise PipelineError("pipeline is missing the named encoder or appsink")
         self._sink.connect("new-sample", self._on_sample)
+        self._size_filter = pipeline.get_by_name(SIZE_FILTER)
+        self._size = (self.width, self.height)
+        self._apply_size()
         self._low_rate.update(self.bitrate_kbps)
         if self._low_rate.enabled and self._low_rate.key_int < self.key_int_max:
             self._keyframe_counter = KeyframeCounter()
@@ -333,6 +361,7 @@ class EncoderPipeline:
             self._loop_thread = None
         self._sink = None
         self._encoder = None
+        self._size_filter = None
         self._pipeline = None
         self._anchor_wall_ns = None
         self._anchor_pts_ns = None
@@ -353,6 +382,15 @@ class EncoderPipeline:
         self._encoder.set_property("bitrate", int(bitrate_kbps))
         self.bitrate_kbps = int(bitrate_kbps)
         self._low_rate.update(self.bitrate_kbps)
+        self._apply_size()
+
+    def _apply_size(self) -> None:
+        """Scale to the size that suits the current target, if it changed."""
+        self._small_picture.update(self.bitrate_kbps)
+        size = self._small_picture.size((self.width, self.height))
+        if self._size_filter is not None and size != self._size:
+            self._size_filter.set_property("caps", Gst.Caps.from_string(size_caps(*size)))
+            self._size = size
 
     def force_keyframe(self) -> bool:
         """Ask the encoder for an immediate keyframe (upstream force-key-unit)."""
