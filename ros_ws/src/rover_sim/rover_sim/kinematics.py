@@ -21,6 +21,11 @@ BATTERY_DRAIN_PCT_PER_S = 0.05
 _YAW_EPSILON = 1e-12
 
 
+#: The longest time one step may cover, as long as an operator command lives.
+#: After a longer pause nobody was steering, so the rest of it is not driven.
+MAX_STEP_S = 0.5
+
+
 @dataclass(frozen=True)
 class Pose:
     """Planar pose in the base/odometry frame."""
@@ -28,6 +33,11 @@ class Pose:
     x: float = 0.0
     y: float = 0.0
     yaw: float = 0.0
+
+
+def step_s(last_ns: int, now_ns: int) -> float:
+    """Seconds to integrate since the last step, on a clock that is never set back."""
+    return min((now_ns - last_ns) / 1e9, MAX_STEP_S)
 
 
 def step(pose: Pose, v: float, w: float, dt: float) -> Pose:
