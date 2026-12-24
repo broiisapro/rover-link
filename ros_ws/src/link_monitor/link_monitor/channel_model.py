@@ -22,6 +22,7 @@ installed. Every random function takes ``seed``: an integer, or a
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -310,8 +311,16 @@ def fit_ge(losses) -> GEParams:
     (``p = 1, r = 0``). ``p + r = 1`` exactly therefore means "no bursts found",
     not a measured burst length.
 
-    **What the data cannot tell.** The mean loss is always well determined, the
-    four parameters are not. The states are visible only through the
+    **What the data cannot tell.** The mean loss is well determined once the
+    sequence has gone into the bad state and out of it again. A sequence that
+    begins or ends in its only outage never shows one of the two changes, so
+    that probability comes out as zero and the fitted link stays dead, or never
+    fails, for ever: 1000 packets with 5% loss and then 120 lost ones are 15%
+    observed and 100% fitted. ``RuntimeWarning`` is raised then. The parameters
+    still fit the sequence best, but :func:`ge_mean_loss` of them means nothing;
+    use the observed rate, or a longer recording.
+
+    The four parameters are harder. The states are visible only through the
     correlation between packets, which decays as ``(1 - p - r)^lag``. With
     ``p + r`` near 1 there is none, and very different parameters describe the
     same sequence equally well. The same happens when ``h`` is close to ``k``,
@@ -335,6 +344,15 @@ def fit_ge(losses) -> GEParams:
     if 2.0 * (log_likelihood - baseline) <= 3.0 * math.log(packets):
         return independent
     p, r, h, k = theta.tolist()
+    # The best p and r are the expected number of changes over the packets that
+    # could have changed, so a change that was seen once gives at least 1 here.
+    if packets * min(p, r) < 0.5:
+        warnings.warn(
+            "the sequence enters or leaves its bad state only at an end: "
+            f"observed loss {rate:.1%}, fitted parameters have another long-run loss",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     return GEParams(p, r, h, k) if h <= k else GEParams(r, p, k, h)
 
 
