@@ -172,6 +172,8 @@ jobs:
         if: steps.netem.outputs.available == 'false'
         run: |
           uv run pytest tests/integration -m docker -q \
+            --ignore=tests/integration/test_heartbeat_estop.py \
+            --ignore=tests/integration/test_radio_health.py \
             --ignore=tests/integration/test_netem_apply.py \
             --ignore=tests/integration/test_bypass.py \
             --ignore=tests/integration/test_sweep_smoke.py \
