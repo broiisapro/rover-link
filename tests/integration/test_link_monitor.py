@@ -230,8 +230,10 @@ def test_budget_allocation_on_tuned_profile(stack):
 
     classes = re.findall(r"^- ([a-z_]+)$", text, re.MULTILINE)
     kbps = [float(value) for value in re.findall(r"^- ([0-9.]+)$", text, re.MULTILINE)]
-    assert classes == ["estop", "teleop", "telemetry", "science", "video", "link"], text
-    assert len(kbps) == 6, text
+    # A small-picture class may sit between them; the six have to be there in order.
+    known = ["estop", "teleop", "telemetry", "science", "video", "link"]
+    assert [name for name in classes if name != "video_thumb"] == known, text
+    assert len(kbps) == len(classes), text
     assert sum(kbps) <= capacity_kbps * (1.0 + 1e-5) + 1e-6, (classes, kbps, capacity_kbps)
 
     # The ABR target is republished every second, so a lost best-effort
@@ -303,7 +305,9 @@ def test_governor_passive_on_baseline_profile(baseline_stack):
         capacity = re.search(r"capacity_kbps: ([0-9.]+)", block)
         assert capacity and float(capacity.group(1)) == 0.0, block
         kbps = [float(value) for value in re.findall(r"^- ([0-9.]+)$", block, re.MULTILINE)]
-        assert len(kbps) == 6 and all(value == 0.0 for value in kbps), block
+        classes = re.findall(r"^- ([a-z_]+)$", block, re.MULTILINE)
+        assert classes and len(kbps) == len(classes), block
+        assert all(value == 0.0 for value in kbps), block
 
     commands = _observe_topic(env, "/rl/video/bitrate_cmd")
     assert len(commands) >= 2, f"baseline pin was not published: {commands}"
