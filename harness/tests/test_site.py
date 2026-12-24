@@ -480,6 +480,7 @@ def write_realism(folder: Path) -> None:
     windows = [cell | {"start_ms": start} for cell in cells for start in (0, 10_000)]
     write_csv(folder / "windows_realism.csv", windows)
     (folder / "report.md").write_text(REALISM_REPORT)
+    (folder / "meta.json").write_text("{}")
     (folder / "plots" / "static_vs_trace.png").write_bytes(b"made-up plot")
 
 
@@ -854,6 +855,15 @@ def test_broken_later_results_are_not_published(
 
     assert "refusing to publish" in str(error.value) and message in str(error.value)
     assert not (results / name).exists()
+
+
+def test_the_realism_report_can_be_made_again_from_the_published_copy(
+    results: Path, tmp_path: Path
+) -> None:
+    """``report --compare`` reads these, and nothing else of the sweep."""
+    write_realism(tmp_path / "measured")
+    result = publish_later(results, tmp_path / "measured", REALISM)
+    assert {"meta.json", "summary_realism.csv", "windows_realism.csv"} <= set(result.files)
 
 
 def test_an_older_report_does_not_stay_behind(results: Path, tmp_path: Path) -> None:

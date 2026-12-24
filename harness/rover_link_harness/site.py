@@ -547,7 +547,7 @@ LATER_PHASES: dict[str, LaterPhase] = {
     "published-handoff": LaterPhase("Autonomy handoff", (SCENARIO_FILE,), _handoff_section),
     REALISM_DIR: LaterPhase(
         "Realism",
-        (REALISM_FILE, WINDOWS_FILE, report.REPORT_FILE, f"plots/{REALISM_PLOT}"),
+        (REALISM_FILE, WINDOWS_FILE, META_FILE, report.REPORT_FILE, f"plots/{REALISM_PLOT}"),
         _realism_section,
     ),
 }
