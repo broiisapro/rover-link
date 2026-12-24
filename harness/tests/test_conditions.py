@@ -92,7 +92,9 @@ def test_apply_bernoulli(capsys):
     assert cond.rate_kbit == 2000
     assert cond.limit_pkts is None
     out = capsys.readouterr().out
-    expected = "APPLIED: delay=100ms loss=5% rate=2000kbit limit=17 (rover=eth-rover base=eth-base)"
+    expected = (
+        "APPLIED: delay=100ms loss=5% rate=2000kbit queue=25738B (rover=eth-rover base=eth-base)"
+    )
     assert out == expected + "\n"
 
 
@@ -203,8 +205,8 @@ def test_apply_through_compose_runner(tmp_path: Path):
     assert code == 0
     assert runner.called("exec -T rover getent hosts base")
     assert runner.called("exec -T rover tc qdisc del dev eth1 root")
-    assert runner.called("exec -T rover tc qdisc add dev eth1 root netem")
+    assert runner.called("exec -T rover tc qdisc add dev eth1 root handle 1: netem")
     assert runner.called("exec -T base tc qdisc del dev eth1 root")
-    assert runner.called("exec -T base tc qdisc add dev eth1 root netem")
+    assert runner.called("exec -T base tc qdisc add dev eth1 root handle 1: netem")
     assert runner.called("exec -T rover tc -j qdisc show dev eth1")
     assert runner.called("exec -T base tc -j qdisc show dev eth1")
