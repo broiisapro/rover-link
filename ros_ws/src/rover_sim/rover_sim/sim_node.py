@@ -12,7 +12,7 @@ produce no event and no state change.
 
 ``RoverState`` is published at the current telemetry tier (parameter
 ``tier_hz``, 10, 5 or 2 Hz, changeable at runtime) and every published state
-is logged to ``telemetry_tx.jsonl``; received heartbeats go to
+is logged to ``telemetry_tx.jsonl``; received heartbeats, without copies, go to
 ``heartbeat_rx.jsonl`` and every watchdog transition to
 ``estop_events.jsonl``. The integration uses wall-clock ``dt``, so delayed
 ticks cannot make the simulated motion drift from real time.
@@ -34,6 +34,7 @@ from rover_link_msgs.msg import EStop, Heartbeat, RoverState, TeleopCommand
 
 from rover_sim.commands import CommandFilter
 from rover_sim.estop_gate import EstopGate
+from rover_sim.heartbeats import HeartbeatFilter
 from rover_sim.kinematics import Pose, battery_pct, step
 from rover_sim.watchdog import ARMED, Watchdog
 
@@ -68,6 +69,7 @@ def main() -> None:
         node.declare_parameter("tier_hz", DEFAULT_TIER_HZ)
         watchdog = Watchdog(start_ns=events.now_ns())
         estop_gate = EstopGate()
+        heartbeats = HeartbeatFilter()
         state = {
             "pose": Pose(),
             "filter": CommandFilter(),
@@ -144,6 +146,8 @@ def main() -> None:
 
         def on_heartbeat(message: Heartbeat) -> None:
             t_recv_ns = events.now_ns()
+            if not heartbeats.is_new(message.seq, message.t_sent_ns):
+                return
             heartbeat_writer.write(
                 {
                     "seq": message.seq,

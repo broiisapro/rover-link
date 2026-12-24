@@ -222,6 +222,11 @@ def _mean(values: list[float]) -> float:
     return float(np.mean(values)) if values else float("nan")
 
 
+def profile_label(profile: str, variant: str | None) -> str:
+    """What the profile column says: ``tuned``, or ``tuned:key3`` for a variant."""
+    return profile if variant is None else f"{profile}:{variant}"
+
+
 def summarize_cell(cell_dir: Path) -> SummaryRow:
     """Read one cell's streams and return its ``summary.csv`` row.
 
@@ -272,7 +277,7 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
 
     return SummaryRow(
         condition_id=condition.condition_id,
-        profile=condition.profile,
+        profile=profile_label(condition.profile, condition.variant),
         rep=condition.rep,
         loss_pct=float(condition.params.loss_pct),
         loss_model=condition.params.loss_model,
