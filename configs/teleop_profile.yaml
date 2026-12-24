@@ -27,3 +27,41 @@ segments:
   - duration_s: 2.0
     linear_x: 0.0
     angular_z: 0.0
+
+# Named drives, chosen with driver_node's `teleop_profile` parameter. Each runs
+# once along a planned path and then stands still. The rover starts at the
+# origin, where the base is, facing +x. The jitter above does not apply here:
+# each drive has its own, which lengthens or shortens straights and stops but
+# never a turn, so the path keeps its shape for every seed. The opening stop
+# outlasts the failsafe that is always engaged for a moment at startup.
+drives:
+  # 300 m out, turn around on the spot, 300 m back: a slow fade and recovery.
+  out_and_back_600m:
+    jitter_duration_s: 0.5
+    segments:
+      - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}
+      - {duration_s: 150.0, linear_x: 2.0, angular_z: 0.0}
+      - {duration_s: 10.0, linear_x: 0.0, angular_z: 0.3141592653589793}
+      - {duration_s: 150.0, linear_x: 2.0, angular_z: 0.0}
+      - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}
+
+  # 160 m straight out. The ridge blocks the 40 m between x = 60 and x = 100,
+  # which are crossed at a steady 2 m/s: 20 s, whatever the seed.
+  ridge_occlusion:
+    jitter_duration_s: 0.5
+    segments:
+      - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}
+      - {duration_s: 80.0, linear_x: 2.0, angular_z: 0.0}
+      - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}
+
+  # 40 m of approach, slowly down, across and up the crater, then 40 m on. The
+  # floor lies between x = 60 and x = 66 and is crossed at a steady 1 m/s: 6 s,
+  # whatever the seed.
+  crater_descent:
+    jitter_duration_s: 0.5
+    segments:
+      - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}
+      - {duration_s: 20.0, linear_x: 2.0, angular_z: 0.0}
+      - {duration_s: 46.0, linear_x: 1.0, angular_z: 0.0}
+      - {duration_s: 20.0, linear_x: 2.0, angular_z: 0.0}
+      - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}
