@@ -1,0 +1,22 @@
+# A slow fade to the edge of coverage, 300 m out, and back again.
+# x is in metres along the drive, with the base at 0. Fields and models:
+# harness/rover_link_harness/realism/scenario.py. The numbers are round values
+# for a simulation and describe no real radio.
+kind: mobility
+name: out_and_back_600m
+drive: out_and_back_600m
+channel:
+  # Same signal model and defaults as the rover's own simulated RSSI.
+  rssi_d0_dbm: -40.0
+  path_loss_exponent: 2.7
+  shadowing_sigma_db: 4.0
+  shadowing_d_corr_m: 20.0
+  rician_k: 4.0
+  # Thermal noise over 500 kHz plus 4 dB in the receiver.
+  noise_floor_dbm: -113.0
+  bandwidth_khz: 500
+  modulation: bpsk
+link:
+  delay_ms: 100
+  min_kbit: 200
+  max_kbit: 4000
