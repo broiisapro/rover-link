@@ -23,10 +23,15 @@ class GovernorSettings:
     # on top of the other classes' reserves. Reliable traffic needs it to send
     # lost packets again; without it video takes the room the retries need.
     reliable_headroom_frac: float = 0.15
+    # Hold the science reserve while science has data waiting, at the rate that
+    # really arrives, and lend it to video while science is idle.
+    science_floor: bool = False
 
     def __post_init__(self) -> None:
-        if not isinstance(self.loss_aware, bool):
-            raise ValueError(f"loss_aware must be true or false, got {self.loss_aware!r}")
+        for name in ("loss_aware", "science_floor"):
+            value = getattr(self, name)
+            if not isinstance(value, bool):
+                raise ValueError(f"{name} must be true or false, got {value!r}")
         frac = self.reliable_headroom_frac
         # NaN fails the range check as well.
         if isinstance(frac, bool) or not isinstance(frac, (int, float)) or not 0.0 <= frac < 1.0:

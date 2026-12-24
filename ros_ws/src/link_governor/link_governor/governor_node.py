@@ -32,7 +32,13 @@ from rover_link_common.classes import TopicClass
 from rover_link_common.events import now_ns
 from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
-from rover_link_msgs.msg import BitrateCommand, BudgetAllocation, LinkQuality, ReceiverReport
+from rover_link_msgs.msg import (
+    BitrateCommand,
+    BudgetAllocation,
+    LinkQuality,
+    ReceiverReport,
+    ScienceSample,
+)
 
 from link_governor.capacity import load_capacity_config
 from link_governor.governor import GovernorCore, GovernorRunner
@@ -42,6 +48,8 @@ ALLOCATION_TOPIC = "/rl/budget/allocation"
 BITRATE_TOPIC = "/rl/video/bitrate_cmd"
 QUALITY_TOPIC = "/rl/link/quality/rover"
 REPORT_TOPIC = "/rl/video/receiver_report"
+BASE_QUALITY_TOPIC = "/rl/link/quality/base"
+SCIENCE_TOPIC = "/rl/science/sample"
 TICK_PERIOD_S = 1.0
 STARTUP_PERIOD_S = 0.2
 SIM_NODE = "sim_node"
@@ -187,6 +195,19 @@ class GovernorNode(Node):
         qos = profile_for(TopicClass.LINK, profile)
         self.create_subscription(ReceiverReport, REPORT_TOPIC, self._on_report, qos)
         self.create_subscription(LinkQuality, QUALITY_TOPIC, self._on_link, qos)
+        if self.runner.core.science is not None:
+            # Only the size of a sample matters, so it is not decoded.
+            self.create_subscription(
+                ScienceSample,
+                SCIENCE_TOPIC,
+                self._on_science,
+                profile_for(TopicClass.SCIENCE, profile, SCIENCE_TOPIC),
+                raw=True,
+            )
+            # topics.yaml lists only the base as a reader of this topic: the
+            # readiness check waits for every listed one, and with the setting
+            # off nobody on the rover reads it.
+            self.create_subscription(LinkQuality, BASE_QUALITY_TOPIC, self._on_base_link, qos)
         self.create_timer(TICK_PERIOD_S, self._tick)
 
         # The encoder starts from its own parameter default, and the first
@@ -206,6 +227,8 @@ class GovernorNode(Node):
                     "loss-aware mode on, video leaves "
                     f"{settings.reliable_headroom_frac:.0%} of the capacity free"
                 )
+            if settings.science_floor:
+                logger.info("science reserve is held while science has data waiting")
         else:
             logger.info("budget disabled (baseline): governor stays passive")
 
@@ -221,6 +244,12 @@ class GovernorNode(Node):
 
     def _on_link(self, msg: LinkQuality) -> None:
         self._link = msg
+
+    def _on_science(self, serialized: bytes) -> None:
+        self.runner.core.science.note_sample(len(serialized), now_ns() / 1e9)
+
+    def _on_base_link(self, msg: LinkQuality) -> None:
+        self.runner.core.science.note_arrivals(float(msg.rx_kbps), now_ns() / 1e9)
 
     def _tick(self) -> None:
         if self._report is None or self._link is None:

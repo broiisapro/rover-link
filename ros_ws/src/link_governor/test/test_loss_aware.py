@@ -253,3 +253,13 @@ def test_baseline_profile_ignores_the_mode():
     decision = _update(core, 0, rx_kbps=100.0, frame_loss=50.0)
     assert decision.enabled is False
     assert decision.bitrate_kbps == 2000
+
+
+def test_ceiling_on_two_radios_counts_only_the_video_radio():
+    """The control classes are on the other radio and take nothing from video."""
+    core = GovernorCore(
+        load_budget("tuned-dual"),
+        capacity_cfg=CapacityConfig(initial_kbps=1000.0, max_kbps=1000.0),
+        settings=LOSS_AWARE,
+    )
+    assert core.bootstrap().allocation[TopicClass.VIDEO] == pytest.approx(0.85 * 1000.0 - 275.0)

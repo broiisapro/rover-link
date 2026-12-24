@@ -24,7 +24,7 @@ PARAMS = Path(__file__).resolve().parents[1] / "config" / "params.yaml"
 @pytest.fixture
 def ros(monkeypatch):
     """A node without middleware; ``overrides`` plays the parameter file."""
-    state = SimpleNamespace(overrides={}, declared={}, errors=[], infos=[], published=[])
+    state = SimpleNamespace(overrides={}, declared={}, errors=[], infos=[], published=[], heard={})
 
     def declare_parameter(_self, name, default, descriptor):
         value = state.overrides.get(name, default)
@@ -43,7 +43,13 @@ def ros(monkeypatch):
     monkeypatch.setattr(Node, "get_logger", lambda _self: logger)
     monkeypatch.setattr(Node, "destroy_node", lambda _self: None)
     monkeypatch.setattr(Node, "create_publisher", lambda *_args: publisher)
-    monkeypatch.setattr(Node, "create_subscription", lambda *_args: None)
+    monkeypatch.setattr(
+        Node,
+        "create_subscription",
+        lambda _self, _type, topic, callback, _qos, **options: state.heard.update(
+            {topic: (callback, options)}
+        ),
+    )
     monkeypatch.setattr(Node, "create_timer", lambda *_args: None)
     monkeypatch.setattr(governor_node, "AsyncParameterClient", lambda *_args: None)
     monkeypatch.setattr(rclpy, "shutdown", lambda: None)
@@ -68,6 +74,33 @@ def test_parameter_values_reach_the_decisions(ros):
     assert any("loss-aware" in line for line in ros.infos)
 
 
+def test_the_science_floor_listens_only_when_it_is_on(ros):
+    extra = {governor_node.SCIENCE_TOPIC, governor_node.BASE_QUALITY_TOPIC}
+    governor_node.GovernorNode()
+    assert not extra & set(ros.heard)
+
+    ros.overrides = {"science_floor": True}
+    node = governor_node.GovernorNode()
+    assert extra <= set(ros.heard)
+    assert any("science reserve" in line for line in ros.infos)
+    # Samples come in undecoded: only their size counts.
+    callback, options = ros.heard[governor_node.SCIENCE_TOPIC]
+    assert options == {"raw": True}
+    callback(bytes(32796))
+    ros.heard[governor_node.BASE_QUALITY_TOPIC][0](SimpleNamespace(rx_kbps=400.0))
+    now_s = governor_node.now_ns() / 1e9
+    hold = node.runner.core.science.update(100.0, now_s, rate_kbps=275.0)
+    assert hold.waiting
+    assert hold.floor_kbps == 275.0
+
+
+def test_the_science_floor_listens_to_nothing_on_baseline(ros, monkeypatch):
+    monkeypatch.setenv("RL_PROFILE", "baseline")
+    ros.overrides = {"science_floor": True}
+    governor_node.GovernorNode()
+    assert governor_node.SCIENCE_TOPIC not in ros.heard
+
+
 @pytest.mark.parametrize(
     ("name", "value"),
     [
@@ -76,6 +109,7 @@ def test_parameter_values_reach_the_decisions(ros):
         ("reliable_headroom_frac", float("nan")),
         ("reliable_headroom_frac", 1),
         ("loss_aware", "yes"),
+        ("science_floor", 1),
     ],
 )
 def test_a_bad_value_stops_the_node_and_names_the_parameter(ros, name, value):

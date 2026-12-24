@@ -13,4 +13,10 @@
     # send lost packets again. At least 0 and below 1, written with a decimal
     # point (0.0, not 0). The 150 kbit/s video floor still applies.
     reliable_headroom_frac: 0.15
-    # Both are read once at start and cannot be changed while the node runs.
+    # What the science reserve means when the capacity estimate falls. Off (the
+    # default), science is the first class to be cut. On, it keeps its reserve
+    # while it has samples to send, or the rate that really arrives if that is
+    # lower; video gets the reserve only while science is idle. The governor then
+    # also listens to the base's link report, about 2 kbit/s on the link.
+    science_floor: false
+    # All are read once at start and cannot be changed while the node runs.
