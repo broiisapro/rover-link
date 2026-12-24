@@ -11,18 +11,26 @@ renderer is exercised before then.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
 
+import pandas as pd
 import pytest
-from rover_link_harness import analysis, publish
+import yaml
+from rover_link_harness import analysis, plots, publish, report, site
+from rover_link_harness.cli import app
+from rover_link_harness.schemas import SUMMARY_COLUMNS
+from rover_link_harness.sweep import load_matrix
+from typer.testing import CliRunner
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PUBLISHED = REPO_ROOT / "results" / "published"
 README = REPO_ROOT / "README.md"
 GATES = REPO_ROOT / "configs" / "gates" / "phase1.yaml"
 QUICK_MATRIX = REPO_ROOT / "configs" / "sweeps" / "quick.yaml"
+FULL_MATRIX = REPO_ROOT / "configs" / "sweeps" / "full.yaml"
 GENERATOR = Path(__file__).resolve().parent / "fixtures" / "quick_sweep" / "make_quick_sweep.py"
 
 BYPASS = {
@@ -68,6 +76,132 @@ def test_publish_then_readme_renders_the_numbers(fixture_sweep: Path, tmp_path: 
     )
     assert "| Condition | Profile | Loss (%) |" in text
     assert text.startswith("# Rover Link") and text.endswith("License text.\n")
+
+
+@pytest.fixture()
+def variant_matrix(tmp_path: Path) -> Path:
+    """The full matrix with one variant of the tuned profile planned as well."""
+    data = yaml.safe_load(FULL_MATRIX.read_text())
+    params = {"encoder_node": {"fec_enabled": False}}
+    data["variants"] = [{"name": "no_fec", "profile": "tuned", "params": params}]
+    path = tmp_path / "matrix.yaml"
+    path.write_text(yaml.safe_dump(data))
+    return path
+
+
+@pytest.fixture()
+def full_sweep(fixture_sweep: Path, tmp_path: Path) -> Path:
+    """An analyzed full-matrix set, three repetitions, plus a variant of the tuned profile."""
+    matrix = load_matrix(FULL_MATRIX)
+    template = pd.read_csv(fixture_sweep / "summary.csv").iloc[0].to_dict()
+    # Different numbers in every cell, so that a mixed-up row or column shows.
+    slowdown = {"baseline": 3.0, "tuned": 1.0, "tuned:no_fec": 0.01}
+    rows = []
+    for index, condition in enumerate(matrix.conditions, 1):
+        for profile, factor in slowdown.items():
+            for rep in (1, 2, 3):
+                rows.append(
+                    template
+                    | {
+                        "condition_id": condition.id,
+                        "profile": profile,
+                        "rep": rep,
+                        "loss_pct": condition.loss_pct,
+                        "loss_model": condition.loss_model,
+                        "delay_ms": condition.delay_ms,
+                        "rate_kbit": condition.rate_kbit,
+                        "teleop_p95_ms": (100.0 + index + 10 * rep) * factor,
+                        "video_stall_pct": (index + rep / 10) * factor,
+                    }
+                )
+    source = tmp_path / "full"
+    source.mkdir()
+    pd.DataFrame(rows, columns=list(SUMMARY_COLUMNS)).to_csv(source / "summary.csv", index=False)
+    meta = {"run_count": len(rows), "condition_count": len(matrix.conditions), "reps": 3}
+    (source / "meta.json").write_text(json.dumps(meta))
+    (source / publish.BYPASS_FILE).write_text(json.dumps(BYPASS))
+    plots.write_plots(rows, source)
+    assert report.main(directory=str(source)) == 0
+    return source
+
+
+def _page_rows(html: str) -> list[list[str]]:
+    body = html.split("<tbody>")[1].split("</tbody>")[0]
+    return [re.findall(r"<td>(.*?)</td>", row) for row in body.split("<tr>")[1:]]
+
+
+def test_readme_site_and_resume_line_agree_on_a_published_full_sweep(
+    full_sweep: Path, variant_matrix: Path, tmp_path: Path
+) -> None:
+    out = tmp_path / "published"
+    readme_path = tmp_path / "README.md"
+    readme_path.write_text(f"{publish.BEGIN_MARKER}\nTBD\n{publish.END_MARKER}\n")
+
+    assert (
+        publish.main(["publish", str(full_sweep), str(out), "--matrix", str(variant_matrix)]) == 0
+    )
+    published_report = (out / "report.md").read_bytes()
+    printed = CliRunner().invoke(app, ["report", str(out), "--resume-line"])
+    assert publish.main(["readme", str(out), str(readme_path)]) == 0
+    assert publish.main(["readme", str(out), str(readme_path), "--check"]) == 0
+    page = site.site(out, tmp_path / "_site", base_url="https://example.com/").index.read_text()
+
+    assert printed.exit_code == 0, printed.output
+    resume = printed.stdout.strip()
+    # l20_d100_r2000 is condition 4 and l5_d100_r800 is condition 14 of the matrix.
+    assert resume == (
+        "Rover Link — teleop p95 124 ms at 20% loss (stock 372 ms); "
+        "video stalls cut 67% under an 800 kbit/s cap; failsafe 520 ms"
+    )
+    # Printing the line rewrites report.md, which must not change the published copy.
+    assert (out / "report.md").read_bytes() == published_report
+    assert b"Runs: 153; conditions: 17; repetitions per profile and condition: 3." in (
+        published_report
+    )
+
+    text = readme_path.read_text()
+    assert text.splitlines()[1] == resume
+    assert f'<p class="resume">{resume}</p>' in page
+    assert "Median over 3 repetitions per cell" in text
+    assert "Medians over 3 repetitions per cell" in page
+
+    readme_rows = [
+        [cell.strip() for cell in line.strip("|").split("|")]
+        for line in text.splitlines()
+        if line.startswith("| l")
+    ]
+    page_rows = _page_rows(page)
+    assert len(readme_rows) == 8
+    assert len(page_rows) == 34
+    assert [row for row in page_rows if row in readme_rows] == readme_rows
+    assert "tuned:" not in text
+    assert "tuned:" not in page
+
+
+def test_a_contended_run_is_refused_at_publish_and_by_the_resume_line(
+    full_sweep: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    frame = pd.read_csv(full_sweep / "summary.csv")
+    cell = (frame["condition_id"] == "l20_d100_r2000") & (frame["profile"] == "tuned")
+    frame.loc[cell & (frame["rep"] == 2), "contended"] = True
+    frame.to_csv(full_sweep / "summary.csv", index=False)
+
+    assert publish.main(["publish", str(full_sweep), str(tmp_path / "published")]) == 1
+    printed = CliRunner().invoke(app, ["report", str(full_sweep), "--resume-line"])
+
+    assert "1 contended cells" in capsys.readouterr().err
+    assert not (tmp_path / "published").exists()
+    assert printed.exit_code == 1
+    assert "resume line refuses contended data: l20_d100_r2000/tuned#2" in printed.output
+
+
+@pytest.mark.skipif(PUBLISHED.is_dir(), reason="results are published")
+def test_readme_shows_no_numbers_before_results_are_published() -> None:
+    text = README.read_text(encoding="utf-8")
+    block = text.split(publish.BEGIN_MARKER)[1].split(publish.END_MARKER)[0]
+
+    assert block.strip().startswith("TBD")
+    assert "teleop p95" not in block
 
 
 @pytest.mark.skipif(
