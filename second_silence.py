@@ -29,7 +29,15 @@ if variant != "as-it-is":
     lines = f"    environment:\n      ZENOH_RUNTIME: {value}\n"
     overlay.write_text(f"services:\n  rover:\n{lines}  base:\n{lines}")
     files = [overlay]
-stack = Compose(repo_root=ROOT, env=env, compose_files=files)
+
+
+class Overlaid(Compose):
+    def command(self, *args):
+        first = super().command()
+        return [*first, *(part for file in files for part in ("-f", str(file))), *args]
+
+
+stack = Overlaid(repo_root=ROOT, env=env)
 
 
 def say(text):
