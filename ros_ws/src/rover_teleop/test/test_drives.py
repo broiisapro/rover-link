@@ -155,6 +155,11 @@ def test_unknown_drive_names_the_ones_that_exist() -> None:
         "drives:\n  a: {jitter_duration_s: 0.0, segments: []}\n",
         "drives:\n  a:\n    jitter_duration_s: 0.0\n    note: x\n    segments:\n"
         "      - {duration_s: 1.0, linear_x: 0.0, angular_z: 0.0}\n",
+        *(
+            "drives:\n  a:\n    jitter_duration_s: 0.0\n    segments:\n"
+            f"      - {{duration_s: 1.0, linear_x: {value}, angular_z: 0.0}}\n"
+            for value in (".nan", ".inf")
+        ),
     ],
 )
 def test_malformed_drives_are_rejected(tmp_path, drives: str) -> None:
