@@ -194,4 +194,7 @@ Where this note differs from the text above, the note is right.
   | `sim_node` | `cmd_timeout_ms` | 500 | how long a command drives the rover after it was sent; 0 means no limit |
 
   The two heartbeat options are for lossy links. Neither has been measured on a quiet machine yet, so both are off. The 500 ms failsafe is not a setting.
+- **The operator is not the only driver any more.** "While not `ARMED`, commanded velocity is zero" holds for the operator's commands. When the mode manager runs and the link stays lost, Nav2 drives the rover back although the state is `LINK_LOSS`; the operator's e-stop still stops it. Without a mode manager nothing changes. [Epic 11](epic-11-autonomy-handoff.md) has the rules.
+- **One more command for the base.** `rover_teleop/resume_node` gives control back to the operator after the rover drove itself. It is run by hand and is not part of the launch file.
+- **A clock that is set back no longer hides a lost link.** The failsafe then counts the silence from that moment, so it trips 500 ms later at the latest, and a command whose age comes out negative no longer drives the rover. Before, both counted as fresh until the clock had caught up.
 - **Every heartbeat carries the operator's e-stop state** (`estop_engaged`), as described above under "The operator's stop travels twice".

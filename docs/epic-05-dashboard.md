@@ -57,4 +57,5 @@ Where this note differs from the text above, the note is right.
   | `/rover/breadcrumbs` | the places with a good link | with every new one |
   | `/rover/nav_goal` | where the rover is driving itself | while it returns |
 
+- **Video bitrate with error correction on.** Frames then travel as `VideoShard` and no `VideoFrame` is sent. Both bitrate curves are read from the shards, one point per frame; the received one counts parity too. The target needs a sender that fills `bitrate_kbps`: while it is 0 there is no target curve, and `rrd-check` reports 11 of 12.
 - **Layout.** Still six views. Breadcrumbs and the goal are drawn on the trajectory; the last view is now "States and modes" and also lists the two modes.
