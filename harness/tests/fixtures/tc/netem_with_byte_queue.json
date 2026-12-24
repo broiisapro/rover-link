@@ -1,0 +1,1 @@
+[{"kind":"netem","handle":"1:","root":true,"refcnt":11,"options":{"limit":10000,"delay":{"delay":0.1,"jitter":0,"correlation":0},"loss-random":{"loss":0.05,"correlation":0},"ecn":false,"gap":0}},{"kind":"tbf","handle":"10:","parent":"1:1","options":{"rate":250000,"burst":1600,"lat":96552}}]
