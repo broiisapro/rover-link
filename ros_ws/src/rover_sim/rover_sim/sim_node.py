@@ -4,10 +4,11 @@ Integrates differential-drive kinematics at 50 Hz from the latest accepted
 ``TeleopCommand``; commands older than 300 ms are discarded with a log line.
 A link-loss watchdog zeroes the commanded velocity when no heartbeat arrives
 for 500 ms and re-arms after 1.0 s of continuous healthy heartbeats; an
-explicit ``EStop(engaged=true)`` wins and is only cleared by
-``EStop(engaged=false)``. The base republishes the operator state every
-second, so an identical repeat is dropped by ``EstopGate`` before it reaches
-the watchdog: it produces no event and no state change.
+operator e-stop wins, arrives by ``EStop(engaged=true)`` or by any heartbeat,
+whichever is first, and is only cleared by ``EStop(engaged=false)``. The base
+repeats the operator state all the time, so ``EstopGate`` drops repeats and
+leftovers from before the last change before they reach the watchdog: they
+produce no event and no state change.
 
 ``RoverState`` is published at the current telemetry tier (parameter
 ``tier_hz``, 10, 5 or 2 Hz, changeable at runtime) and every published state
@@ -151,11 +152,13 @@ def main() -> None:
                 }
             )
             watchdog.on_heartbeat(t_recv_ns)
+            if estop_gate.heartbeat(bool(message.estop_engaged), message.t_sent_ns):
+                watchdog.on_estop(t_recv_ns, engaged=True)
             log_estop_events()
 
         def on_estop(message: EStop) -> None:
             engaged = bool(message.engaged)
-            if not estop_gate.accept(engaged):
+            if not estop_gate.accept(engaged, message.t_sent_ns):
                 return
             watchdog.on_estop(events.now_ns(), engaged)
             log_estop_events()

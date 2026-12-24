@@ -99,6 +99,14 @@ outage stays behind the plan by the distance it missed.
   state and heartbeats never clear it; leaving it returns to `ARMED` and the
   next tick re-evaluates the link, so a clear during a blackout is immediately
   followed by `failsafe_engaged`.
+- **The operator's stop travels twice.** The e-stop command is reliable, so on
+  a lossy link it can wait behind retransmissions for many seconds, while
+  heartbeats keep arriving and keep the failsafe quiet. Every heartbeat
+  therefore carries the operator's state too, and the rover stops on whichever
+  arrives first. A heartbeat never lifts a stop; that takes the command. Because
+  the two paths overtake each other, `EstopGate` orders messages by the base's
+  send stamp: a heartbeat sent before the last clear can't engage the stop
+  again, and a "not engaged" repeat sent before the stop can't undo it.
 - **Initial latched e-stop.** `heartbeat_node` publishes one `EStop` with
   `reason: initial_state` at startup. Readiness requires one message per
   subscribed topic on a fresh stack, and the command is transient-local, so a
