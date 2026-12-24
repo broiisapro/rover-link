@@ -126,36 +126,62 @@ def details(monkeypatch):
     return importlib.import_module("quiet_session_details")
 
 
+def write_cell(root: Path, rep: int, frames: list[dict], science: int = 0, setting="tuned") -> Path:
+    """One finished cell of the block c04, measured from 100 to 200 ns."""
+    folder = root / "c04" / "c04_l5_d100_r800" / setting.replace(":", "--") / f"rep{rep:02}"
+    for side in ("rover", "base"):
+        (folder / side).mkdir(parents=True)
+    condition = {"condition_id": "c04_l5_d100_r800", "rep": rep}
+    condition["profile"], _, variant = setting.partition(":")
+    condition["variant"] = variant or None
+    condition |= {"t_warm_ns": 100, "t_end_ns": 200}
+    (folder / "condition.json").write_text(json.dumps(condition))
+    (folder / "host_stats.json").write_text(
+        json.dumps({"load_avg_samples": [2.5, 9.0], "load_avg_max": 9.0})
+    )
+    (folder / "rover" / "video_tx.jsonl").write_text("\n".join(map(json.dumps, frames)))
+    samples = [{"seq": n, "t_sent_ns": 50 if n == 0 else 150} for n in range(science + 1)]
+    samples.append(samples[-1])  # a duplicate
+    (folder / "base" / "science_rx.jsonl").write_text("\n".join(map(json.dumps, samples)))
+    for side, restarts in (("rover", rep - 1), ("base", 1)):
+        events = [{"event": "session_lost", "t_ns": 20}]
+        events += [{"event": "router_restarted", "t_ns": 30}] * restarts
+        text = "".join(json.dumps(event) + "\n" for event in events)
+        (folder / side / "zenoh_events.jsonl").write_text(text)
+    return folder
+
+
+def frame(seq: int, t_sent_ns: int, kbps: int, captured: int | None = None) -> dict:
+    """A line of video_tx.jsonl. The second copy of a frame has the same capture time."""
+    captured = t_sent_ns - 5 if captured is None else captured
+    line = {"frame_seq": seq, "t_capture_ns": captured, "t_sent_ns": t_sent_ns}
+    return line | {"bitrate_kbps": kbps, "stream": "full"}
+
+
+def write_summary(root: Path, rows: list[dict]) -> None:
+    key = {"condition_id": "c04_l5_d100_r800", "profile": "tuned"}
+    rows = [key | {"rep": rep} | row for rep, row in enumerate(rows, 1)]
+    with open(root / "c04" / "summary.csv", "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def table(root: Path, name: str) -> list[dict]:
+    with open(root / "details" / name) as handle:
+        return list(csv.DictReader(handle))
+
+
 def test_details(details, tmp_path, capsys):
     def cell(rep: int, stall: float, low_frames: int, science: int, setting="tuned"):
-        folder = tmp_path / "c04" / "c04_l5_d100_r800" / setting.replace(":", "--") / f"rep{rep:02}"
-        for side in ("rover", "base"):
-            (folder / side).mkdir(parents=True)
-        condition = {"condition_id": "c04_l5_d100_r800", "rep": rep}
-        condition["profile"], _, variant = setting.partition(":")
-        condition["variant"] = variant or None
-        condition |= {"t_warm_ns": 100, "t_end_ns": 200}
-        (folder / "condition.json").write_text(json.dumps(condition))
-        (folder / "host_stats.json").write_text(
-            json.dumps({"load_avg_samples": [2.5, 9.0], "load_avg_max": 9.0})
-        )
         rates = [300] * low_frames + [400, *[800] * 9][: 10 - low_frames]
         # One frame and one sample from the warm-up, which must not count.
-        frames = [{"t_sent_ns": 50, "bitrate_kbps": 100}]
-        frames += [{"t_sent_ns": 100 + i, "bitrate_kbps": rate} for i, rate in enumerate(rates)]
-        (folder / "rover" / "video_tx.jsonl").write_text("\n".join(map(json.dumps, frames)))
-        samples = [{"seq": n, "t_sent_ns": 50 if n == 0 else 150} for n in range(science + 1)]
-        samples.append(samples[-1])  # a duplicate
-        (folder / "base" / "science_rx.jsonl").write_text("\n".join(map(json.dumps, samples)))
-        for side, restarts in (("rover", rep - 1), ("base", 1)):
-            events = [{"event": "session_lost", "t_ns": 20}]
-            events += [{"event": "router_restarted", "t_ns": 30}] * restarts
-            text = "".join(json.dumps(event) + "\n" for event in events)
-            (folder / side / "zenoh_events.jsonl").write_text(text)
+        frames = [frame(1, 50, 100)]
+        frames += [frame(2 + i, 100 + i, rate) for i, rate in enumerate(rates)]
+        write_cell(tmp_path, rep, frames, science, setting)
         return {
-            "condition_id": "c04_l5_d100_r800",
-            "profile": setting,
             "rep": rep,
+            "profile": setting,
             "video_stall_pct": stall,
             "teleop_p95_ms": "",
             "failsafe_trips": rep - 1,
@@ -168,14 +194,11 @@ def test_details(details, tmp_path, capsys):
         cell(3, 20, 10, 9),
         cell(1, 5, 1, 3, "tuned:low1"),
     ]
-    with open(tmp_path / "c04" / "summary.csv", "w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+    write_summary(tmp_path, rows)
 
     details.main([str(tmp_path)])
 
-    cells = list(csv.DictReader(open(tmp_path / "details" / "cells.csv")))
+    cells = table(tmp_path, "cells.csv")
     assert [(c["profile"], c["rep"]) for c in cells][:3] == [("tuned", str(n)) for n in (1, 2, 3)]
     second = cells[1]
     assert (second["video_low_300_pct"], second["video_low_400_pct"]) == ("50.0", "60.0")
@@ -184,7 +207,7 @@ def test_details(details, tmp_path, capsys):
     assert (second["load_before"], second["load_max"]) == ("2.5", "9.0")
     assert second["video_stall_pct"] == "10"
 
-    tuned, low1 = csv.DictReader(open(tmp_path / "details" / "medians.csv"))
+    tuned, low1 = table(tmp_path, "medians.csv")
     assert (tuned["profile"], tuned["reps"], tuned["contended"]) == ("tuned", "3", "1")
     assert float(tuned["video_stall_pct"]) == 20
     # The rule for the failsafe is about every repeat, and a tie about their spread.
@@ -194,6 +217,23 @@ def test_details(details, tmp_path, capsys):
     assert tuned["teleop_p95_ms"] == ""
     assert low1["reps"] == "1"
     assert "4 cells" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "name", ["rover/video_tx.jsonl", "base/science_rx.jsonl", "base/zenoh_events.jsonl"]
+)
+def test_details_reads_a_log_whose_last_line_is_half_written(details, tmp_path, name):
+    """A node that is killed leaves such a line behind."""
+    folder = write_cell(tmp_path, 1, [frame(1, 110, 300), frame(2, 120, 800)], science=3)
+    write_summary(tmp_path, [{"contended": False}])
+    with open(folder / name, "a") as handle:
+        handle.write('\n{"frame_seq":3,"t_sen')
+
+    details.main([str(tmp_path)])
+
+    (cell,) = table(tmp_path, "cells.csv")
+    assert cell["video_low_300_pct"] == "50.0"
+    assert (cell["science_arrived"], cell["router_restarts"]) == ("3", "1")
 
 
 def test_details_without_results_is_an_error(details, tmp_path):

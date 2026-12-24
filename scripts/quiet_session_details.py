@@ -25,7 +25,7 @@ import sys
 from pathlib import Path
 
 import pandas as pd
-from rover_link_harness.metrics import profile_label
+from rover_link_harness.metrics import _read_jsonl, profile_label
 
 LOW_RATES_KBPS = (300, 400)  # where some video settings start to act
 KEY = ["condition_id", "profile", "rep"]
@@ -34,19 +34,15 @@ NOT_MEASURED = {"loss_pct", "loss_model", "delay_ms", "jitter_ms", "rate_kbit", 
 
 
 def records(path: Path, lo: int, hi: int) -> list[dict]:
-    if not path.exists():
-        return []
-    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    return [row for row in rows if lo <= row["t_sent_ns"] <= hi]
+    return [row for row in _read_jsonl(path) if lo <= row["t_sent_ns"] <= hi]
 
 
 def router_restarts(folder: Path) -> int:
-    count = 0
-    for side in ("rover", "base"):
-        path = folder / side / "zenoh_events.jsonl"
-        lines = path.read_text().splitlines() if path.exists() else []
-        count += sum(json.loads(line)["event"] == "router_restarted" for line in lines if line)
-    return count
+    return sum(
+        event["event"] == "router_restarted"
+        for side in ("rover", "base")
+        for event in _read_jsonl(folder / side / "zenoh_events.jsonl")
+    )
 
 
 def cell_details(folder: Path) -> dict:
