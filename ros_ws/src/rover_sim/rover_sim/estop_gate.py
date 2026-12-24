@@ -1,4 +1,4 @@
-"""Repeated e-stop state filtering at the rover (decision K35).
+"""Repeated e-stop state filtering at the rover.
 
 The base republishes the current ``EStop`` at 1 Hz so a late subscriber learns
 the operator state. The rover only forwards a state change to the watchdog;
