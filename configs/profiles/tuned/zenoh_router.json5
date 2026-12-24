@@ -633,7 +633,7 @@
         /// Tuned: 60 s with four keep-alives per lease (one every 15 s).
         /// A lossy reliable stream can make no progress for longer than 10 s
         /// while TCP backs off and a 32 KiB science sample waits behind video
-        /// traffic; with the wave-03 10 s lease the peer declared that link
+        /// traffic; with the earlier 10 s lease the peer declared that link
         /// dead and reconnected, which cost every class delivery. A real link
         /// outage is detected by the 500 ms heartbeat watchdog, not by this
         /// lease, so the transport may wait for the stream to recover.
