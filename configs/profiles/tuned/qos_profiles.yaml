@@ -1,5 +1,5 @@
-# Tuned profile: per-class QoS plus Zenoh priority and congestion control
-# (PRD section 9). Overrides apply to topics that differ from their class.
+# Tuned profile: per-class QoS plus Zenoh priority and congestion control.
+# Overrides apply to topics that differ from their class.
 classes:
   estop:
     reliability: reliable

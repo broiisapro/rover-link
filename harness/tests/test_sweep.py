@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 from rover_link_harness import sweep
 from rover_link_harness.compose import Compose
 from rover_link_harness.impair.base import ImpairError
+from rover_link_harness.metrics import BAG_REQUIRED_TOPICS
 from rover_link_harness.schemas import ConditionParams, GEParams, Readback
 from rover_link_harness.sweep import (
     CellContext,
     CellSpec,
     HostStatsCollector,
+    QuietWait,
+    bag_regex,
     expand_cells,
     load_matrix,
     run_cell,
@@ -128,7 +133,7 @@ class FakeRun:
             return _completed(
                 commands,
                 stdout=(
-                    '{"Name":"rl-agent-d-rover-1","CPUPerc":"12.50%",'
+                    '{"Name":"rover-link-rover-1","CPUPerc":"12.50%",'
                     '"MemUsage":"120.0MiB / 15.6GiB"}\n'
                 ),
             )
@@ -206,6 +211,13 @@ class ContextFactory:
             clock=self.clock,
             collector_factory=self.collector_factory,
         )
+
+
+def finish_cell(ctx: CellContext, cell: CellSpec) -> Path:
+    """Run a fake cell to the end and return its output folder."""
+    ok, reason = run_cell(ctx, cell)
+    assert ok, reason
+    return ctx.out_root / cell.relpath()
 
 
 def first_cell(matrix_path: Path, condition: str, profile: str, rep: int = 1) -> CellSpec:
@@ -429,10 +441,26 @@ def test_cell_timing_and_bags(tmp_path):
     assert factory.runner.called("exec -d -T rover ros2 bag record -s mcap")
     assert factory.runner.called("exec -d -T base ros2 bag record -s mcap")
     assert factory.runner.called(
-        "--regex /rl/.* -o /runs/test-run/c05_l40_d300_r1000/baseline/rep01/bag_rover"
+        f"--regex {bag_regex('rover')}"
+        " -o /runs/test-run/c05_l40_d300_r1000/baseline/rep01/bag_rover"
     )
     assert factory.runner.called("exec -T rover pkill -INT -f")
     assert factory.runner.called("exec -T base pkill -INT -f")
+
+
+def test_a_side_records_only_what_it_sends_or_uses():
+    """Recording a topic is subscribing to it, so it would cross the measured link."""
+    topics = yaml.safe_load((REPO_ROOT / "configs" / "topics.yaml").read_text())["topics"]
+    for side in ("rover", "base"):
+        recorded = {t["name"] for t in topics if re.search(bag_regex(side), t["name"])}
+        assert recorded == {t["name"] for t in topics if side == t["pub"] or side in t["sub"]}
+        assert set(BAG_REQUIRED_TOPICS) <= recorded
+    # The decoded pictures for the dashboard: 58 kB each, made and used on the base.
+    assert not re.search(bag_regex("rover"), "/rl/video/thumb")
+    assert re.search(bag_regex("base"), "/rl/video/thumb")
+    # A name that only starts or ends like a recorded one is not recorded.
+    assert not re.search(bag_regex("base"), "/rl/video/thumb_other")
+    assert not re.search(bag_regex("base"), "/other/rl/video/thumb")
 
 
 def test_resume_skips_done_cells(tmp_path):
@@ -441,14 +469,53 @@ def test_resume_skips_done_cells(tmp_path):
     matrix = load_matrix(QUICK)
     cells = expand_cells(matrix, reps=1)[:4]
     for cell in cells:
-        done_dir = factory.out_root / cell.relpath()
-        done_dir.mkdir(parents=True)
-        (done_dir / "done.marker").write_text("done\n", encoding="utf-8")
+        finish_cell(ctx, cell)
+    factory.backend.applied.clear()
+    factory.collectors.clear()
 
     done = run_cells(ctx, cells, resume=True)
     assert done == 4
     assert factory.backend.applied == []
     assert not factory.collectors
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("image_id", "sha256:rebuilt", "another image"),
+        ("git_sha", "f00d", "another commit"),
+        ("seed", 8, "another seed"),
+        ("warmup_s", 9.0, "different settings"),
+        ("duration_s", 9.0, "different settings"),
+    ],
+)
+def test_resume_never_mixes_two_versions(tmp_path, capsys, field, value, reason):
+    """Else a rebuild with a changed default leaves old and new cells in one table."""
+    factory = ContextFactory(tmp_path)
+    ctx = factory.context()
+    cell = expand_cells(load_matrix(QUICK), reps=1)[0]
+    finish_cell(ctx, cell)
+    ctx.run_id = "second-run"
+    setattr(ctx, field, value)
+    assert run_cells(ctx, [cell], resume=True) == 1
+    assert f"it was measured with {reason}" in capsys.readouterr().out
+    assert run_cells(ctx, [cell], resume=True) == 1
+    assert "SKIP (done)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("waits", [True, False])
+def test_resume_repairs_contended_cells_when_it_waits_for_quiet(tmp_path, capsys, waits):
+    factory = ContextFactory(tmp_path)
+    ctx = factory.context()
+    cell = expand_cells(load_matrix(QUICK), reps=1)[0]
+    stats_path = finish_cell(ctx, cell) / "host_stats.json"
+    stats = json.loads(stats_path.read_text())
+    stats_path.write_text(json.dumps(stats | {"load_avg_max": 9.0}))
+    ctx.run_id = "second-run"
+    # Without the wait it would only measure the same busy machine again.
+    ctx.quiet = QuietWait(max_load=5.0, max_wait_s=0.0) if waits else None
+    assert run_cells(ctx, [cell], resume=True) == 1
+    assert ("the machine was busy" in capsys.readouterr().out) == waits
 
 
 def test_failing_cell_is_recorded_and_sweep_continues(tmp_path, capsys):
@@ -481,9 +548,8 @@ def test_main_sweep_resume_prints_complete_line(tmp_path, capsys):
     factory = ContextFactory(tmp_path)
     matrix = load_matrix(QUICK)
     for cell in expand_cells(matrix, reps=1):
-        done_dir = factory.out_root / cell.relpath()
-        done_dir.mkdir(parents=True)
-        (done_dir / "done.marker").write_text("done\n", encoding="utf-8")
+        finish_cell(factory.context(), cell)
+    factory.backend.applied.clear()
 
     code = sweep.main(
         action="sweep",
@@ -502,6 +568,7 @@ def test_main_sweep_resume_prints_complete_line(tmp_path, capsys):
     )
     assert code == 0
     assert capsys.readouterr().out.splitlines()[-1] == "SWEEP COMPLETE: 12/12 cells"
+    assert factory.backend.applied == []
 
 
 def test_main_run_condition_selects_one_cell(tmp_path, capsys):
@@ -552,7 +619,7 @@ def test_host_stats_collector_parses_uptime_and_stats(tmp_path):
     assert collector.load_samples == [3.5]
     assert len(collector.docker_stats) == 1
     entry = collector.docker_stats[0]
-    assert entry["name"] == "rl-agent-d-rover-1"
+    assert entry["name"] == "rover-link-rover-1"
     assert entry["cpu_pct"] == pytest.approx(12.5)
     assert entry["mem_mib"] == pytest.approx(120.0)
 

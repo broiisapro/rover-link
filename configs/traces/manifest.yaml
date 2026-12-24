@@ -1,0 +1,137 @@
+# Public LTE traces used by the realism sweeps, pinned by SHA-256.
+#
+# These are phone-network recordings. They are rescaled before use and say
+# nothing about a rover's radio.
+#
+# traces:     id, kind (mahimahi | raca4g), url, sha256 of the trace itself,
+#             license, attribution, mobility. A trace inside an archive also
+#             has `member` and `archive_sha256`; one with a committed copy has
+#             `sample`, a path under harness/tests/fixtures/traces.
+# synthetic:  made by rover_link_harness/traces/synthetic.py from the seed;
+#             the SHA-256 is of the generated file.
+#
+# `license: unconfirmed` means the file is downloaded when it's needed and
+# never committed. See ATTRIBUTION.md.
+#
+# Mahimahi's *-LTE-short files are exact excerpts of the *-LTE-driving files,
+# so they aren't listed: using both would count one recording twice.
+traces:
+  - id: att-lte-driving-down
+    kind: mahimahi
+    url: https://raw.githubusercontent.com/ravinet/mahimahi/f1346c38c415abfc98626dd82450f49a57033603/traces/ATT-LTE-driving.down
+    sha256: 73c58f41bf7a3f0fac82810ca61307521be1cf6b77a0e98093fd340bddfd161f
+    license: unconfirmed
+    attribution: "Distributed with Mahimahi, whose README credits: K. Winstein, A. Sivaraman, H. Balakrishnan, Stochastic Forecasts Achieve High Throughput and Low Delay over Cellular Networks, NSDI 2013"
+    mobility: driving
+  - id: att-lte-driving-2016-down
+    kind: mahimahi
+    url: https://raw.githubusercontent.com/ravinet/mahimahi/f1346c38c415abfc98626dd82450f49a57033603/traces/ATT-LTE-driving-2016.down
+    sha256: 24a40538340de991e0a6595aefc381b11a3da0446176e69b51750707a57b0344
+    license: unconfirmed
+    attribution: "Distributed with Mahimahi, whose README credits: K. Winstein, A. Sivaraman, H. Balakrishnan, Stochastic Forecasts Achieve High Throughput and Low Delay over Cellular Networks, NSDI 2013"
+    mobility: driving
+  - id: tmobile-lte-driving-down
+    kind: mahimahi
+    url: https://raw.githubusercontent.com/ravinet/mahimahi/f1346c38c415abfc98626dd82450f49a57033603/traces/TMobile-LTE-driving.down
+    sha256: d48ff134fc29c36cc3c3dee203464246bd698f0faede42534a27b0cbe3057055
+    license: unconfirmed
+    attribution: "Distributed with Mahimahi, whose README credits: K. Winstein, A. Sivaraman, H. Balakrishnan, Stochastic Forecasts Achieve High Throughput and Low Delay over Cellular Networks, NSDI 2013"
+    mobility: driving
+  - id: tmobile-lte-driving-up
+    kind: mahimahi
+    url: https://raw.githubusercontent.com/ravinet/mahimahi/f1346c38c415abfc98626dd82450f49a57033603/traces/TMobile-LTE-driving.up
+    sha256: 556620f1c11a61c7766678b08325ef4fc8d1bd774fbc98fb96854ae3d3795b61
+    license: unconfirmed
+    attribution: "Distributed with Mahimahi, whose README credits: K. Winstein, A. Sivaraman, H. Balakrishnan, Stochastic Forecasts Achieve High Throughput and Low Delay over Cellular Networks, NSDI 2013"
+    mobility: driving
+  - id: verizon-lte-driving-down
+    kind: mahimahi
+    url: https://raw.githubusercontent.com/ravinet/mahimahi/f1346c38c415abfc98626dd82450f49a57033603/traces/Verizon-LTE-driving.down
+    sha256: 79f1860b7b195496d7d388d090edb3eaa9cecbbdfb489bf4a5a73d95d8c2e7ce
+    license: unconfirmed
+    attribution: "Distributed with Mahimahi, whose README credits: K. Winstein, A. Sivaraman, H. Balakrishnan, Stochastic Forecasts Achieve High Throughput and Low Delay over Cellular Networks, NSDI 2013"
+    mobility: driving
+  - id: verizon-lte-driving-up
+    kind: mahimahi
+    url: https://raw.githubusercontent.com/ravinet/mahimahi/f1346c38c415abfc98626dd82450f49a57033603/traces/Verizon-LTE-driving.up
+    sha256: 669840f626966d7490a27629d4227eb2a866d40f104a6217c53b3f4b5a207d1f
+    license: unconfirmed
+    attribution: "Distributed with Mahimahi, whose README credits: K. Winstein, A. Sivaraman, H. Balakrishnan, Stochastic Forecasts Achieve High Throughput and Low Delay over Cellular Networks, NSDI 2013"
+    mobility: driving
+  - id: raca-static-1
+    kind: raca4g
+    url: https://zenodo.org/api/records/1219679/files/LTE_Dataset.zip/content
+    archive_sha256: 45e95f8a6934da230067803983b45b20e5dfb0179431d43902c8193db770e6bd
+    member: Dataset/static/A_2018.01.27_13.58.29.csv
+    sha256: b0ae7144d1fb0dfef95b2de49fac181d6ca732d0ea7d6833be5295bbc4fd7781
+    license: CC-BY-4.0
+    attribution: "D. Raca, J. J. Quinlan, A. H. Zahran, C. J. Sreenan, Beyond Throughput: a 4G LTE Dataset with Channel and Context Metrics, ACM MMSys 2018, doi:10.5281/zenodo.1219679"
+    mobility: static
+    sample: raca4g/static_A_2018.01.27_13.58.29.csv
+  - id: raca-pedestrian-1
+    kind: raca4g
+    url: https://zenodo.org/api/records/1219679/files/LTE_Dataset.zip/content
+    archive_sha256: 45e95f8a6934da230067803983b45b20e5dfb0179431d43902c8193db770e6bd
+    member: Dataset/pedestrian/A_2017.12.03_14.31.44.csv
+    sha256: 2d3fe22c22a13e50bc951b7082dabf1d7d68cc75e6d8812542ab2085eff9ab63
+    license: CC-BY-4.0
+    attribution: "D. Raca, J. J. Quinlan, A. H. Zahran, C. J. Sreenan, Beyond Throughput: a 4G LTE Dataset with Channel and Context Metrics, ACM MMSys 2018, doi:10.5281/zenodo.1219679"
+    mobility: pedestrian
+    sample: raca4g/pedestrian_A_2017.12.03_14.31.44.csv
+  - id: raca-car-1
+    kind: raca4g
+    url: https://zenodo.org/api/records/1219679/files/LTE_Dataset.zip/content
+    archive_sha256: 45e95f8a6934da230067803983b45b20e5dfb0179431d43902c8193db770e6bd
+    member: Dataset/car/A_2017.12.09_12.51.07.csv
+    sha256: 2a08db28171cd9c98dfac2f757f06c942d85d12f245f82c945aa5d9e2981419d
+    license: CC-BY-4.0
+    attribution: "D. Raca, J. J. Quinlan, A. H. Zahran, C. J. Sreenan, Beyond Throughput: a 4G LTE Dataset with Channel and Context Metrics, ACM MMSys 2018, doi:10.5281/zenodo.1219679"
+    mobility: car
+    sample: raca4g/car_A_2017.12.09_12.51.07.csv
+  - id: raca-car-2
+    kind: raca4g
+    url: https://zenodo.org/api/records/1219679/files/LTE_Dataset.zip/content
+    archive_sha256: 45e95f8a6934da230067803983b45b20e5dfb0179431d43902c8193db770e6bd
+    member: Dataset/car/B_2018.01.18_10.39.29.csv
+    sha256: c958c70f09180d68fe1d74906a4d9b35eb3b552565ecb4c6f43a158c9967e34a
+    license: CC-BY-4.0
+    attribution: "D. Raca, J. J. Quinlan, A. H. Zahran, C. J. Sreenan, Beyond Throughput: a 4G LTE Dataset with Channel and Context Metrics, ACM MMSys 2018, doi:10.5281/zenodo.1219679"
+    mobility: car
+    sample: raca4g/car_B_2018.01.18_10.39.29.csv
+  - id: raca-bus-1
+    kind: raca4g
+    url: https://zenodo.org/api/records/1219679/files/LTE_Dataset.zip/content
+    archive_sha256: 45e95f8a6934da230067803983b45b20e5dfb0179431d43902c8193db770e6bd
+    member: Dataset/bus/A_2018.01.27_10.58.49.csv
+    sha256: e24bdba73aa50a7f9420d52fea3592dc0032f1d538d14b2e840c7903625e9edc
+    license: CC-BY-4.0
+    attribution: "D. Raca, J. J. Quinlan, A. H. Zahran, C. J. Sreenan, Beyond Throughput: a 4G LTE Dataset with Channel and Context Metrics, ACM MMSys 2018, doi:10.5281/zenodo.1219679"
+    mobility: bus
+    sample: raca4g/bus_A_2018.01.27_10.58.49.csv
+  - id: raca-train-1
+    kind: raca4g
+    url: https://zenodo.org/api/records/1219679/files/LTE_Dataset.zip/content
+    archive_sha256: 45e95f8a6934da230067803983b45b20e5dfb0179431d43902c8193db770e6bd
+    member: Dataset/train/A_2018.02.05_15.07.33.csv
+    sha256: 61e9341e15df5b2211aa97fbfc4a6e97002c9feca87900af7e2e29b6db9cec9d
+    license: CC-BY-4.0
+    attribution: "D. Raca, J. J. Quinlan, A. H. Zahran, C. J. Sreenan, Beyond Throughput: a 4G LTE Dataset with Channel and Context Metrics, ACM MMSys 2018, doi:10.5281/zenodo.1219679"
+    mobility: train
+    sample: raca4g/train_A_2018.02.05_15.07.33.csv
+synthetic:
+  - id: synthetic-steady
+    kind: mahimahi
+    seed: 1
+    duration_s: 180
+    outages: false
+    sha256: 83f554d24263a066757f68ed29bbba74163f78c2d5fbcdbfd3e68376f5011d01
+    license: Apache-2.0
+    attribution: "Generated by this repository"
+  - id: synthetic-outages
+    kind: mahimahi
+    seed: 2
+    duration_s: 180
+    outages: true
+    sha256: 76d61bfcd70b9b3239e50a1ffb4c9f2639fb760fc3e107b3662d3210423f9473
+    license: Apache-2.0
+    attribution: "Generated by this repository"
