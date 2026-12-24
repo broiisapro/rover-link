@@ -157,6 +157,7 @@ jobs:
         id: all_tests
         if: needs.changes.outputs.stack != 'false' && steps.netem.outputs.available != 'false'
         run: make test-integration
+      # Some of these files are still to come; an unknown one does no harm.
       - name: integration tests that do not need netem
         id: some_tests
         if: steps.netem.outputs.available == 'false'
@@ -169,6 +170,11 @@ jobs:
             --ignore=tests/integration/test_heartbeat_estop.py \
             --ignore=tests/integration/test_radio_health.py \
             --ignore=tests/integration/test_abr_closed_loop.py \
+            --ignore=tests/integration/test_autonomy_resume.py \
+            --ignore=tests/integration/test_dual_profile.py \
+            --ignore=tests/integration/test_fec.py \
+            --ignore=tests/integration/test_realism_cell.py \
+            --ignore=tests/integration/test_trace_player.py \
             --ignore=tests/integration/test_session_stability.py \
             --ignore=tests/integration/test_video_resilience.py \
             --ignore=tests/integration/test_zenoh_priority.py
