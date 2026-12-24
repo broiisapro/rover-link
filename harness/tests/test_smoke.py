@@ -10,7 +10,8 @@ import yaml
 from rover_link_harness.cli import app
 from typer.testing import CliRunner
 
-CI_WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
+ROOT = Path(__file__).resolve().parents[2]
+CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
 
 def test_version_output() -> None:
@@ -193,7 +194,7 @@ def test_stack_steps_are_skipped_only_on_a_clear_no() -> None:
         "load sch_netem and probe again": "steps.probe.outputs.available == 'false'",
         "integration tests": f"{stack} && steps.netem.outputs.available != 'false'",
         "integration tests that do not need netem": "steps.netem.outputs.available == 'false'",
-        "smoke gate": f"{stack} && steps.netem.outputs.available != 'false'",
+        "smoke gate": f"matrix.part == 1 && {stack} && steps.netem.outputs.available != 'false'",
         "keep the logs of a failed run": "failure()",
         "summary": f"always() && {stack}",
     }
@@ -206,27 +207,46 @@ def test_stack_steps_are_skipped_only_on_a_clear_no() -> None:
     assert {"probe", "modprobe", "netem"} <= ids
 
 
-def test_runners_without_netem_skip_every_test_that_impairs_the_link(tmp_path: Path) -> None:
-    """Runs the step's own script, with a stand-in for uv that prints its arguments."""
-    (step,) = [
-        step
-        for step in _ci_workflow()["jobs"]["integration-smoke"]["steps"]
-        if step.get("name") == "integration tests that do not need netem"
-    ]
+def _part(tmp_path: Path, part: int, parts: int, *options: str) -> set[str]:
+    """The files one machine would test, from the script itself with a stand-in for uv."""
     fake = tmp_path / "uv"
     fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
     fake.chmod(0o755)
-    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
-    root = CI_WORKFLOW.parents[2]
-    bash = next((b for b in ("/opt/homebrew/bin/bash", "/usr/bin/bash") if Path(b).exists()), None)
-    if bash is None:
-        pytest.skip("needs bash 4 or newer")
+    (tmp_path / "tests").unlink(missing_ok=True)
+    (tmp_path / "tests").symlink_to(ROOT / "tests")
     ran = subprocess.run(
-        [bash, "-e", "-c", step["run"]], cwd=root, env=env, capture_output=True, text=True
+        [ROOT / ".github/integration-tests.sh", str(part), str(parts), *options],
+        cwd=tmp_path,
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
     )
     assert ran.returncode == 0, ran.stderr
-    skipped = set(re.findall(r"^--ignore=(\S+)$", ran.stdout, re.MULTILINE))
+    given = re.findall(r"^tests/integration/test_\w+\.py$", ran.stdout, re.MULTILINE)
+    assert len(given) == len(set(given))
+    return set(given)
+
+
+def test_the_machines_together_run_every_integration_test_once(tmp_path: Path) -> None:
+    job = _ci_workflow()["jobs"]["integration-smoke"]
+    parts = job["strategy"]["matrix"]["part"]
+    assert parts == list(range(1, len(parts) + 1))
+    assert job["env"]["PARTS"] == "${{ strategy.job-total }}"
+    dealt = [_part(tmp_path, part, len(parts)) for part in parts]
+    files = {f"tests/integration/{f.name}" for f in (ROOT / "tests/integration").glob("test_*.py")}
+    assert set().union(*dealt) == files
+    assert sum(map(len, dealt)) == len(files)
+
+
+def test_runners_without_netem_skip_every_test_that_impairs_the_link(tmp_path: Path) -> None:
+    runs = _part(tmp_path, 1, 1, "--without-netem")
     for name in ("netem_apply", "bypass", "sweep_smoke", "session_stability", "zenoh_priority"):
-        assert f"tests/integration/test_{name}.py" in skipped
+        assert f"tests/integration/test_{name}.py" not in runs
     # And the rest does run.
-    assert "tests/integration/test_stack_smoke.py" not in skipped
+    assert "tests/integration/test_stack_smoke.py" in runs
+
+
+def test_a_part_without_tests_fails(tmp_path: Path) -> None:
+    """Without file names pytest would run every test, on every machine."""
+    with pytest.raises(AssertionError, match="has no tests"):
+        _part(tmp_path, 999, 999)
