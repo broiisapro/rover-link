@@ -12,10 +12,15 @@ capacity estimate (see ``_allocate``) and raises the estimate only while video
 fills its share. With ``science_floor`` the science reserve follows what science
 sends and what arrives (see ``science.py``). With the default settings none of
 this runs.
+
+On a profile with two radios the core also follows the video mode of
+``failover.py``. While video is reduced to small pictures there is nothing to
+measure on the video radio, so the estimate and the bitrate stay as they were.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol
@@ -26,6 +31,7 @@ from rover_link_common.classes import TopicClass
 from link_governor.abr import DEFAULT_INITIAL_KBPS, MIN_KBPS, AbrController
 from link_governor.capacity import CapacityConfig, CapacityEstimator
 from link_governor.congestion import LossMonitor
+from link_governor.failover import THUMBNAIL, FailoverControl, VideoLink
 from link_governor.science import ScienceFloor, ScienceHold
 from link_governor.settings import GovernorSettings
 
@@ -34,6 +40,9 @@ if TYPE_CHECKING:
 
 MIN_SCIENCE_KBPS = 1.0
 BASELINE_BITRATE_KBPS = 2000
+# The receiver report covers 2 s and arrives twice a second. Until it no longer
+# contains the pause, it reads as loss on a healthy radio.
+SETTLE_AFTER_RETURN_S = 2.5
 
 
 @dataclass(frozen=True)
@@ -124,6 +133,14 @@ class GovernorCore:
                 classes={**cfg.classes, TopicClass.SCIENCE: replace(science, reserve_kbps=0.0)},
             )
         self._science_rate_kbps = 0.0
+        self.failover: FailoverControl | None = None
+        video_radio = cfg.radio_of(TopicClass.VIDEO)
+        backup_radio = cfg.radio_of(TopicClass.VIDEO_THUMB)
+        if cfg.enabled and video_radio and backup_radio and video_radio != backup_radio:
+            self.failover = FailoverControl(
+                video_radio, backup_radio, self.settings.recover_hold_ms
+            )
+        self._paused_s: float | None = None
 
     def _allocate(
         self, capacity_kbps: float, hold: ScienceHold | None = None
@@ -155,6 +172,15 @@ class GovernorCore:
             allocation[TopicClass.VIDEO] = min(video, max(ceiling, self.cfg.video_min_kbps))
         if hold is not None and hold.waiting and hold.floor_kbps is not None:
             allocation[TopicClass.SCIENCE] = hold.floor_kbps
+        if self.failover is not None:
+            # Only one of the two streams is sent. Science shares the radio with
+            # full video and stops with it: sent anyway, it would pile up, or
+            # move to the control radio and crowd out what is needed to drive.
+            if self.failover.mode == THUMBNAIL:
+                allocation[TopicClass.VIDEO] = 0.0
+                allocation[TopicClass.SCIENCE] = 0.0
+            else:
+                allocation[TopicClass.VIDEO_THUMB] = 0.0
         return allocation
 
     def _baseline_decision(self) -> GovernorDecision:
@@ -165,6 +191,25 @@ class GovernorCore:
             bitrate_kbps=BASELINE_BITRATE_KBPS,
             tier_hz=None,
             science_rate_kbps=None,
+        )
+
+    def _hold_decision(self, now_s: float) -> GovernorDecision:
+        """The decision while the video radio cannot be measured."""
+        self.capacity.pause(now_s)
+        if self.loss_monitor is not None:
+            self.loss_monitor.baseline.observe(math.nan, now_s)
+        if self.science is not None:
+            # What was on its way before the outage says nothing any more.
+            self.science = ScienceFloor(self.science.reserve_kbps)
+        allocation = self._allocate(self.capacity.capacity_kbps)
+        self._science_rate_kbps = max(allocation[TopicClass.SCIENCE], MIN_SCIENCE_KBPS)
+        return GovernorDecision(
+            enabled=True,
+            capacity_kbps=self.capacity.capacity_kbps,
+            allocation=allocation,
+            bitrate_kbps=self.abr.current_kbps,
+            tier_hz=tier_hz_for(allocation[TopicClass.TELEMETRY], self.cfg.telemetry_tiers),
+            science_rate_kbps=self._science_rate_kbps,
         )
 
     def bootstrap(self) -> GovernorDecision:
@@ -197,7 +242,7 @@ class GovernorCore:
     def update(
         self,
         report: ReceiverReport,
-        link: LinkQuality,
+        link: LinkQuality | VideoLink,
         now_s: float,
         report_age_s: float = 0.0,
     ) -> GovernorDecision:
@@ -206,6 +251,18 @@ class GovernorCore:
             # readiness contract expects both governor topics, so a static
             # zero allocation and the fixed pin are returned every tick.
             return self._baseline_decision()
+
+        if self.failover is not None:
+            if self.failover.mode == THUMBNAIL:
+                self._paused_s = now_s
+            if self._paused_s is not None and now_s - self._paused_s < SETTLE_AFTER_RETURN_S:
+                return self._hold_decision(now_s)
+            if report_age_s > self.capacity.staleness_s and not self.failover.backup_up:
+                # The reports use the control radio. Their silence says nothing
+                # about the video radio, which is up.
+                return self._hold_decision(now_s)
+            # The ordinary probes use the control radio on this profile.
+            link = VideoLink(self.failover.video_rtt_ms, float(link.rx_kbps))
 
         signals = None
         probe = True

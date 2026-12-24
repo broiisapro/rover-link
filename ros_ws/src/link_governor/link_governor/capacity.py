@@ -283,6 +283,14 @@ class CapacityEstimator:
             return 0.0
         return max(value for _, value in self._delivered)
 
+    def pause(self, now_s: float) -> None:
+        """Keep the estimate over a time without usable measurements.
+
+        Without this, the next update would grow or shrink the estimate for the
+        whole pause at once.
+        """
+        self._last_update_s = float(now_s)
+
     def update(
         self,
         report,
