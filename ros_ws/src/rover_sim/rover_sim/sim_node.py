@@ -26,6 +26,7 @@ ticks cannot make the simulated motion drift from real time.
 from __future__ import annotations
 
 import os
+import time
 
 import rclpy
 from geometry_msgs.msg import Twist
@@ -88,7 +89,7 @@ def main() -> None:
             "elapsed_s": 0.0,
             "seq": 0,
             "tier_hz": float(node.get_parameter("tier_hz").value),
-            "last_step_ns": events.now_ns(),
+            "last_step_ns": time.monotonic_ns(),
             "applied_v": 0.0,
             "applied_w": 0.0,
         }
@@ -128,8 +129,10 @@ def main() -> None:
 
         def integrate() -> None:
             now_ns = events.now_ns()
-            dt = (now_ns - state["last_step_ns"]) / 1e9
-            state["last_step_ns"] = now_ns
+            # Motion takes the time that passed, whatever happens to the wall clock.
+            step_ns = time.monotonic_ns()
+            dt = (step_ns - state["last_step_ns"]) / 1e9
+            state["last_step_ns"] = step_ns
             state["elapsed_s"] += dt
             watchdog.update(now_ns)
             log_estop_events()
