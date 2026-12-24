@@ -287,3 +287,41 @@ def test_capacity_slow_start_reaches_the_ceiling_quickly():
         for second in range(4)
     ]
     assert values == [500.0, 1000.0, 2000.0, 2500.0]
+
+
+# RTT p50 every second on a healthy stack without any impairment, recorded on a
+# busy machine: all 15 frames arrived every second and no probe was lost.
+BUSY_MACHINE_RTT_MS = (3.86, 3.51, 3.74, 4.41, 4.78, 5.57, 5.61, 5.94, 5.94, 6.11, 5.46, 5.38, 5.2)
+
+
+def test_scheduling_noise_on_a_fast_link_is_not_a_queue():
+    estimator = CapacityEstimator.from_config(load_capacity_config("tuned"))
+    estimator.slow_start = False
+    values = [
+        estimator.update(_report(total_rx_kbps=300.0), _link(rtt_p50_ms=rtt), float(second))
+        for second, rtt in enumerate(BUSY_MACHINE_RTT_MS)
+    ]
+    assert values == [500.0 + 100.0 * second for second in range(len(values))]
+
+
+@pytest.mark.parametrize(
+    ("before_ms", "after_ms", "backs_off"),
+    [
+        (2.0, 21.0, False),
+        (2.0, 23.0, True),
+        # On a slow path the ratio decides: these rises are all above 20 ms.
+        (100.0, 145.0, False),
+        (100.0, 155.0, True),
+    ],
+)
+def test_a_queue_needs_both_the_ratio_and_the_smallest_rise(before_ms, after_ms, backs_off):
+    estimator = CapacityEstimator.from_config(load_capacity_config("tuned"))
+    estimator.slow_start = False
+    before = estimator.update(_report(total_rx_kbps=300.0), _link(rtt_p50_ms=before_ms), 0.0)
+    after = estimator.update(_report(total_rx_kbps=300.0), _link(rtt_p50_ms=after_ms), 1.0)
+    assert after == pytest.approx(0.8 * before if backs_off else before + 100.0)
+
+
+def test_a_negative_smallest_rise_is_rejected():
+    with pytest.raises(ValueError, match="rtt_inflation_min_ms"):
+        CapacityEstimator(rtt_inflation_min_ms=-1.0)
