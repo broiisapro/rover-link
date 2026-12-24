@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from rover_link_common import topics
 from rover_link_common.topics import TopicSpec
 
+from link_monitor.channel_rssi import ChannelRssi
 from link_monitor.rssi_model import RssiModel
 from link_monitor.window import LinkWindow
 
@@ -64,7 +65,7 @@ class MonitorCore:
         self,
         side: str,
         window: LinkWindow | None = None,
-        rssi: RssiModel | None = None,
+        rssi: RssiModel | ChannelRssi | None = None,
     ) -> None:
         if side not in PEER:
             raise ValueError(f"unknown side {side!r}")
@@ -91,8 +92,10 @@ class MonitorCore:
         return self.window.add_echo(seq, now_ns, rtt_ms)
 
     def on_rover_state(self, x: float, y: float) -> None:
-        """Update the rover's distance from base, in metres."""
-        self.distance_m = math.hypot(float(x), float(y))
+        """Update the rover's distance from base, in metres, and its path."""
+        x, y = float(x), float(y)
+        self.distance_m = math.hypot(x, y)
+        self.rssi.on_position(x, y)
 
     def add_rx_bytes(self, nbytes: int, t_ns: int) -> None:
         """Count bytes received from the peer at the given time."""

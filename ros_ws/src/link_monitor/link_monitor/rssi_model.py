@@ -57,6 +57,9 @@ class RssiModel:
         self.seed = seed_from_env() if seed is None else int(seed)
         self._rng = np.random.default_rng(self.seed)
 
+    def on_position(self, x: float, y: float) -> None:
+        """This model has no memory of the path; only the distance counts."""
+
     def mean_dbm(self, distance_m: float) -> float:
         """Noise-free path loss at a distance, in dBm."""
         distance = max(float(distance_m), self.d0_m)
