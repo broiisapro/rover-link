@@ -27,22 +27,29 @@ Matrix YAML schema, documented at the top of every file in
 
 Runs write under ``runs/<run_id>/<condition>/<profile>/rep<NN>/``; the copy
 lands under ``<out>/<condition>/<profile>/rep<NN>/`` with a ``done.marker``.
-``--resume`` skips cells whose marker exists. A failing cell is recorded
-without a marker, the sweep continues, and the final line is
-``SWEEP COMPLETE: <done>/<total> cells`` with a non-zero exit code if any
-cell failed.
+A cell's folder is copied under a temporary name and renamed when it is whole,
+so it never holds files from two runs. ``--resume`` skips a cell only when its
+marker is intact and its ``condition.json`` asks for the same settings; anything
+else starts again from nothing. A failing cell is recorded without a marker,
+the sweep continues, and the final line is ``SWEEP COMPLETE: <done>/<total>
+cells`` with a non-zero exit code if any cell failed.
+
+``RL_WAIT_QUIET=<load>`` holds each cell back until the 1-minute load average is
+below that value, checking every 30 s. After ``RL_WAIT_QUIET_MAX_S`` seconds
+(1800) the cell runs anyway, and counts as contended by the usual rule.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -65,6 +72,12 @@ BAG_COMMAND: tuple[str, ...] = (
     "/rl/.*",
 )
 BAG_STOP_TIMEOUT_S = 10.0
+DONE_MARKER = "done.marker"
+DONE_TEXT = "done\n"
+QUIET_ENV = "RL_WAIT_QUIET"
+QUIET_MAX_ENV = "RL_WAIT_QUIET_MAX_S"
+QUIET_POLL_S = 30.0
+QUIET_MAX_S = 1800.0
 LOAD_RE = re.compile(r"load averages?:\s*([\d.]+)")
 
 
@@ -170,6 +183,64 @@ class RealClock:
         return time.strftime("%Y%m%d-%H%M%S")
 
 
+def read_load(compose: Compose) -> float | None:
+    """The host's 1-minute load average, or None when it cannot be read."""
+    result = compose.run(["uptime"], compose.env)
+    if result.returncode != 0:
+        return None
+    match = LOAD_RE.search(result.stdout)
+    return float(match.group(1)) if match else None
+
+
+@dataclass(frozen=True)
+class QuietWait:
+    """How quiet the machine must be before a cell starts."""
+
+    max_load: float
+    max_wait_s: float = QUIET_MAX_S
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str]) -> QuietWait | None:
+        if not env.get(QUIET_ENV):
+            return None
+        max_load = _env_number(env, QUIET_ENV, env[QUIET_ENV])
+        max_wait_s = _env_number(env, QUIET_MAX_ENV, env.get(QUIET_MAX_ENV) or str(QUIET_MAX_S))
+        if max_load <= 0:
+            raise ValueError(f"{QUIET_ENV} must be above 0, got {env[QUIET_ENV]!r}")
+        return cls(max_load=max_load, max_wait_s=max_wait_s)
+
+
+def _env_number(env: Mapping[str, str], name: str, text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a number that is not negative, got {text!r}")
+    return value
+
+
+def wait_for_quiet(compose: Compose, clock: RealClock, quiet: QuietWait, label: str) -> None:
+    """Hold a cell back until the load is low enough or the longest wait is over."""
+    waited = 0.0
+    while True:
+        load = read_load(compose)
+        shown = "load unknown" if load is None else f"load {load:.2f}"
+        if load is not None and load < quiet.max_load:
+            print(f"QUIET: {label}: {shown} after {waited:.0f} s", flush=True)
+            return
+        if waited >= quiet.max_wait_s:
+            print(f"NOT QUIET: {label}: {shown} after {waited:.0f} s, running anyway", flush=True)
+            return
+        print(
+            f"WAIT: {label}: {shown}, needs below {quiet.max_load:.2f} ({waited:.0f} s so far)",
+            flush=True,
+        )
+        pause = min(QUIET_POLL_S, quiet.max_wait_s - waited)
+        clock.sleep(pause)
+        waited += pause
+
+
 class HostStatsCollector:
     """Samples the host load average and project container stats while a cell runs."""
 
@@ -183,17 +254,10 @@ class HostStatsCollector:
         self._thread: threading.Thread | None = None
 
     def sample_once(self) -> None:
-        load = self._read_load()
+        load = read_load(self.compose)
         if load is not None:
             self.load_samples.append(load)
         self._read_docker_stats()
-
-    def _read_load(self) -> float | None:
-        result = self.compose.run(["uptime"], self.compose.env)
-        if result.returncode != 0:
-            return None
-        match = LOAD_RE.search(result.stdout)
-        return float(match.group(1)) if match else None
 
     def _read_docker_stats(self) -> None:
         result = self.compose.compose_output("stats", "--no-stream", "--format", "json")
@@ -288,6 +352,7 @@ class CellContext:
     clock: RealClock
     collector_factory: Callable[[], HostStatsCollector]
     backend_factory: Callable[[], ImpairBackend] | None = None
+    quiet: QuietWait | None = None
 
 
 def start_bags(compose: Compose, cell_dir: str) -> None:
@@ -331,13 +396,59 @@ def stop_bags(compose: Compose, clock: RealClock, timeout_s: float = BAG_STOP_TI
             compose.exec_in(side, ["pkill", "-KILL", "-f", "ros2 bag record"])
 
 
+def store_cell(run_dir: Path, out_dir: Path, *, done: bool) -> None:
+    """Copy a run folder to its place in the results, whole or not at all.
+
+    The copy gets its name, and a finished cell its marker, only once every
+    file is there. An interruption can therefore not leave a cell that looks
+    finished, and nothing of an earlier run stays behind.
+    """
+    partial = out_dir.with_name(f".{out_dir.name}.partial")
+    if partial.exists():
+        shutil.rmtree(partial)
+    shutil.copytree(run_dir, partial)
+    if done:
+        (partial / DONE_MARKER).write_text(DONE_TEXT, encoding="utf-8")
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    partial.rename(out_dir)
+
+
+def why_not_done(ctx: CellContext, cell: CellSpec) -> str | None:
+    """Why a cell must run, or None when its results are there and complete."""
+    out_dir = ctx.out_root / cell.relpath()
+    if not out_dir.exists():
+        return "not run yet"
+    marker = out_dir / DONE_MARKER
+    if not marker.exists():
+        return "it did not finish"
+    if marker.read_bytes() != DONE_TEXT.encode():
+        return f"damaged {DONE_MARKER}"
+    try:
+        found = ConditionJson.model_validate_json((out_dir / "condition.json").read_bytes())
+    except (OSError, ValueError):
+        return "condition.json is missing or damaged"
+    same = (
+        found.condition_id == cell.condition_id
+        and found.profile == cell.profile
+        and found.rep == cell.rep
+        and found.params == cell.params
+        and found.t_warm_ns - found.t_start_ns == int(ctx.warmup_s * 1e9)
+        and found.t_end_ns - found.t_warm_ns == int(ctx.duration_s * 1e9)
+    )
+    return None if same else "it was measured with different settings"
+
+
 def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
     """Run one cell. Returns (ok, reason). Never raises for a failing cell."""
     rel = cell.relpath()
     run_dir_host = ctx.runs_root / ctx.run_id / rel
     run_dir_container = f"/runs/{ctx.run_id}/{rel.as_posix()}"
     out_dir = ctx.out_root / rel
-    run_dir_host.mkdir(parents=True, exist_ok=True)
+    try:
+        run_dir_host.mkdir(parents=True)
+    except FileExistsError:
+        return False, f"run folder already exists: {run_dir_host}"
 
     # Every cell runs in fresh containers, and Docker can assign the radio
     # network to a different interface name than in the previous cell. A new
@@ -351,6 +462,9 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
     t_start_ns = t_warm_ns = t_end_ns = ctx.clock.now_ns()
     readback = None
     failure: str | None = None
+    # Set at the very end: an interruption is not an Exception, so a missing
+    # failure alone would not mean that the cell was measured to the end.
+    finished = False
 
     try:
         try:
@@ -379,6 +493,7 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
         bags_started = False
         backend.clear()
         applied = False
+        finished = True
     except Exception as exc:  # keep the sweep alive on any cell-level error
         message = str(exc).strip()
         failure = message or type(exc).__name__
@@ -419,30 +534,34 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
                 condition.model_dump_json(indent=2) + "\n", encoding="utf-8"
             )
 
-        if out_dir.exists():
-            shutil.rmtree(out_dir, ignore_errors=True)
-        shutil.copytree(run_dir_host, out_dir, dirs_exist_ok=True)
-
-        if failure is None:
-            (out_dir / "done.marker").write_text("done\n", encoding="utf-8")
+        try:
+            store_cell(run_dir_host, out_dir, done=finished)
+        except OSError as exc:
+            finished = False
+            failure = failure or f"could not store the results: {exc}"
 
         try:
             ctx.compose.run_compose("down", "-v", "--remove-orphans")
         except ComposeError:
             pass
 
-    return failure is None, failure or ""
+    return finished, failure or ""
 
 
 def run_cells(ctx: CellContext, cells: Sequence[CellSpec], *, resume: bool = False) -> int:
     """Run cells, skipping done ones when resuming. Returns the done count."""
     done = 0
     for cell in cells:
-        out_dir = ctx.out_root / cell.relpath()
-        if resume and (out_dir / "done.marker").exists():
-            print(f"SKIP (done): {cell.label()}")
-            done += 1
-            continue
+        if resume:
+            reason = why_not_done(ctx, cell)
+            if reason is None:
+                print(f"SKIP (done): {cell.label()}")
+                done += 1
+                continue
+            if (ctx.out_root / cell.relpath()).exists():
+                print(f"REDO: {cell.label()}: {reason}")
+        if ctx.quiet is not None:
+            wait_for_quiet(ctx.compose, ctx.clock, ctx.quiet, cell.label())
         try:
             ok, reason = run_cell(ctx, cell)
         except KeyboardInterrupt:
@@ -500,6 +619,7 @@ def main(
     out_root = Path(str(options["out"]))
     compose = Compose(run=run, repo_root=repo_root, env=env)
     compose.env["RL_RERUN_MODE"] = matrix.rerun_mode
+    quiet = QuietWait.from_env(compose.env)
     clock = clock or RealClock()
     backend_factory: Callable[[], ImpairBackend] | None = None
     if backend is None:
@@ -548,6 +668,7 @@ def main(
         clock=clock,
         collector_factory=collector_factory,
         backend_factory=backend_factory,
+        quiet=quiet,
     )
     resume = bool(options.get("resume", False))
     done = run_cells(ctx, cells, resume=resume)
