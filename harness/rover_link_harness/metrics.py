@@ -222,8 +222,13 @@ def _mean(values: list[float]) -> float:
     return float(np.mean(values)) if values else float("nan")
 
 
+def profile_label(profile: str, variant: str | None) -> str:
+    """What the profile column says: ``tuned``, or ``tuned:key3`` for a variant."""
+    return profile if variant is None else f"{profile}:{variant}"
+
+
 def summarize_cell(cell_dir: Path) -> SummaryRow:
-    """Read one cell's streams and return the FR-1.19 summary row.
+    """Read one cell's streams and return its ``summary.csv`` row.
 
     Latency values are NaN when delivery is below 0.05; gates treat NaN as FAIL.
     Missing streams yield NaN (or 0 for the integer counters) instead of an
@@ -232,7 +237,7 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
     ``readback_ok`` requires a matching ``tc -j`` readback for both
     sides, ``bag_ok`` requires both bags to be readable with a non-empty
     ``/rl/rover/state`` and ``/rl/link/quality/rover``, and ``contended`` is
-    ``load_avg_max > 8`` from ``host_stats.json`` (decision K26).
+    ``load_avg_max > 8`` from ``host_stats.json``.
     """
     condition = ConditionJson.model_validate_json((cell_dir / "condition.json").read_text())
     t_lo_ns = condition.t_warm_ns
@@ -272,7 +277,7 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
 
     return SummaryRow(
         condition_id=condition.condition_id,
-        profile=condition.profile,
+        profile=profile_label(condition.profile, condition.variant),
         rep=condition.rep,
         loss_pct=float(condition.params.loss_pct),
         loss_model=condition.params.loss_model,

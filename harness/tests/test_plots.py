@@ -181,3 +181,12 @@ def test_plot_helpers_accept_summary_rows(tmp_path: Path) -> None:
 
     assert path.exists()
     assert path.read_bytes()[:8] == PNG_MAGIC
+
+
+def test_variants_get_their_own_colours() -> None:
+    names = ["tuned", "tuned:fec_on", "tuned:fec_off", "baseline"]
+    colours = plots.profile_colors(names)
+    assert colours["baseline"] == plots.PROFILE_COLORS["baseline"]
+    assert colours["tuned"] == plots.PROFILE_COLORS["tuned"]
+    assert len(set(colours.values())) == 4
+    assert plots.profile_colors(reversed(names)) == colours
