@@ -5,7 +5,10 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from recorded import load_intra_refresh
+from rover_video.displayable import DisplayableTracker
 from rover_video.duplicate import FrameDuplicator
+from rover_video.nal import is_keyframe, recovery_frame_cnt
 from rover_video.sender import THUMBNAIL_MAX_KBPS, ByteRateLimit, VideoSender
 
 S_NS = 1_000_000_000
@@ -140,3 +143,50 @@ def test_byte_rate_limit_frees_up_after_one_second() -> None:
     assert limit.allow(400, S_NS // 2) is True
     assert limit.allow(600, S_NS - 1) is False
     assert limit.allow(600, S_NS) is True
+
+
+def _refresh_units() -> list[SimpleNamespace]:
+    return [
+        SimpleNamespace(data=frame.data, keyframe=is_keyframe("h264", frame.data), capture_ns=0)
+        for frame in load_intra_refresh()
+    ]
+
+
+def test_the_full_stream_resumes_at_the_start_of_a_refresh_cycle() -> None:
+    """The base must not show the first frames, which refer to unsent ones."""
+    rig = Rig()
+    received: list[tuple[int, SimpleNamespace]] = []
+
+    def send(stream, unit, frame_seq, codec, bitrate_kbps) -> int:
+        received.append((frame_seq, unit))
+        return 0
+
+    rig.sender = VideoSender(rig.full, rig.thumbnails, FrameDuplicator(0), send)
+    units = _refresh_units()
+    rig.tick(0, full=units[:3])
+    rig.sender.set_mode("thumbnail")
+    rig.tick(S_NS, full=units[3:6])
+    rig.sender.set_mode("full")
+    assert rig.full.forced == 1
+    rig.tick(2 * S_NS, full=units[6:])
+
+    # Resumes with unit 10. Number 4 is left out: the base takes it for a loss.
+    assert [seq for seq, _ in received] == [1, 2, 3, *range(5, 30)]
+    assert received[3][1] is units[10]
+
+    tracker = DisplayableTracker()
+    shown = [
+        unit
+        for seq, unit in received
+        if tracker.update(seq, unit.keyframe, True, recovery_frame_cnt("h264", unit.data))
+    ]
+    assert [units.index(unit) for unit in shown] == [0, 1, 2, *range(19, 35)]
+
+
+def test_an_idr_resumes_an_intra_refresh_stream_without_a_gap() -> None:
+    rig = Rig()
+    units = _refresh_units()
+    rig.tick(0, full=units[:2])
+    rig.sender.set_mode("thumbnail")
+    rig.sender.set_mode("full")
+    assert rig.tick(S_NS, full=[units[5], units[0], units[1]]) == [("full", 3), ("full", 4)]
