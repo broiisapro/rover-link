@@ -45,9 +45,9 @@ commands zero.
 | `crater_descent` | 40 m at 2 m/s, 46 m at 1 m/s through the crater, 40 m at 2 m/s; the floor is x = 60 to 66 m, crossed in 6 s | 92 s |
 | `out_of_range` | 120 m out along +x at 2 m/s, for the handoff scenario | 66 s |
 
-The blocked stretch and the crater floor are only described in comments: the
-profile is mounted into the containers, and nothing there may tell the nodes
-what the link is about to do.
+The blocked stretch and the crater floor are described only here. The profile is
+mounted into the containers, and nothing there, comments included, may tell the
+nodes what the link is about to do.
 
 The path can be computed without ROS, in four steps:
 
