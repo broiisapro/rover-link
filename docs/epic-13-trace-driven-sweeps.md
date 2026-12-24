@@ -115,4 +115,4 @@ The error of the prediction is reported and not judged. A large one would be an 
 - Every change of delay or loss ends the burst that bursty loss is in. Steps that change either must be much longer than the bursts. No schedule here has bursty steps.
 - The predictor ignores burst length, because the summary of a sweep doesn't have it.
 - The rate of a download says what it got, not what the link could carry.
-- The check that the nodes can't see the schedule compares paths only. The name of the scenario is part of the run folder's name, which the nodes do see.
+- The check that the nodes can't see the schedule compares paths only. Cells run in folders with neutral names such as `cell001`, so a trace's name doesn't reach the nodes. A scenario's name does, because its drive is called the same and the driver needs that name to pick the drive. Nothing else reads it, and the scenario's file is hidden from the nodes.
