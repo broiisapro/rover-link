@@ -60,15 +60,17 @@ def test_required_job_waits_for_every_other_job() -> None:
     assert "always()" in required["if"]
 
 
-# Words C++ reserves. A message field with such a name passes every check here
+# Every word C++20 reserves. A message field with such a name passes every check here
 # and then breaks the generated C++ code when the image is built.
 CPP_RESERVED = frozenset(
-    "alignas alignof and asm auto bool break case catch char class concept const constexpr "
-    "continue decltype default delete do double else enum explicit export extern false float for "
-    "friend goto if inline int long mutable namespace new noexcept not nullptr operator or private "
-    "protected public register requires return short signed sizeof static struct switch template "
-    "this throw true try typedef typeid typename union unsigned using virtual void volatile while "
-    "xor".split()
+    "alignas alignof and and_eq asm auto bitand bitor bool break case catch char char16_t "
+    "char32_t char8_t class co_await co_return co_yield compl concept const const_cast "
+    "consteval constexpr constinit continue decltype default delete do double dynamic_cast "
+    "else enum explicit export extern false float for friend goto if inline int long mutable "
+    "namespace new noexcept not not_eq nullptr operator or or_eq private protected public "
+    "register reinterpret_cast requires return short signed sizeof static static_assert "
+    "static_cast struct switch template this thread_local throw true try typedef typeid "
+    "typename union unsigned using virtual void volatile wchar_t while xor xor_eq".split()
 )
 
 
