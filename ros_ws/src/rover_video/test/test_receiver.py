@@ -110,6 +110,7 @@ def test_core_marks_frames_after_gap_non_displayable_until_keyframe() -> None:
         "decode_ok": True,
         "displayable": True,
         "keyframe": True,
+        "stream": "full",
     }
 
 

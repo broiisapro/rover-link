@@ -20,6 +20,13 @@ A second copy of a frame (encoder duplication) is counted in
 the receiver report's byte rate but dropped before decoding and logged once,
 so it never becomes a ``video_rx`` record or a displayable frame.
 
+While the video radio is down the rover sends small pictures on
+``/rl/video/thumb_stream`` instead. They have their own decoder, frame numbers
+and displayable state, and their ``video_rx`` records say
+``"stream": "thumbnail"``. ``VideoStats`` and the video fields of the report
+stay about the full stream; only ``total_rx_kbps`` counts both. The dashboard
+gets the newest picture of either.
+
 The receive path itself (duplicates, decoding, displayability, stalls and the
 keyframe-request state) lives in :mod:`rover_video.stream_receiver`; this node
 wires it to ROS.
@@ -28,6 +35,7 @@ wires it to ROS.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -40,11 +48,13 @@ from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import KeyframeRequest, ReceiverReport, VideoFrame, VideoStats
 from sensor_msgs.msg import Image
 
-from rover_video.decoder import DecoderError, VideoDecoder
+from rover_video.decoder import DecodedFrame, DecoderError, VideoDecoder
 from rover_video.keyframe import KeyframeRequest as Request
-from rover_video.stream_receiver import StreamReceiver
+from rover_video.sender import FULL, THUMBNAIL
+from rover_video.stream_receiver import StreamReceiver, newest_picture
 
 FRAMES_TOPIC = "/rl/video/frames"
+THUMB_STREAM_TOPIC = "/rl/video/thumb_stream"
 STATS_TOPIC = "/rl/video/stats"
 REPORT_TOPIC = "/rl/video/receiver_report"
 THUMB_TOPIC = "/rl/video/thumb"
@@ -79,6 +89,12 @@ class VideoReceiverNode(Node):
             self._on_frame,
             profile_for(TopicClass.VIDEO, profile, FRAMES_TOPIC),
         )
+        self._thumbnails_subscription = self.create_subscription(
+            VideoFrame,
+            THUMB_STREAM_TOPIC,
+            self._on_thumbnail,
+            profile_for(TopicClass.VIDEO_THUMB, profile, THUMB_STREAM_TOPIC),
+        )
         self._stats_publisher = self.create_publisher(
             VideoStats, STATS_TOPIC, profile_for(TopicClass.LINK, profile, STATS_TOPIC)
         )
@@ -96,14 +112,9 @@ class VideoReceiverNode(Node):
             profile_for(TopicClass.LINK, profile, KEYFRAME_REQUEST_TOPIC),
         )
 
-        self._stream = StreamReceiver(
-            make_decoder=self._start_decoder,
-            write_record=self._writer.write,
-            send_request=self._publish_keyframe_request,
-            log_info=self.get_logger().info,
-            log_warning=self.get_logger().warning,
-        )
-        self._published_thumb_index: int | None = None
+        self._full = self._make_stream(FULL, self._publish_keyframe_request)
+        self._thumbnails = self._make_stream(THUMBNAIL, None)
+        self._published_picture: DecodedFrame | None = None
 
         self._drain_timer = self.create_timer(DRAIN_PERIOD_S, self._drain)
         self._stats_timer = self.create_timer(STATS_PERIOD_S, self._publish_stats)
@@ -115,14 +126,31 @@ class VideoReceiverNode(Node):
 
     # -- receive path -------------------------------------------------------
 
+    def _make_stream(
+        self, name: str, send_request: Callable[[Request], None] | None
+    ) -> StreamReceiver:
+        return StreamReceiver(
+            make_decoder=self._start_decoder,
+            write_record=self._writer.write,
+            send_request=send_request,
+            log_info=self.get_logger().info,
+            log_warning=self.get_logger().warning,
+            stream=name,
+        )
+
     def _on_frame(self, msg: VideoFrame) -> None:
-        self._stream.on_frame(msg, now_ns())
+        self._full.on_frame(msg, now_ns())
+
+    def _on_thumbnail(self, msg: VideoFrame) -> None:
+        self._thumbnails.on_frame(msg, now_ns())
 
     def _drain(self) -> None:
-        self._stream.drain(now_ns())
+        now = now_ns()
+        self._full.drain(now)
+        self._thumbnails.drain(now)
 
     def _poll_keyframe_request(self) -> None:
-        self._stream.poll_keyframe_request(now_ns())
+        self._full.poll_keyframe_request(now_ns())
 
     def _start_decoder(self, codec: str) -> VideoDecoder | None:
         try:
@@ -149,7 +177,7 @@ class VideoReceiverNode(Node):
 
     def _publish_stats(self) -> None:
         now = now_ns()
-        stall = self._stream.stall_stats(now)
+        stall = self._full.stall_stats(now)
         stats = VideoStats()
         stats.t_ns = now
         stats.fps_displayable = float(stall.fps_displayable)
@@ -157,21 +185,22 @@ class VideoReceiverNode(Node):
         stats.stall_pct_10s = float(stall.stall_pct_10s)
         self._stats_publisher.publish(stats)
 
-        values = self._stream.report(now)
+        values = self._full.report(now)
+        total_rx_kbps = values.total_rx_kbps + self._thumbnails.report(now).total_rx_kbps
         report = ReceiverReport()
         report.t_sent_ns = now
         report.window_s = float(values.window_s)
         report.video_rx_kbps = float(values.video_rx_kbps)
-        report.total_rx_kbps = float(values.total_rx_kbps)
+        report.total_rx_kbps = float(total_rx_kbps)
         report.frame_loss_pct = float(values.frame_loss_pct)
         report.max_gap_ms = float(values.max_gap_ms)
         self._report_publisher.publish(report)
 
     def _publish_thumb(self) -> None:
-        frame = self._stream.latest_picture
-        if frame is None or frame.pts_index == self._published_thumb_index:
+        frame = newest_picture(self._full, self._thumbnails)
+        if frame is None or frame is self._published_picture:
             return
-        self._published_thumb_index = frame.pts_index
+        self._published_picture = frame
         msg = Image()
         msg.header.stamp = Time(nanoseconds=frame.t_decoded_ns).to_msg()
         msg.header.frame_id = "camera"
@@ -184,7 +213,8 @@ class VideoReceiverNode(Node):
         self._thumb_publisher.publish(msg)
 
     def shutdown(self) -> None:
-        self._stream.stop()
+        self._full.stop()
+        self._thumbnails.stop()
         self._writer.close()
 
 

@@ -44,7 +44,6 @@ Gst.init(None)
 WIDTH = 640
 HEIGHT = 480
 FPS = 15
-FRAMERATE = "15/1"
 KEY_INT_MAX = 15
 
 # VBV buffer for x264enc CBR mode. 500 ms is short enough that a live bitrate
@@ -67,6 +66,17 @@ DEFAULT_PATTERN = "smpte"
 # docs/epic-02-video-pipeline.md.
 DEFAULT_HORIZONTAL_SPEED = 16
 CODECS = ("h264", "h265")
+
+# Thumbnails: every picture is a keyframe, so each one can be shown by itself
+# and a lost one costs only itself. Always H.264, whatever the full stream
+# uses. The encoder aims below the 60 kbit/s limit that `sender` enforces, so
+# that limit rarely has to hold a picture back. The scroll speed matches the
+# full picture's movement across the frame.
+THUMBNAIL_WIDTH = 160
+THUMBNAIL_HEIGHT = 120
+THUMBNAIL_FPS = 2
+THUMBNAIL_KBPS = 48
+THUMBNAIL_HORIZONTAL_SPEED = 30
 
 
 class PipelineError(RuntimeError):
@@ -101,6 +111,9 @@ def build_pipeline_description(
     pattern: str = DEFAULT_PATTERN,
     horizontal_speed: int = DEFAULT_HORIZONTAL_SPEED,
     key_int_max: int = KEY_INT_MAX,
+    width: int = WIDTH,
+    height: int = HEIGHT,
+    fps: int = FPS,
     overlay: bool | None = None,
     encoder_name: str = "enc",
     appsink_name: str = "sink",
@@ -121,7 +134,7 @@ def build_pipeline_description(
     head = (
         f"videotestsrc pattern={pattern} is-live=true "
         f"horizontal-speed={horizontal_speed} ! "
-        f"video/x-raw,width={WIDTH},height={HEIGHT},framerate={FRAMERATE} ! "
+        f"video/x-raw,width={width},height={height},framerate={fps}/1 ! "
     )
     if overlay:
         head += "timeoverlay ! "
@@ -168,6 +181,9 @@ class EncoderPipeline:
         pattern: str = DEFAULT_PATTERN,
         horizontal_speed: int = DEFAULT_HORIZONTAL_SPEED,
         key_int_max: int = KEY_INT_MAX,
+        width: int = WIDTH,
+        height: int = HEIGHT,
+        fps: int = FPS,
         overlay: bool | None = None,
         low_rate: LowRateInterval | None = None,
         on_warning: Callable[[str], None] | None = None,
@@ -182,6 +198,9 @@ class EncoderPipeline:
         self.pattern = pattern
         self.horizontal_speed = int(horizontal_speed)
         self.key_int_max = int(key_int_max)
+        self.width = int(width)
+        self.height = int(height)
+        self.fps = int(fps)
         self.overlay = timeoverlay_available() if overlay is None else overlay
         self.bitrate_kbps = int(bitrate_kbps)
         self._low_rate = low_rate if low_rate is not None else LowRateInterval()
@@ -201,6 +220,20 @@ class EncoderPipeline:
         self._last_pts_ns: int | None = None
         self.last_error: str | None = None
 
+    @classmethod
+    def for_thumbnails(cls, on_warning: Callable[[str], None] | None = None) -> EncoderPipeline:
+        """The small stream sent while the video radio is down."""
+        return cls(
+            "h264",
+            THUMBNAIL_KBPS,
+            horizontal_speed=THUMBNAIL_HORIZONTAL_SPEED,
+            key_int_max=1,
+            width=THUMBNAIL_WIDTH,
+            height=THUMBNAIL_HEIGHT,
+            fps=THUMBNAIL_FPS,
+            on_warning=on_warning,
+        )
+
     # -- lifecycle ----------------------------------------------------------
 
     @property
@@ -218,6 +251,9 @@ class EncoderPipeline:
             pattern=self.pattern,
             horizontal_speed=self.horizontal_speed,
             key_int_max=self.key_int_max,
+            width=self.width,
+            height=self.height,
+            fps=self.fps,
             overlay=self.overlay,
         )
         pipeline = Gst.parse_launch(description)
@@ -357,7 +393,7 @@ class EncoderPipeline:
         keyframe = not bool(buffer.get_flags() & Gst.BufferFlags.DELTA_UNIT)
         pts_ns = buffer.pts
         if pts_ns is None or pts_ns == Gst.CLOCK_TIME_NONE:
-            interval = Gst.SECOND // FPS
+            interval = Gst.SECOND // self.fps
             pts_ns = (self._last_pts_ns or 0) + interval
 
         now_ns = time.time_ns()

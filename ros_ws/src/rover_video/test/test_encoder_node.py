@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import pytest
+from rover_video.duplicate import DuplicateCopy, FrameDuplicator, duplicate_limit_for
 from rover_video.encoder_node import (
     BitrateCommandHandler,
-    DuplicateCopy,
     ForcedKeyframeHandler,
-    FrameDuplicator,
     build_video_frame,
-    duplicate_limit_for,
     key_int_max_for,
     low_rate_summary,
     video_tx_record,
@@ -80,10 +78,17 @@ def test_video_tx_record_schema_and_bytes() -> None:
         "keyframe",
         "bitrate_kbps",
         "codec",
+        "stream",
     }
+    assert record["stream"] == "full"
     assert record["bytes"] == len(UNIT.data)
     assert record["frame_seq"] == 3
     assert record["keyframe"] is True
+
+
+def test_video_tx_record_names_the_thumbnail_stream() -> None:
+    record = video_tx_record(UNIT, 1, "h264", 48, t_sent_ns=99, stream="thumbnail")
+    assert record["stream"] == "thumbnail"
 
 
 def test_bitrate_command_applies_and_logs() -> None:
