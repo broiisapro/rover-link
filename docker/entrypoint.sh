@@ -167,8 +167,7 @@ if ! ss -tln 2>/dev/null | awk '{print $4}' | grep -qE '[:.]7447$'; then
   exit 1
 fi
 
-# Session-event scraper. Provisional patterns for rmw_zenoh 0.2.11 (Zenoh
-# 1.8.0) at zenoh_transport=debug:
+# Session-event scraper. Patterns for rmw_zenoh 0.2.13 (Zenoh 1.10.1) at zenoh_transport=debug:
 #   open:  "New transport opened between <self> and <remote> - whatami: <kind>"
 #   close: "Closing transport with peer: <remote>"
 # Only router-to-router transports are radio-link events; local client
