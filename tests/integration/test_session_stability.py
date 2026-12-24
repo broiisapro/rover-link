@@ -5,11 +5,16 @@ best-effort UDP link. Both share the netem queue, so a saturating video flow
 can hold a reliable science sample in the Zenoh link queue for longer than
 the transport's ``wait_before_close`` budget. The stock router value of 5 s
 then closed the transport, and every class lost data until the reconnect
-finished. That is the wave-04 regression this test guards: with the real
-video source, 20 % loss and a 2000 kbit/s cap for 60 s, neither router may
-report ``session_lost``, telemetry has to keep at least 75 % of its samples,
-and every heartbeat failsafe engagement has to recover within the gate's
-3 s re-arm bound without any engagement left open at the end of the window.
+finished. This test guards against that: with the real video source, 20 % loss
+and a 2000 kbit/s cap for 60 s, neither router may report ``session_lost``,
+telemetry has to keep at least 75 % of its samples, and every heartbeat
+failsafe engagement up to the end of the window has to recover within the
+gate's 3 s re-arm bound, with none left open.
+
+The impaired stack keeps running for one re-arm bound past the window, so an
+engagement in the last moments of the window has as long to recover as any
+other. An engagement inside those extra seconds cannot be given the full bound
+(the stack stops first), so it is counted in the summary but not judged.
 """
 
 from __future__ import annotations
@@ -20,6 +25,7 @@ import random
 import subprocess
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -42,6 +48,8 @@ DELAY_MS = 100
 RATE_KBIT = 2000
 WARMUP_S = 5.0
 WINDOW_S = 60.0
+# A sample counts as delivered only if it arrives this soon after the window.
+# The stack runs longer than this, and that must not make the limit easier.
 GRACE_S = 2.0 + 2.0 * DELAY_MS / 1000.0
 TELEMETRY_MIN = 0.75
 MIN_VIDEO_FRAMES = 30
@@ -50,6 +58,9 @@ MIN_VIDEO_FRAMES = 30
 # burst in the FIFO; what must hold is that the watchdog re-arms the link and
 # never stays engaged.
 REARM_LIMIT_NS = 3_000_000_000
+# How long the impaired stack runs past the window: one full re-arm bound for
+# an engagement at the very end of it.
+READ_PAST_S = REARM_LIMIT_NS / 1e9
 
 
 def _read_jsonl(path: Path) -> list[dict]:
@@ -128,11 +139,62 @@ def _session_losses(run_dir: Path) -> list[dict]:
     return losses
 
 
+@dataclass(frozen=True)
+class FailsafeReport:
+    judged: list[int]
+    stuck: list[int]
+    slow: list[tuple[int, int]]
+    late: list[int]
+
+
+def _judge_failsafes(
+    events: list[dict], t_from_ns: int, t_hi_ns: int, t_stop_ns: int
+) -> FailsafeReport:
+    """Sort failsafe engagements by whether they re-armed within the bound.
+
+    Engagements in ``[t_from_ns, t_hi_ns]`` are judged: ``stuck`` never
+    re-armed, ``slow`` holds ``(engaged_ns, took_ns)`` for a re-arm after
+    ``REARM_LIMIT_NS``. Engagements in ``(t_hi_ns, t_stop_ns]`` are ``late``:
+    they had less than the bound, so an open one proves nothing. After
+    ``t_stop_ns`` the stack is being torn down and a silent heartbeat is
+    expected, so those are left out.
+    """
+    engaged = [r["t_ns"] for r in events if r["event"] == "failsafe_engaged"]
+    rearmed = [r["t_ns"] for r in events if r["event"] == "failsafe_rearmed"]
+    judged = [t_ns for t_ns in engaged if t_from_ns <= t_ns <= t_hi_ns]
+    stuck: list[int] = []
+    slow: list[tuple[int, int]] = []
+    for t_ns in judged:
+        took_ns = min((r - t_ns for r in rearmed if r >= t_ns), default=None)
+        if took_ns is None:
+            stuck.append(t_ns)
+        elif took_ns > REARM_LIMIT_NS:
+            slow.append((t_ns, took_ns))
+    late = [t_ns for t_ns in engaged if t_hi_ns < t_ns <= t_stop_ns]
+    return FailsafeReport(judged, stuck, slow, late)
+
+
+def test_failsafes_are_judged_up_to_the_end_of_the_window():
+    s = 1_000_000_000
+
+    def report(*events: tuple[str, float]) -> FailsafeReport:
+        records = [{"event": f"failsafe_{name}", "t_ns": int(t * s)} for name, t in events]
+        return _judge_failsafes(records, 0, 60 * s, 63 * s)
+
+    at_the_end = report(("engaged", 60), ("rearmed", 63))
+    assert (at_the_end.judged, at_the_end.stuck, at_the_end.slow) == ([60 * s], [], [])
+    assert report(("engaged", 60)).stuck == [60 * s]
+    assert report(("engaged", 10), ("rearmed", 14)).slow == [(10 * s, 4 * s)]
+    after_the_end = report(("engaged", 61), ("engaged", 64))
+    assert (after_the_end.judged, after_the_end.stuck) == ([], [])
+    assert after_the_end.late == [61 * s]
+
+
 @pytest.mark.docker
 def test_tuned_session_survives_loaded_lossy_link():
     env, host_run_dir = _make_env()
     losses: list[dict] = []
-    t_apply_ns = t_lo_ns = t_hi_ns = 0
+    t_apply_ns = t_lo_ns = t_hi_ns = t_stop_ns = 0
     try:
         up = _compose(env, "up", "-d", timeout=600.0)
         assert up.returncode == 0, f"compose up failed:\n{up.stdout}\n{up.stderr}"
@@ -154,7 +216,8 @@ def test_tuned_session_survives_loaded_lossy_link():
         t_lo_ns = time.time_ns()
         time.sleep(WINDOW_S)
         t_hi_ns = time.time_ns()
-        time.sleep(GRACE_S)
+        time.sleep(READ_PAST_S)
+        t_stop_ns = time.time_ns()
         losses = _session_losses(host_run_dir)
     finally:
         try:
@@ -171,26 +234,17 @@ def test_tuned_session_survives_loaded_lossy_link():
     estop = _read_jsonl(host_run_dir / "rover" / "estop_events.jsonl")
 
     sent = _window(telemetry_tx, t_lo_ns, t_hi_ns)
-    delivered = metrics.delivery_ratio(telemetry_tx, telemetry_rx, t_lo_ns, t_hi_ns)
-    failsafe_events = [record for record in estop if record["t_ns"] >= t_apply_ns]
-    engagements = [record for record in failsafe_events if record["event"] == "failsafe_engaged"]
-    rearmed = [
-        record["t_ns"] for record in failsafe_events if record["event"] == "failsafe_rearmed"
-    ]
-    stuck: list[dict] = []
-    slow: list[tuple[int, int]] = []
-    for engaged in engagements:
-        after = [t_ns for t_ns in rearmed if t_ns >= engaged["t_ns"]]
-        if not after:
-            stuck.append(engaged)
-        elif min(after) - engaged["t_ns"] > REARM_LIMIT_NS:
-            slow.append((engaged["t_ns"], min(after) - engaged["t_ns"]))
+    t_grace_ns = t_hi_ns + int(GRACE_S * 1e9)
+    on_time = [record for record in telemetry_rx if record["t_recv_ns"] <= t_grace_ns]
+    delivered = metrics.delivery_ratio(telemetry_tx, on_time, t_lo_ns, t_hi_ns)
+    failsafes = _judge_failsafes(estop, t_apply_ns, t_hi_ns, t_stop_ns)
     in_window_losses = [record for record in losses if record["t_ns"] >= t_apply_ns]
 
     print(
         f"session stability: telemetry {len(sent)} sent, delivery {delivered:.3f}, "
         f"video frames {len(video_rx)}, session_lost {len(losses)}, "
-        f"failsafe engagements {len(engagements)}"
+        f"failsafe engagements {len(failsafes.judged)} "
+        f"(+{len(failsafes.late)} after the window, not judged)"
     )
 
     assert not in_window_losses, (
@@ -205,7 +259,10 @@ def test_tuned_session_survives_loaded_lossy_link():
     assert delivered >= TELEMETRY_MIN, (
         f"telemetry delivery {delivered:.3f} is below {TELEMETRY_MIN} over {WINDOW_S:.0f} s"
     )
-    assert not stuck, f"the heartbeat watchdog engaged and never re-armed: {stuck}"
-    assert not slow, (
-        f"the heartbeat watchdog took longer than {REARM_LIMIT_NS / 1e9:.0f} s to re-arm: {slow}"
+    assert not failsafes.stuck, (
+        f"the heartbeat watchdog engaged and never re-armed: {failsafes.stuck}"
+    )
+    assert not failsafes.slow, (
+        f"the heartbeat watchdog took longer than {REARM_LIMIT_NS / 1e9:.0f} s "
+        f"to re-arm: {failsafes.slow}"
     )
