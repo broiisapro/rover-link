@@ -15,32 +15,54 @@ from typing import Any
 from rover_video import fec
 from rover_video.receiver import RESTART_FRAMES
 
-DATA_SHARDS = 8
+# A shard this long still fits one 1500-byte packet with its headers. More and
+# smaller shards would cost packets, and a queue that counts packets, as many
+# do, then overflows at a low bitrate.
+SHARD_BYTES = 1200
+MAX_DATA_SHARDS = 32
+
+# Parity shards for each data shard, in eighths: each change of it changes the
+# encoder's bitrate, so it should not follow every small change of the loss.
+RATIO_STEPS = 8
+MAX_RATIO = 0.5
 # Until the link has been measured.
-PARITY_SHARDS = 2
-PARITY_PERIOD_NS = 1_000_000_000
+INITIAL_RATIO = 0.25
+RATIO_PERIOD_NS = 1_000_000_000
+# The link monitor counts a probe as lost only after two seconds and reports no
+# loss until then, so its first reports say nothing.
+FIRST_REPORTS_NS = 2_500_000_000
+FPS = 15
+# A copy of a frame follows within half a frame interval.
+REMEMBERED_FRAMES = 32
 
 # A frame that is not complete two frame intervals (15 fps) after its first
 # shard is given up. Newer frames wait that long at most, because the decoder
 # needs them in order.
 DEADLINE_NS = 2 * 1_000_000_000 // 15
 
-# The shards of one frame arrive together, up to 12 of them, while the video
-# class keeps only the newest one or two messages. This holds two whole frames.
-QUEUE_DEPTH = 32
+# The shards of one frame arrive together, while the video class keeps only the
+# newest one or two messages. This holds two of the largest frames.
+QUEUE_DEPTH = 2 * int(MAX_DATA_SHARDS * (1 + MAX_RATIO))
 
 
-def split_frame(data: bytes, m: int) -> list[dict[str, Any]]:
+def data_shards(frame_bytes: int) -> int:
+    """As many data shards as the frame would need packets anyway."""
+    return min(MAX_DATA_SHARDS, -(-(frame_bytes + fec.CRC_BYTES) // SHARD_BYTES))
+
+
+def split_frame(data: bytes, ratio: float) -> list[dict[str, Any]]:
     """The ``VideoShard`` fields that differ from shard to shard, or need the data."""
+    k = data_shards(len(data))
+    m = math.ceil(k * ratio)
     return [
         {
             "shard_index": index,
-            "k": DATA_SHARDS,
+            "k": k,
             "m": m,
             "frame_bytes": len(data),
             "data": shard,
         }
-        for index, shard in enumerate(fec.encode(data, DATA_SHARDS, m))
+        for index, shard in enumerate(fec.encode(data, k, m))
     ]
 
 
@@ -48,27 +70,53 @@ class ProtectedEncoder:
     """An encoder whose bitrate target also has to pay for the parity shards.
 
     ``bitrate_kbps`` is the target for everything that is sent. The encoder
-    gets the data shards' part of it. The few bytes of padding and the message
-    headers are not accounted for.
+    gets the part that an average frame leaves for data. The few bytes of
+    padding and the message headers are not accounted for.
     """
 
-    def __init__(self, encoder: Any, m: int = PARITY_SHARDS) -> None:
+    def __init__(self, encoder: Any, ratio: float = INITIAL_RATIO) -> None:
         self._encoder = encoder
-        self.m = m
+        self.ratio = ratio
+        self._ratios: dict[int, float] = {}
         self.set_bitrate(encoder.bitrate_kbps)
 
     @property
     def codec(self) -> str:
         return self._encoder.codec
 
-    def set_parity(self, m: int) -> None:
-        self.m = m
+    def set_ratio(self, ratio: float) -> None:
+        self.ratio = ratio
         self.set_bitrate(self.bitrate_kbps)
+
+    def split(self, frame_seq: int, data: bytes) -> list[dict[str, Any]]:
+        """The shards of a frame, the same ones again for a copy of it.
+
+        The receiver can't combine shards that were made with different parity.
+        """
+        ratio = self._ratios.setdefault(frame_seq, self.ratio)
+        while len(self._ratios) > REMEMBERED_FRAMES:
+            del self._ratios[next(iter(self._ratios))]
+        return split_frame(data, ratio)
 
     def set_bitrate(self, bitrate_kbps: int) -> None:
         self.bitrate_kbps = int(bitrate_kbps)
-        share = self.bitrate_kbps * DATA_SHARDS // (DATA_SHARDS + self.m)
-        self._encoder.set_bitrate(max(1, share))
+        self._encoder.set_bitrate(max(1, self._data_kbps()))
+
+    def _data_kbps(self) -> int:
+        """The largest rate that keeps an average frame and its parity in the target."""
+        # Parity comes in whole shards, so a frame that just needs one more data
+        # shard may also need one more for parity. Staying below can be better.
+        best = smallest = 0
+        for k in range(1, MAX_DATA_SHARDS + 1):
+            rate = self.bitrate_kbps * k // (k + math.ceil(k * self.ratio))
+            largest = (k * SHARD_BYTES - fec.CRC_BYTES) * 8 * FPS // 1000
+            if k < MAX_DATA_SHARDS:
+                rate = min(rate, largest)
+            # Below that a frame has fewer than k data shards.
+            if rate > smallest:
+                best = rate
+            smallest = largest
+        return best
 
     def force_keyframe(self) -> bool:
         return self._encoder.force_keyframe()
@@ -77,14 +125,14 @@ class ProtectedEncoder:
         return self._encoder.drain()
 
 
-def parity_for_loss(loss_pct: float) -> int:
-    """Parity shards for a measured loss: twice the loss, at most half the data.
+def ratio_for_loss(loss_pct: float) -> float:
+    """Parity for a measured loss: twice the loss, at most half the data.
 
     The link monitor counts a probe as lost when it or its echo is, so the
     number covers both directions and is nearly twice the loss of one. Used as
     it is, it leaves a margin for bursts and for the few probes it rests on.
     """
-    return math.ceil(DATA_SHARDS * min(0.5, 2 * loss_pct / 100))
+    return math.ceil(RATIO_STEPS * min(MAX_RATIO, 2 * loss_pct / 100)) / RATIO_STEPS
 
 
 class AdaptiveParity:
@@ -92,17 +140,22 @@ class AdaptiveParity:
 
     def __init__(self, encoder: ProtectedEncoder) -> None:
         self._encoder = encoder
+        self._first_ns: int | None = None
         self._changed_ns: int | None = None
 
     def on_loss(self, loss_pct: float, now_ns: int) -> None:
         """Take one measurement; one that comes too soon or is no number is ignored."""
         if not math.isfinite(loss_pct) or loss_pct < 0:
             return
-        if self._changed_ns is not None and now_ns - self._changed_ns < PARITY_PERIOD_NS:
+        if self._first_ns is None:
+            self._first_ns = now_ns
+        if now_ns - self._first_ns < FIRST_REPORTS_NS:
             return
-        m = parity_for_loss(loss_pct)
-        if m != self._encoder.m:
-            self._encoder.set_parity(m)
+        if self._changed_ns is not None and now_ns - self._changed_ns < RATIO_PERIOD_NS:
+            return
+        ratio = ratio_for_loss(loss_pct)
+        if ratio != self._encoder.ratio:
+            self._encoder.set_ratio(ratio)
             self._changed_ns = now_ns
 
 

@@ -37,7 +37,8 @@ With ``fec_enabled`` (off by default) every full-stream frame is sent as data
 and parity shards on ``/rl/video/shard`` instead of on ``/rl/video/frames``, so
 the base can rebuild a frame that lost a few. The bitrate target then covers
 the parity too. How much parity there is follows the loss the link monitor
-measures (``/rl/link/quality/rover``). Thumbnails are never split.
+measures: ``/rl/link/quality/rover``, or with two radios the video radio's
+``/rl/link/radio_health``. Thumbnails are never split.
 
 Message construction and command handling are plain functions/classes so they
 can be unit-tested without a ROS graph.
@@ -58,6 +59,7 @@ from rover_link_msgs.msg import (
     BitrateCommand,
     KeyframeRequest,
     LinkQuality,
+    RadioHealth,
     VideoFrame,
     VideoMode,
     VideoShard,
@@ -69,7 +71,7 @@ from rover_video.low_rate import LowRateInterval, SmallPicture
 from rover_video.pipeline import KEY_INT_MAX, AccessUnit, EncoderPipeline
 from rover_video.sender import FULL, THUMBNAIL, VideoSender
 from rover_video.shard_qos import SHARD_TOPIC, shard_qos
-from rover_video.shards import DATA_SHARDS, AdaptiveParity, ProtectedEncoder, split_frame
+from rover_video.shards import AdaptiveParity, ProtectedEncoder
 
 FRAMES_TOPIC = "/rl/video/frames"
 BITRATE_TOPIC = "/rl/video/bitrate_cmd"
@@ -77,6 +79,10 @@ KEYFRAME_REQUEST_TOPIC = "/rl/video/keyframe_request"
 THUMB_STREAM_TOPIC = "/rl/video/thumb_stream"
 MODE_TOPIC = "/rl/video/mode"
 LINK_QUALITY_TOPIC = "/rl/link/quality/rover"
+RADIO_HEALTH_TOPIC = "/rl/link/radio_health"
+# With two radios the link quality describes the control radio.
+DUAL_PROFILE = "tuned-dual"
+VIDEO_RADIO = "radio24"
 
 # Keyframe interval per profile. The baseline keeps the stock 15 frames (1 s
 # at 15 fps, every access unit in between needs the keyframe as reference);
@@ -138,6 +144,20 @@ def small_picture_summary(small_picture: SmallPicture) -> str:
     )
 
 
+def loss_source(profile: str) -> tuple[type, str]:
+    """The message type and topic with the loss of the link that carries video."""
+    if profile == DUAL_PROFILE:
+        return RadioHealth, RADIO_HEALTH_TOPIC
+    return LinkQuality, LINK_QUALITY_TOPIC
+
+
+def video_loss_pct(msg: LinkQuality | RadioHealth) -> float | None:
+    """The measured loss, or None when the message is about the other radio."""
+    if isinstance(msg, LinkQuality):
+        return float(msg.probe_loss_pct)
+    return float(msg.loss_pct) if msg.radio == VIDEO_RADIO else None
+
+
 def build_video_frame(
     unit: AccessUnit,
     frame_seq: int,
@@ -158,7 +178,7 @@ def build_video_frame(
 
 
 def build_video_shards(
-    unit: AccessUnit, frame_seq: int, codec: str, m: int, t_sent_ns: int
+    unit: AccessUnit, frame_seq: int, codec: str, shards: list[dict], t_sent_ns: int
 ) -> list[VideoShard]:
     """Build the ``VideoShard`` messages for one access unit."""
     return [
@@ -169,7 +189,7 @@ def build_video_shards(
             codec=codec,
             **fields,
         )
-        for fields in split_frame(unit.data, m)
+        for fields in shards
     ]
 
 
@@ -180,14 +200,14 @@ def video_tx_record(
     bitrate_kbps: int,
     t_sent_ns: int,
     stream: str = FULL,
-    fec_m: int | None = None,
+    shards: list[dict] | None = None,
 ) -> dict:
     """The ``video_tx.jsonl`` record for one access unit.
 
-    ``fec_m`` is set when the frame was sent as shards. ``bytes`` is the size
-    of the frame itself either way.
+    ``shards`` are what the frame was sent as, if it was split. ``bytes`` is the
+    size of the frame itself either way.
     """
-    fec = {} if fec_m is None else {"fec_k": DATA_SHARDS, "fec_m": int(fec_m)}
+    fec = {"fec_k": shards[0]["k"], "fec_m": shards[0]["m"]} if shards else {}
     return {
         "frame_seq": int(frame_seq),
         "t_capture_ns": int(unit.capture_ns),
@@ -373,11 +393,9 @@ class EncoderNode(Node):
         if bool(self.get_parameter("fec_enabled").value):
             self._protected = ProtectedEncoder(self._pipeline)
             self._parity = AdaptiveParity(self._protected)
-            self._quality_subscription = self.create_subscription(
-                LinkQuality,
-                LINK_QUALITY_TOPIC,
-                self._on_link_quality,
-                profile_for(TopicClass.LINK, profile, LINK_QUALITY_TOPIC),
+            message_type, topic = loss_source(profile)
+            self._loss_subscription = self.create_subscription(
+                message_type, topic, self._on_loss, profile_for(TopicClass.LINK, profile, topic)
             )
         encoder = self._protected or self._pipeline
         self._sender = VideoSender(encoder, self._thumbnail_pipeline, duplicator, self._send_frame)
@@ -405,8 +423,7 @@ class EncoderNode(Node):
             self.get_logger().info("video duplication: off")
         if self._protected is not None:
             self.get_logger().info(
-                f"error correction: {DATA_SHARDS} data shards, {self._protected.m} parity "
-                "shards until the loss is measured"
+                f"error correction: {self._protected.ratio:.0%} parity until the loss is measured"
             )
         else:
             self.get_logger().info("error correction: off")
@@ -416,25 +433,27 @@ class EncoderNode(Node):
         self, stream: str, unit: AccessUnit, frame_seq: int, codec: str, bitrate_kbps: int
     ) -> int:
         t_sent_ns = now_ns()
-        fec_m = None
+        shards = None
         if stream == FULL and self._protected is not None:
-            fec_m = self._protected.m
-            for shard in build_video_shards(unit, frame_seq, codec, fec_m, t_sent_ns):
+            shards = self._protected.split(frame_seq, unit.data)
+            for shard in build_video_shards(unit, frame_seq, codec, shards, t_sent_ns):
                 self._shard_publisher.publish(shard)
         else:
             self._frame_publishers[stream].publish(
                 build_video_frame(unit, frame_seq, codec, bitrate_kbps, t_sent_ns)
             )
         self._video_writer.write(
-            video_tx_record(unit, frame_seq, codec, bitrate_kbps, t_sent_ns, stream, fec_m)
+            video_tx_record(unit, frame_seq, codec, bitrate_kbps, t_sent_ns, stream, shards)
         )
         return t_sent_ns
 
     def _drain(self) -> None:
         self._sender.drain(now_ns())
 
-    def _on_link_quality(self, msg: LinkQuality) -> None:
-        self._parity.on_loss(float(msg.probe_loss_pct), now_ns())
+    def _on_loss(self, msg: LinkQuality | RadioHealth) -> None:
+        loss_pct = video_loss_pct(msg)
+        if loss_pct is not None:
+            self._parity.on_loss(loss_pct, now_ns())
 
     def _on_mode(self, msg: VideoMode) -> None:
         try:

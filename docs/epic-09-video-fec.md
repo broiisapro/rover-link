@@ -11,7 +11,7 @@ This document covers the library, the module that wraps it (`rover_video/fec.py`
 ## Requirements
 
 - `encode(frame, k, m) -> list[bytes]` and `decode(shards, k, m, frame_bytes) -> bytes | None`.
-- `k = 8` and `m = ceil(k * min(0.5, 2 * loss))`, so `m` is 0 to 4.
+- `m = ceil(k * min(0.5, 2 * loss))`, compared here at `k = 8`, so `m` is 0 to 4. Frames are sent with 1 to 32 data shards, see below.
 - Any `m` lost shards give back the exact frame. With `m + 1` lost, `decode` returns `None`, never a wrong frame.
 - H.264 at 15 frames/s and 150-2500 kbit/s: frames of roughly 1-25 kB, keyframes larger, one frame every 66.7 ms.
 - Python 3.12 on Ubuntu 24.04, linux/aarch64, installed by uv from `docker/requirements-ros.txt`. No compiler or Rust toolchain should have to be added to the image.
@@ -166,15 +166,18 @@ Rejected, beyond the reasons in the table:
 
 ## How frames travel as shards
 
-With `fec_enabled: true` on the encoder node, each frame of the full stream is sent as 8 data and 0 to 4 parity `VideoShard` messages on `/rl/video/shard`, and nothing is sent on `/rl/video/frames`. The receiver needs no setting: it listens to both topics. Thumbnails are never split.
+With `fec_enabled: true` on the encoder node, each frame of the full stream is sent as `k` data and `m` parity `VideoShard` messages on `/rl/video/shard`, and nothing is sent on `/rl/video/frames`. The receiver needs no setting: it listens to both topics. Thumbnails are never split.
 
-- **Rebuilding.** A frame goes to the decoder as soon as any 8 of its shards are there. A frame that is not complete 133 ms (two frame intervals) after its first shard is given up and counts as lost, with the usual consequences: a keyframe request, and nothing displayable until the next keyframe. No part of an incomplete frame reaches the decoder.
+- **How many.** A frame gets as many data shards as it needs packets anyway: one for every 1200 bytes, at most 32. A fixed 8 would turn a 2500-byte frame from 2 packets into 8, plus parity. Many queues, among them the emulated one, count packets and not bytes, so at a low bitrate those extra packets alone would fill them.
+- **Rebuilding.** A frame goes to the decoder as soon as any `k` of its shards are there. A frame that is not complete 133 ms (two frame intervals) after its first shard is given up and counts as lost, with the usual consequences: a keyframe request, and nothing displayable until the next keyframe. No part of an incomplete frame reaches the decoder.
 - **Order.** The decoder needs frames in order, so a complete frame waits for an older one that can still be completed, at most until that one's deadline. A frame of which nothing arrived holds nothing back.
-- **Bitrate.** The bitrate the governor allows covers the parity too: the encoder gets 8/(8 + `m`) of it, so between all and two thirds. Otherwise turning error correction on would send more than the budget allows. The picture gets fewer bits in return.
-- **Load.** Every shard that arrives counts in the receiver report: parity, copies, and shards of frames that were given up. Message headers do not count, as before, but they matter more now, with 8 to 12 messages for each frame instead of one.
-- **Parity.** `m = ceil(8 * min(0.5, 2 * loss))`, changed at most once a second, and 2 until the first measurement. The loss is `probe_loss_pct` from `/rl/link/quality/rover`, never the emulator's settings. A probe counts as lost when it or its echo is, so this number covers both directions: 10 % each way reads as 19 %. It is used as it is. By calculation, for independent losses and one packet per shard, 10 % each way then gives 4 parity shards and leaves 0.4 % of the frames lost; an estimate for one direction would give 2 and leave 7 %.
-- **Limits of the parity.** The number rests on about 30 probes, so it is coarse and a few seconds old. At no measured loss there is no parity, and the first losses after a quiet time hit unprotected frames. With H.265 each change of parity changes the encoder's bitrate, which reopens x265 and drops the frames it holds.
-- **Queue.** The video class keeps the newest one or two messages. The shards of one frame arrive together, so this topic keeps 32.
+- **Bitrate.** The bitrate the governor allows covers the parity too: the encoder gets the share `k`/(`k` + `m`) of an average frame. That is between all and 60 %. Below a target of about 215 kbit/s it is only half as soon as there is any parity: a frame is a single shard there, and parity can't be less than one whole shard. Otherwise turning error correction on would send more than the budget allows. The picture gets fewer bits in return.
+- **Load.** Every shard that arrives counts in the receiver report: parity, copies, and shards of frames that were given up. Message headers do not count, as before, but they matter more now, with one message for each packet instead of one for each frame.
+- **What the receiver report can't show.** Its `frame_loss_pct` counts frames that were not rebuilt. While parity repairs everything it stays 0, even with a third of the packets lost, so nothing that reads the report sees that loss.
+- **Parity.** `m = ceil(k * r)`. The ratio `r` is `min(0.5, 2 * loss)`, rounded up to eighths, and changes at most once a second. It starts at a quarter. The link monitor reports no loss at all until its first probes are two seconds old, so what it says in the first 2.5 seconds is ignored. The loss is `probe_loss_pct` from `/rl/link/quality/rover`, or with two radios `loss_pct` of `radio24` from `/rl/link/radio_health`; never the emulator's settings. A probe counts as lost when it or its echo is, so the number covers both directions: 10 % each way reads as 19 %. It is used as it is.
+- **Copies.** A frame that is sent twice (`duplicate_max_kbps`) is split the same way both times, because shards made with different parity can't be combined.
+- **Limits of the parity.** The number rests on about 30 probes, so it is coarse and a few seconds old. At no measured loss there is no parity, and the first losses after a quiet time hit unprotected frames. With H.265 each change of parity changes the encoder's bitrate, which reopens x265 and drops the frames it holds. On a link that loses packets because it is full, parity adds packets and can keep the loss, and with it itself, up.
+- **Queue.** The video class keeps the newest one or two messages. The shards of one frame arrive together, so this topic keeps 96: two frames of the largest size.
 - **Records.** `video_tx` and `video_rx` carry `fec_k` and `fec_m`, and `video_rx` also `shards_rx`, the number of different shards that arrived before the deadline. A receive record is written once that number is final, up to 133 ms after the frame was decoded.
 
 ## Interfaces for future epics
@@ -187,5 +190,5 @@ With `fec_enabled: true` on the encoder node, each frame of the full stream is s
 
 - Not checked: speed inside the Linux image or on rover hardware.
 - Not checked: real H.264 frames, keyframes above 25 kB for timing, and `m = 3` for timing (recovery at `m = 3` was tested).
-- Not checked: the added cost of sending 8 to 12 ROS messages per frame, which may well exceed the coding time.
+- Not checked: the added cost of sending several ROS messages per frame, which may well exceed the coding time.
 - Not measured: any effect on frame loss, stalls, latency or picture quality. Parity takes up to a third of the video bitrate away from the picture, and the extra message headers come on top, so on a link with little spare capacity it could make things worse.

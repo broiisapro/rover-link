@@ -37,9 +37,9 @@
     low_res_kbps: 0
     low_res_width: 320
     low_res_height: 240
-    # Error correction: send every frame as 8 data shards plus 0 to 4 parity
-    # shards, so the base can rebuild a frame that lost up to that many. The
-    # number follows the loss the link monitor measures. The bitrate target
+    # Error correction: send every frame in pieces of about one packet, plus up
+    # to half as many parity pieces, so the base can rebuild a frame that lost
+    # up to that many. Their share follows the measured loss. The bitrate target
     # covers the parity, so the picture itself gets less of it. Applies to both
     # profiles. Whether it lowers the share of frozen video is not measured yet.
     fec_enabled: false
