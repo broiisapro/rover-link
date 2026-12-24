@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -290,6 +291,45 @@ def test_a_blackout_that_was_not_applied_is_an_error(tmp_path, monkeypatch):
     _, check = slow_check(tmp_path, monkeypatch, answer_ms=10, readback_loss=0.5)
     with pytest.raises((bypass.BypassError, ImpairError), match="readback does not match"):
         check()
+
+
+@pytest.mark.parametrize(
+    ("asked", "problem"),
+    [
+        ("heartbeat_node:\n  ros__parameters:\n    heartbeat_hz: 20.0\n", None),
+        (
+            "heartbeat_node:\n  ros__parameters:\n    heartbeat_hz: 25.0\n",
+            "is 20.0, asked for 25.0",
+        ),
+        ("heartbeat_node:\n  ros__parameters:\n    hartbeat_hz: 20.0\n", "no setting hartbeat_hz"),
+        ("heartbeat_hz: 20.0\n", "is not a file with settings for named nodes"),
+        ("/**:\n  ros__parameters:\n    x: 1\n", "is not a file with settings for named nodes"),
+        (None, "No such file"),
+    ],
+)
+def test_changed_settings_are_read_back_before_the_blackout(tmp_path, monkeypatch, asked, problem):
+    """A misspelt one would check the defaults, and pass."""
+    env = {"RL_PARAMS_OVERRIDE": "/runs/x/hz20.yaml"}
+    io = bypass.ComposeBypassIO(repo_root=tmp_path, env=env, run_id="settings")
+    io.backend._interfaces = {"rover": "eth0", "base": "eth0"}
+
+    def exec_in(side, command, **_):
+        if command[0] == "cat":
+            assert command[1] == "/runs/x/hz20.yaml"
+            if asked is None:
+                return subprocess.CompletedProcess(command, 1, "", "cat: No such file")
+            return subprocess.CompletedProcess(command, 0, asked, "")
+        assert command[:3] == ["ros2", "param", "dump"]
+        dump = "/heartbeat_node:\n  ros__parameters:\n    heartbeat_hz: 20.0\n"
+        return subprocess.CompletedProcess(command, 0, dump, "")
+
+    monkeypatch.setattr(io.compose, "up", lambda **_: None)
+    monkeypatch.setattr(io.compose, "exec_in", exec_in)
+    if problem is None:
+        io.start()
+    else:
+        with pytest.raises(bypass.BypassError, match=re.escape(problem)):
+            io.start()
 
 
 def test_bypass_matrix_is_the_check_source_of_truth():
