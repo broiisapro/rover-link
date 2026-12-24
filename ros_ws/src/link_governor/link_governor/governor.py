@@ -106,6 +106,7 @@ class GovernorCore:
                 loss_threshold_pct=self.capacity.loss_threshold_pct,
                 rtt_inflation_ratio=self.capacity.rtt_inflation_ratio,
                 rtt_window_s=self.capacity.rtt_window_s,
+                rtt_inflation_min_ms=self.capacity.rtt_inflation_min_ms,
             )
             if self.settings.loss_aware
             else None

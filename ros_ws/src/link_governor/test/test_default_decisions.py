@@ -8,6 +8,10 @@ test pass. The inputs cover a clean link, light and heavy loss, a queue, a
 silent receiver, empty and unusable reports, a starved link and the recovery
 after each.
 
+The recording is older than the smallest RTT rise that counts as a queue
+(``rtt_inflation_min_ms``), so it is replayed with that rule at 0. The rule has
+its own tests in ``test_capacity.py``.
+
 The comparison is exact. Ticks are 0 or 1 s apart, so the estimator's powers
 have an exponent of 0 or 1 and give the same number on every platform.
 """
@@ -15,6 +19,7 @@ have an exponent of 0 or 1 and give the same number on every platform.
 from __future__ import annotations
 
 import csv
+import dataclasses
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -61,7 +66,8 @@ def _expected(row: dict[str, float], decided: dict) -> dict[str, float]:
 
 
 def _tuned_core(**kwargs) -> GovernorCore:
-    return GovernorCore(load_budget("tuned"), capacity_cfg=load_capacity_config("tuned"), **kwargs)
+    capacity_cfg = dataclasses.replace(load_capacity_config("tuned"), rtt_inflation_min_ms=0.0)
+    return GovernorCore(load_budget("tuned"), capacity_cfg=capacity_cfg, **kwargs)
 
 
 def _assert_series_matches(core: GovernorCore) -> None:

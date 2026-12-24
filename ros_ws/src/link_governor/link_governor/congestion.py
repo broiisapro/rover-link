@@ -123,11 +123,16 @@ class LossMonitor:
     """Turns receiver reports into confirmed loss signals, once per tick."""
 
     def __init__(
-        self, loss_threshold_pct: float, rtt_inflation_ratio: float, rtt_window_s: float
+        self,
+        loss_threshold_pct: float,
+        rtt_inflation_ratio: float,
+        rtt_window_s: float,
+        rtt_inflation_min_ms: float = 0.0,
     ) -> None:
         self.baseline = LossBaseline(minimum_pct=loss_threshold_pct)
         self.rtt_inflation_ratio = float(rtt_inflation_ratio)
         self.rtt_window_s = float(rtt_window_s)
+        self.rtt_inflation_min_ms = float(rtt_inflation_min_ms)
         self._rtts: deque[tuple[float, float]] = deque()
         self._last_tick_s: float | None = None
         self._reports_rising = 0
@@ -139,7 +144,11 @@ class LossMonitor:
         self._rtts.append((now_s, rtt_ms))
         while self._rtts[0][0] < now_s - self.rtt_window_s:
             self._rtts.popleft()
-        return rtt_ms > self.rtt_inflation_ratio * min(rtt for _, rtt in self._rtts)
+        rtt_min = min(rtt for _, rtt in self._rtts)
+        return (
+            rtt_ms > self.rtt_inflation_ratio * rtt_min
+            and rtt_ms - rtt_min >= self.rtt_inflation_min_ms
+        )
 
     def update(
         self,
