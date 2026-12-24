@@ -43,7 +43,7 @@ def _problems(pub: rclpy.qos.QoSProfile, sub: rclpy.qos.QoSProfile, where: str) 
 
 def test_qos_matrix_compatible():
     specs = topics.load()
-    assert len(specs) == 18
+    assert {spec.cls for spec in specs} == set(TopicClass), "a class has no topic to check"
 
     for profile in PROFILES:
         for spec in specs:
@@ -69,6 +69,24 @@ def test_tuned_override_wins_over_class():
     estop_cmd = profile_for(TopicClass.ESTOP, "tuned", "/rl/estop/cmd")
     assert estop_cmd.reliability == rclpy.qos.ReliabilityPolicy.RELIABLE
     assert estop_cmd.durability == rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_an_old_resume_is_never_replayed(profile):
+    # Latched, it would reach a node that starts or reconnects later and hand
+    # control back to the operator without a new decision.
+    resume = profile_for(TopicClass.ESTOP, profile, "/rl/autonomy/resume")
+    assert resume.durability == rclpy.qos.DurabilityPolicy.VOLATILE
+    assert resume.reliability == rclpy.qos.ReliabilityPolicy.RELIABLE
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_thumbnails_keep_only_the_newest_frame(profile):
+    # A late thumbnail is worthless, so nothing may be resent or queued.
+    qos_profile = profile_for(TopicClass.VIDEO_THUMB, profile, "/rl/video/thumb_stream")
+    assert qos_profile.reliability == rclpy.qos.ReliabilityPolicy.BEST_EFFORT
+    assert qos_profile.history == rclpy.qos.HistoryPolicy.KEEP_LAST
+    assert qos_profile.depth == 1
 
 
 def test_no_inline_qosprofile():
