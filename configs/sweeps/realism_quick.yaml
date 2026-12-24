@@ -1,0 +1,21 @@
+# Two traces of each kind and two scenarios, both profiles: 12 cells, about 20
+# minutes. The offsets put a trace's outages into the 60 seconds. Works after `rover-link traces fetch
+# --offline`: the two Mahimahi-style traces are synthetic, because the recorded
+# ones may not be committed.
+#
+#   rover-link sweep configs/sweeps/realism_quick.yaml --out results/realism_quick
+#
+# The recorded traces are phone networks, rescaled. They are not rover radios.
+kind: realism
+duration_s: 60
+warmup_s: 5
+rerun_mode: off
+profiles: [baseline, tuned]
+traces:
+  - synthetic-steady
+  - {id: synthetic-outages, offset_s: 60}
+  - raca-car-1
+  - {id: raca-train-1, offset_s: 190}
+scenarios:
+  - ridge_occlusion
+  - crater_descent

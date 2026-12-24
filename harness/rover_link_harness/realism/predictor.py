@@ -51,6 +51,10 @@ LOSS_STEP_PCT = 10.0
 UNLIMITED_KBIT = 8000
 MIN_DELAY_MS = 1.0
 
+# A picture stalls for at least two frames, 1.3 % of a window. Less than this is
+# the edge of a stall in the next window, and dividing by it gives any number.
+SMALLEST_STALL_PCT = 1.0
+
 
 @dataclass(frozen=True)
 class Metrics:
@@ -101,17 +105,13 @@ class PredictionError:
     video_stall_mape_pct: float
     video_stall_scored: int
     video_stall_mae_points: float
+    video_stall_compared: int
 
 
-def _median(values: Iterable[float]) -> float:
+def median(values: Iterable[float]) -> float:
     """Median in which NaN counts as worse than any number."""
     middle = float(np.median([math.inf if math.isnan(value) else value for value in values]))
     return math.nan if math.isinf(middle) else middle
-
-
-def _stall(value: float) -> float:
-    """Without a single displayed frame the video stood still all the time."""
-    return 100.0 if math.isnan(value) else value
 
 
 def load_static(directory: Path | str, profile: str) -> list[StaticCondition]:
@@ -146,15 +146,15 @@ def load_static(directory: Path | str, profile: str) -> list[StaticCondition]:
                 delay_ms=float(rows[0]["delay_ms"]),
                 rate_kbit=None if math.isnan(rate) else rate,
                 metrics=Metrics(
-                    teleop_p95_ms=_median(float(row["teleop_p95_ms"]) for row in rows),
-                    video_stall_pct=_median(_stall(float(row["video_stall_pct"])) for row in rows),
+                    teleop_p95_ms=median(float(row["teleop_p95_ms"]) for row in rows),
+                    video_stall_pct=median(float(row["video_stall_pct"]) for row in rows),
                 ),
             )
         )
     return conditions
 
 
-def _loss_pct(step: Step) -> float:
+def loss_pct(step: Step) -> float:
     if step.ge_params is None:
         return step.loss_pct
     return 100.0 * ge_mean_loss(GEParams(**step.ge_params.model_dump()))
@@ -171,7 +171,7 @@ def _window(steps: Sequence[Step], start_ms: int, end_ms: int) -> Window:
     return Window(
         start_ms=start_ms,
         end_ms=end_ms,
-        loss_pct=float(np.average([_loss_pct(step) for step in steps], weights=in_force)),
+        loss_pct=float(np.average([loss_pct(step) for step in steps], weights=in_force)),
         delay_ms=float(np.average([step.delay_ms for step in steps], weights=in_force)),
         rate_kbit=float(np.average([step.rate_kbit for step in steps], weights=counted)),
         bursty=bool(np.average(bursty, weights=in_force) > 0.5),
@@ -231,18 +231,27 @@ def mean_error(pairs: Sequence[tuple[Metrics, Metrics]]) -> PredictionError:
     """Mean error of ``(predicted, observed)`` pairs; use one profile at a time.
 
     A relative error needs a number on both sides and an observed value above
-    zero. Windows without one are left out of that mean, and the ``_scored``
-    counts say how many were in it. A video that never stalled has no relative
-    error, so stalls also get the mean difference in percentage points, which
-    covers every window.
+    zero, for stalls at least ``SMALLEST_STALL_PCT``. Windows without one are
+    left out of that mean, and the ``_scored`` counts say how many were in it. A
+    video that never stalled has no relative error, so stalls also get the mean
+    difference in percentage points. It covers every window but those where
+    nobody logged the video, and ``video_stall_compared`` says how many.
     """
     latency = [
         abs(predicted.teleop_p95_ms - observed.teleop_p95_ms) / observed.teleop_p95_ms
         for predicted, observed in pairs
         if not math.isnan(predicted.teleop_p95_ms) and observed.teleop_p95_ms > 0
     ]
-    stalls = [(_stall(p.video_stall_pct), _stall(o.video_stall_pct)) for p, o in pairs]
-    relative = [abs(predicted - observed) / observed for predicted, observed in stalls if observed]
+    stalls = [
+        (predicted.video_stall_pct, observed.video_stall_pct)
+        for predicted, observed in pairs
+        if not math.isnan(predicted.video_stall_pct + observed.video_stall_pct)
+    ]
+    relative = [
+        abs(predicted - observed) / observed
+        for predicted, observed in stalls
+        if observed >= SMALLEST_STALL_PCT
+    ]
     return PredictionError(
         windows=len(pairs),
         teleop_p95_mape_pct=100.0 * _mean(latency),
@@ -250,4 +259,5 @@ def mean_error(pairs: Sequence[tuple[Metrics, Metrics]]) -> PredictionError:
         video_stall_mape_pct=100.0 * _mean(relative),
         video_stall_scored=len(relative),
         video_stall_mae_points=_mean([abs(predicted - observed) for predicted, observed in stalls]),
+        video_stall_compared=len(stalls),
     )
