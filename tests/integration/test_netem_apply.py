@@ -187,6 +187,19 @@ def test_readback_matches_delay_loss_and_rate(stack):
 
 
 @pytest.mark.docker
+def test_a_link_with_room_drops_nothing(stack):
+    """120 small packets a second need 15 % of 1000 kbit/s.
+
+    The queue used to count the packets that only wait out their delay as well:
+    with 300 ms that let 33 packets a second through, whatever their size.
+    """
+    apply_condition(stack, delay=300, rate=1000)
+    stats = ping(stack, count=600, interval=1 / 120)
+    print(f"120 packets/s at 1000 kbit/s and 300 ms: {stats.loss_pct:.1f} % lost")
+    assert stats.loss_pct <= 1.0, stats
+
+
+@pytest.mark.docker
 def test_clear_restores_clean_rtt(stack):
     apply_condition(stack, delay=DELAY_MS_PER_SIDE)
     clear_condition(stack)
