@@ -3,7 +3,7 @@
 Every node package's entry point calls :func:`run_stub`, which publishes a
 placeholder message at 1 Hz on every topic the executable owns, so the
 foundation stack exercises discovery, readiness and the radio path before the
-real node workstreams land.
+real nodes land.
 """
 
 from __future__ import annotations
