@@ -91,3 +91,8 @@ The variants behind the final configuration and the per-rep numbers are in PR #1
 - **The link lease is 60 s with four keep-alives per lease**, one every 15 s. It was 10 s. With the shorter lease the peer could declare the link dead before the longer wait above had run out.
 
 `tests/integration/test_session_stability.py` guards this: 60 s of that load without a lost session, at least 75 % of telemetry delivered, and every failsafe re-armed within 3 s. The failsafe itself does not depend on the lease: the rover stops after 500 ms without a heartbeat.
+
+Two limits follow from this:
+
+- "TCP head-of-line blocking cannot stall control traffic" above holds for teleop and the heartbeat, which use UDP. **It does not hold for an operator's e-stop.** `/rl/estop/cmd` is reliable, so it uses TCP and can wait behind a stalled stream while heartbeats still arrive and keep the failsafe from engaging. In recordings from October at 20 % loss, the e-stop state that the base repeats every second was missing for up to 19.8 s that way.
+- No lost session in a 30 s measurement no longer shows that the link was healthy, because neither timer can run out in that time.

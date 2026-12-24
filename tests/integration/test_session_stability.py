@@ -304,11 +304,20 @@ def test_tuned_session_survives_loaded_lossy_link():
     on_time = [record for record in telemetry_rx if record["t_recv_ns"] <= t_grace_ns]
     delivered = metrics.delivery_ratio(telemetry_tx, on_time, t_lo_ns, t_hi_ns)
     by_second = _delivery_by_second(telemetry_tx, telemetry_rx, t_lo_ns, t_hi_ns, t_grace_ns)
+    # Science shares the TCP link with the e-stop. A stalled TCP link shows here
+    # and nowhere else, so it is reported, though this test sets no limit on it.
+    science = metrics.delivery_ratio(
+        _read_jsonl(host_run_dir / "rover" / "science_tx.jsonl"),
+        _read_jsonl(host_run_dir / "base" / "science_rx.jsonl"),
+        t_lo_ns,
+        t_hi_ns,
+    )
     failsafes = _judge_failsafes(estop, t_apply_ns, t_hi_ns, t_stop_ns)
     in_window_losses = [record for record in losses if record["t_ns"] >= t_apply_ns]
 
     print(
         f"session stability: telemetry {len(sent)} sent, delivery {delivered:.3f}, "
+        f"science delivery {science:.3f}, "
         f"video frames {len(video_rx)}, session_lost {len(losses)}, "
         f"failsafe engagements {len(failsafes.judged)} "
         f"(+{len(failsafes.late)} after the window, not judged)\n"
