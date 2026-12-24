@@ -149,6 +149,26 @@ class VideoModeEvent(BaseModel):
     reason: str
 
 
+class ModeEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    t_ns: int
+    mode: Literal["TELEOP", "LINK_DEGRADED", "AUTONOMY_HOLD", "AUTONOMY_RETURN"]
+    reason: str
+    target_x: float
+    target_y: float
+
+
+class BreadcrumbEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    t_ns: int
+    x: float
+    y: float
+    rssi_dbm: float
+    probe_loss_pct: float
+
+
 # Logs every cell has.
 STREAMS: dict[str, type[BaseModel]] = {
     "teleop_tx.jsonl": TeleopTx,
@@ -170,6 +190,8 @@ STREAMS: dict[str, type[BaseModel]] = {
 OPTIONAL_STREAMS: dict[str, type[BaseModel]] = {
     "radio_health.jsonl": RadioHealthEvent,
     "video_mode.jsonl": VideoModeEvent,
+    "mode_events.jsonl": ModeEvent,
+    "breadcrumbs.jsonl": BreadcrumbEvent,
 }
 
 
