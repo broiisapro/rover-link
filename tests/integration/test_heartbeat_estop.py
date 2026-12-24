@@ -20,6 +20,7 @@ pytestmark = pytest.mark.docker
 STOP_LIMIT_NS = 500_000_000
 LOSS_PCT = 20
 PEER = {"rover": "base", "base": "rover"}
+ARMED = "0"
 OPERATOR = "2"
 #: Whether the rover may drive after each event.
 MAY_DRIVE = {
@@ -28,6 +29,27 @@ MAY_DRIVE = {
     "operator_estop": False,
     "operator_clear": True,
 }
+
+
+def wait_until_armed(stack, timeout_s: float = 90.0) -> None:
+    """Wait for the router, for readiness and for a rover that may drive.
+
+    A ROS command that starts before the router never connects to it. The state
+    decides at the end, not the events: a clean start logs none.
+    """
+    deadline = time.monotonic() + timeout_s
+    while ":7447" not in stack.exec("rover", "ss", "-tln", timeout=30.0).stdout:
+        assert time.monotonic() < deadline, "no router on the rover"
+        time.sleep(0.5)
+    ready = stack.exec("rover", "/opt/rl/ready.sh")
+    assert ready.returncode == 0, ready.stdout + ready.stderr
+    state: dict[str, str] = {}
+    while time.monotonic() < deadline:
+        state = _rover_state(stack)
+        if state.get("estop_state") == ARMED:
+            return
+        time.sleep(0.5)
+    raise AssertionError(f"the rover never armed: {state}")
 
 
 def _interface(stack, side: str) -> str:
@@ -98,9 +120,7 @@ def _operator_sets(stack, engaged: bool) -> int:
 
 
 def test_estop_arrives_by_heartbeat_when_the_command_cannot(stack) -> None:
-    ready = stack.exec("rover", "/opt/rl/ready.sh")
-    assert ready.returncode == 0, ready.stdout + ready.stderr
-    _wait_for_event(stack, "failsafe_rearmed", 0, timeout_s=30.0)
+    wait_until_armed(stack)
     devices = {side: _interface(stack, side) for side in PEER}
 
     try:
