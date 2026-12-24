@@ -13,16 +13,18 @@ no mode yet        the operator; a rover without a mode manager works as ever
 anything else      nobody
 =================  ==========================================================
 
-The operator's e-stop beats every mode. Whatever is unclear means standing
+The operator's e-stop beats every mode, and it ends a return: the rover then
+stands until another mode is announced, even if the stop is lifted at once. The
+mode manager sees the stop only in the rover's state, twice a second at worst,
+and may miss a short one. Whatever is unclear means standing
 still: an unknown mode, a mode manager that stopped repeating its mode, a
-velocity from Nav2 that is old or not a number, an age that is negative because
+velocity from Nav2 that is old or impossible, an age that is negative because
 the clock was set back.
 """
 
 from __future__ import annotations
 
-import math
-
+from rover_sim.limits import is_possible
 from rover_sim.watchdog import ARMED, OPERATOR
 
 TELEOP = "TELEOP"
@@ -45,6 +47,7 @@ class DriveSource:
         self._mode_ns = 0
         self._nav: tuple[float, float] | None = None
         self._nav_ns = 0
+        self._return_stopped = False
 
     @property
     def mode(self) -> str:
@@ -66,12 +69,12 @@ class DriveSource:
         self._mode_ns = now_ns
         if changed:
             self._nav = None
+            self._return_stopped = False
         return changed and mode == TELEOP
 
     def on_nav(self, now_ns: int, linear_x: float, angular_z: float) -> None:
         """Remember Nav2's velocity."""
-        usable = math.isfinite(linear_x) and math.isfinite(angular_z)
-        self._nav = (linear_x, angular_z) if usable else None
+        self._nav = (linear_x, angular_z) if is_possible(linear_x, angular_z) else None
         self._nav_ns = now_ns
 
     def velocity(
@@ -79,10 +82,13 @@ class DriveSource:
     ) -> tuple[float, float]:
         """The (linear, angular) velocity to apply now."""
         if estop_state == OPERATOR:
+            self._return_stopped = self._mode == RETURN
             return STILL
         if self._mode == TELEOP:
             return teleop if estop_state == ARMED else STILL
-        if self._mode != RETURN or not 0 <= now_ns - self._mode_ns <= MODE_TIMEOUT_NS:
+        if self._mode != RETURN or self._return_stopped:
+            return STILL
+        if not 0 <= now_ns - self._mode_ns <= MODE_TIMEOUT_NS:
             return STILL
         if self._nav is None or not 0 <= now_ns - self._nav_ns <= NAV_TIMEOUT_NS:
             return STILL
