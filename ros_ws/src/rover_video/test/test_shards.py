@@ -275,8 +275,20 @@ def test_shards_leave_one_at_a_time_and_before_the_next_frame(count: int) -> Non
         pacer.send_due(now)
     assert pacer.idle
     assert [shard for shard, _ in sent] == list(range(count))
+    # At least half the spacing, also when the timer was late before.
     gaps = [after - before for (_, before), (_, after) in pairwise(sent)]
-    assert all(gap >= min(4 * MS, 45 * MS // count) for gap in gaps)
+    assert all(gap >= min(4 * MS, 45 * MS // count) // 2 for gap in gaps)
+
+
+@pytest.mark.parametrize("count", range(1, QUEUE_DEPTH // 2 + 1))
+def test_a_coarse_timer_delays_the_last_shard_by_no_more_than_3_ms(count: int) -> None:
+    pacer = ShardPacer(lambda _: None)
+    pacer.add(list(range(count)), 0)
+    now = 0
+    while not pacer.idle:
+        now += MS
+        pacer.send_due(now)
+    assert now <= 48 * MS
 
 
 def test_a_late_timer_does_not_send_shards_together() -> None:
@@ -289,6 +301,17 @@ def test_a_late_timer_does_not_send_shards_together() -> None:
     assert sent == [1, 2], "the spacing counts from the late one"
     pacer.add([4], 44 * MS)
     assert sent == [1, 2, 3], "a new frame waits behind the last one"
+
+
+def test_the_spacing_is_whole_again_after_a_break() -> None:
+    sent: list[int] = []
+    pacer = ShardPacer(sent.append)
+    pacer.add([1], 0)
+    pacer.add([2, 3], 1000 * MS)
+    pacer.send_due(1003 * MS)
+    assert sent == [1, 2]
+    pacer.send_due(1004 * MS)
+    assert sent == [1, 2, 3]
 
 
 def test_a_protected_encoder_still_acts_like_one() -> None:
@@ -316,30 +339,54 @@ def _measured(protected: ProtectedEncoder, loss_pct: float = 100 * INITIAL_RATIO
     return parity
 
 
-def test_parity_changes_at_most_once_a_second() -> None:
-    protected = ProtectedEncoder(FakeEncoder())
-    parity = _measured(protected)
+def _changes(protected: ProtectedEncoder, parity: AdaptiveParity, losses) -> list[int]:
+    """When the parity changed, with two measurements a second."""
     changes = []
-    # The measurement comes twice a second and jumps every time.
-    for step in range(20):
-        t_ns = step * 500 * MS
+    for step, loss_pct in enumerate(losses):
         before = protected.ratio
-        parity.on_loss(25.0 if step % 4 < 2 else 0.0, t_ns)
+        parity.on_loss(loss_pct, step * 500 * MS)
         if protected.ratio != before:
-            changes.append(t_ns)
-    assert len(changes) >= 5
-    assert min(b - a for a, b in pairwise(changes)) >= 1000 * MS
+            changes.append(step * 500 * MS)
+    return changes
+
+
+def test_parity_rises_at_most_once_a_second() -> None:
+    protected = ProtectedEncoder(FakeEncoder(), ratio=0.0)
+    parity = _measured(protected, 0.0)
+    changes = _changes(protected, parity, [0.0, 5.0, 10.0, 15.0, 25.0, 25.0, 25.0, 25.0])
+    assert changes == [500 * MS, 1500 * MS, 2500 * MS][: len(changes)]
+    assert protected.ratio == 0.5
+
+
+def test_parity_falls_only_after_ten_quiet_seconds_and_to_the_most_needed_since() -> None:
+    protected = ProtectedEncoder(FakeEncoder(), ratio=0.5)
+    parity = _measured(protected, 25.0)
+    losses = [25.0] + [0.0] * 10 + [6.0] + [0.0] * 8
+    assert _changes(protected, parity, losses) == []
+    parity.on_loss(0.0, 10_500 * MS)
+    assert protected.ratio == 0.125
+
+
+def test_single_lost_probes_do_not_make_the_parity_jump() -> None:
+    """At 1 % loss each way one probe of about 30 is missing now and then."""
+    rng = random.Random(1)
+    lost = [rng.random() < 0.02 for _ in range(6000 + 30)]  # ten a second
+    losses = [100 * sum(lost[i : i + 30]) / 30 for i in range(0, 6000, 5)]
+    protected = ProtectedEncoder(FakeEncoder(), ratio=0.125)
+    changes = _changes(protected, _measured(protected, 5.0), losses)
+    print(f"{len(changes)} changes in ten minutes")
+    assert len(changes) <= 40
 
 
 def test_a_held_back_change_uses_the_newest_measurement() -> None:
     protected = ProtectedEncoder(FakeEncoder())
     parity = _measured(protected)
-    parity.on_loss(0.0, 0)
+    parity.on_loss(15.0, 0)
     parity.on_loss(25.0, 400 * MS)
-    parity.on_loss(6.0, 900 * MS)
-    assert protected.ratio == 0
-    parity.on_loss(6.0, 1000 * MS)
-    assert protected.ratio == 0.125
+    parity.on_loss(18.0, 900 * MS)
+    assert protected.ratio == 0.375
+    parity.on_loss(25.0, 1000 * MS)
+    assert protected.ratio == 0.5
 
 
 def test_parity_stays_as_it_is_until_something_is_measured() -> None:

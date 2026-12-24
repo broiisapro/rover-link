@@ -1,6 +1,7 @@
 """H.265 with every option that works with it, from the encoder to the picture.
 
-One run per combination: a lost frame, a lower bitrate, thumbnails, and back.
+One run per combination: a lost frame at the normal bitrate and one at the low
+bitrate, where the options act, then thumbnails, and back.
 """
 
 from __future__ import annotations
@@ -24,7 +25,8 @@ KEY_INT = 10
 SHORT_KEY_INT = 3
 NORMAL_KBPS = 500
 LOW_KBPS = 150
-LOST_FRAME = 14
+# The low bitrate starts after frame 25 and lasts for 25 frames.
+LOST_FRAMES = (14, 40)
 MEDIA_TIMEOUT_S = 60.0
 
 
@@ -103,7 +105,7 @@ class Link:
         first = frame_seq not in self.sent
         self.sent[frame_seq] = unit.data
         copied = self.duplicate and bitrate_kbps <= LOW_KBPS
-        if frame_seq == LOST_FRAME or (copied and first and frame_seq % 3 == 0):
+        if frame_seq in LOST_FRAMES or (copied and first and frame_seq % 3 == 0):
             return t_ns  # nothing arrives, or only the copy does
         if not self._arrived or self._arrived[-1] != frame_seq:
             self._arrived.append(frame_seq)
@@ -188,8 +190,12 @@ def test_every_option_works_with_h265(fec: bool, low_rate: bool, low_res: bool) 
 
     keyframes = [seq for seq, data in link.sent.items() if is_keyframe("h265", data)]
     assert back[0] in keyframes, "the stream has to come back with a keyframe"
-    repaired = next(seq for seq in keyframes if seq > LOST_FRAME)
-    hidden = set(range(LOST_FRAME, repaired))
+    assert LOST_FRAMES[1] in low[5:-5], "lost while the options act"
+    hidden = {
+        seq
+        for lost in LOST_FRAMES
+        for seq in range(lost, next(seq for seq in keyframes if seq > lost))
+    }
     # The decoder may hold the last frame before each pause until it is too late.
     held = {back[0] - 1, len(link.sent)}
     records = link.records[FULL]

@@ -340,6 +340,16 @@ def test_a_paused_stream_is_neither_lost_nor_asked_for_keyframes() -> None:
     full.receive(5, frames[4].data, "h264", False, t_ns + 3_000_000_000)
     assert not is_paused(full.receiver, thumbnails.receiver, t_ns + 3_000_000_000)
 
+    # Also when the last thumbnail is only a moment old.
+    thumbnails.receive(20, frames[0].data, "h264", True, t_ns + 3_100_000_000)
+    assert is_paused(full.receiver, thumbnails.receiver, t_ns + 3_200_000_000)
+    full.receive(6, frames[5].data, "h264", False, t_ns + 3_200_000_000)
+    assert not is_paused(full.receiver, thumbnails.receiver, t_ns + 3_200_000_000)
+    # And when the clock is set back, whichever stream was last before.
+    back_ns = t_ns - 60_000_000_000
+    full.receive(7, frames[6].data, "h264", False, back_ns)
+    assert not is_paused(full.receiver, thumbnails.receiver, back_ns)
+
 
 def test_thumbnails_survive_a_decoder_that_holds_one_back() -> None:
     harness = Harness("thumbnail", pending_timeout_ns=THUMBNAIL_TIMEOUT_NS)
@@ -516,9 +526,23 @@ def test_every_received_shard_byte_is_reported() -> None:
 def test_shards_without_one_whole_frame_are_load_and_loss() -> None:
     harness = Harness()
     received = _send_as_shards(harness, 1, load("h264", 1)[0].data, lost={0, 1, 2})
-    report = harness.receiver.report(START_NS + 2 * T_NS)
+    report = harness.receiver.report(START_NS + 5 * T_NS)
     assert report.video_rx_kbps == pytest.approx(received * 8 / 1000 / report.window_s)
     assert report.frame_loss_pct == 100.0
+
+
+def test_a_shard_with_impossible_numbers_is_only_load() -> None:
+    """``ros2 topic pub`` with nothing filled in sends one of these."""
+    harness = Harness()
+    empty = SimpleNamespace(
+        frame_seq=0, codec="", t_sent_ns=0, shard_index=0, k=0, m=0, frame_bytes=0, data=b""
+    )
+    harness.receiver.on_shard(empty, START_NS)
+    assert math.isnan(harness.receiver.packet_loss_pct(START_NS + DEADLINE_NS))
+    _send_as_shards(harness, 1, load("h264", 1)[0].data)
+    harness.receiver.on_shard(empty, START_NS + 2 * T_NS)
+    assert harness.receiver.packet_loss_pct(START_NS + 2 * T_NS) == 0.0
+    assert harness.receiver.report(START_NS + 2 * T_NS).frame_loss_pct == 0.0
 
 
 def test_records_wait_for_their_shard_count_but_keep_their_order() -> None:

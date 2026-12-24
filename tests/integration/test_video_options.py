@@ -293,7 +293,13 @@ def test_h265_works_with_every_option_that_it_can_have():
         for bitrate_kbps in (800, 250, 800):
             sent = stack.frames_at(bitrate_kbps)
             assert {record["codec"] for record in sent} == {"h265"}
-            # Sent twice at the low bitrate, so there are fewer frames than records.
+            # The options act at the low bitrate only. The picture size isn't in
+            # the logs; the test with the encoder alone checks it.
+            low = bitrate_kbps == 250
+            once = list({record["frame_seq"]: record for record in sent}.values())
+            assert (len(sent) > 1.5 * len(once)) == low, "sent twice"
+            # x265 still holds a few frames of the old interval after the change.
+            assert (longest_run_without_keyframe(once[6:]) <= 2) == low, "short interval"
             first, last = sent[0]["frame_seq"], sent[-1]["frame_seq"]
             shown = stack.wait_for(
                 "base",

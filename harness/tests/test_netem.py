@@ -11,14 +11,18 @@ from rover_link_harness.impair.base import ImpairError
 from rover_link_harness.impair.netem import (
     NetemBackend,
     build_netem_args,
+    build_queue_args,
     default_limit,
     parse_interface,
     parse_readback,
+    queue_bytes,
     readback_matches,
 )
 from rover_link_harness.schemas import ConditionParams, GEParams
+from rover_link_harness.sweep import load_matrix
 
 FIXTURES = Path(__file__).parent / "fixtures" / "tc"
+FULL_SWEEP = Path(__file__).resolve().parents[2] / "configs" / "sweeps" / "full.yaml"
 
 IP_ROUTE = "172.24.0.2 dev eth1 src 172.24.0.3 uid 0 \n    cache\n"
 GETENT = "172.24.0.2      base\n"
@@ -135,15 +139,22 @@ def test_gemodel_args():
         "normal",
         "loss",
         "gemodel",
-        "0.01",
-        "0.1",
-        "0.7",
-        "0.001",
-        "rate",
-        "2000kbit",
+        "1%",
+        "10%",
+        "70%",
+        "0.1%",
         "limit",
-        "17",
+        "10000",
     ]
+    assert build_queue_args(cond)[:3] == ["tbf", "rate", "2000kbit"]
+
+
+@pytest.mark.parametrize("condition_id", ["ge10_b4_d100_r2000", "ge10_b8_d100_r2000"])
+def test_bursty_sweep_conditions_survive_the_readback(condition_id):
+    matrix = load_matrix(FULL_SWEEP)
+    cond = next(c for c in matrix.conditions if c.id == condition_id).to_params()
+    result = NetemBackend(StatefulTcExec()).apply(cond)
+    assert result.ok
 
 
 def test_gemodel_readback_matches_fixture():
@@ -175,13 +186,52 @@ def test_limit_default():
     assert default_limit(None) is None
 
 
-def test_limit_in_builder_uses_default_and_override():
-    derived = build_netem_args(params(rate_kbit=2000, limit_pkts=None))
-    assert derived[derived.index("limit") + 1] == "17"
+def test_limit_in_builder_only_when_asked_for():
     explicit = build_netem_args(params(rate_kbit=2000, limit_pkts=20))
     assert explicit[explicit.index("limit") + 1] == "20"
     no_rate = build_netem_args(params(rate_kbit=None, limit_pkts=None))
     assert "limit" not in no_rate
+
+
+CAPPED = {"delay_ms": 100, "loss_pct": 5.0, "rate_kbit": 2000, "limit_pkts": None}
+
+
+def test_the_queue_holds_bytes_and_not_the_packets_under_way():
+    # netem's own limit also counts packets that only wait out their delay: 10
+    # of them at 300 ms are 33 packets a second, however small they are.
+    args = build_netem_args(params(**CAPPED))
+    assert args == ["delay", "100ms", "loss", "5%", "limit", "10000"]
+    assert build_queue_args(params(**CAPPED)) == (
+        ["tbf", "rate", "2000kbit", "burst", "1600", "limit", "25738"]
+    )
+    # The size is unchanged: 100 ms, and at least ten full packets.
+    assert [queue_bytes(rate) // 1514 for rate in (500, 1000, 2000, 4000)] == [10, 10, 17, 34]
+
+
+def test_no_separate_queue_without_a_rate_or_with_an_explicit_limit():
+    assert build_queue_args(params(rate_kbit=None, limit_pkts=None)) is None
+    assert build_queue_args(params(rate_kbit=2000, limit_pkts=20)) is None
+
+
+def test_the_byte_queue_is_read_back():
+    readback = load_fixture("netem_with_byte_queue.json")
+    parsed = parse_readback(readback)
+    assert (parsed["rate_kbit"], parsed["queue_bytes"]) == (2000, 25738)
+    assert readback_matches(params(**CAPPED), readback)
+    assert readback_matches(params(**CAPPED), parsed)
+    assert not readback_matches(params(**CAPPED | {"rate_kbit": 1000}), readback)
+    assert not readback_matches(params(**CAPPED | {"rate_kbit": None}), readback)
+    assert not readback_matches(params(**CAPPED | {"limit_pkts": 17}), readback)
+
+
+def test_a_wrong_or_missing_queue_is_a_mismatch():
+    netem, queue = load_fixture("netem_with_byte_queue.json")
+    assert not readback_matches(params(**CAPPED), [netem])
+    longer = queue | {"options": queue["options"] | {"lat": 200000}}
+    assert not readback_matches(params(**CAPPED), [netem, longer])
+    # What cells were measured with before: it dropped packets below the rate.
+    options = netem["options"] | {"rate": {"rate": 250000}, "limit": 17}
+    assert not readback_matches(params(**CAPPED), [netem | {"options": options}])
 
 
 def test_readback_mismatch_raises():
@@ -261,6 +311,8 @@ def test_apply_commands_exact():
         "dev",
         "eth1",
         "root",
+        "handle",
+        "1:",
         "netem",
         "delay",
         "100ms",
@@ -291,6 +343,7 @@ class StatefulTcExec:
     def __init__(self) -> None:
         self.calls: list[tuple[str, list[str]]] = []
         self.qdiscs: dict[str, dict] = {}
+        self.queues: dict[str, list] = {}
 
     @staticmethod
     def _parse(args: list[str]) -> dict:
@@ -307,7 +360,10 @@ class StatefulTcExec:
                     index += 3  # jitter, distribution, normal
             elif clause == "loss":
                 if args[index + 1] == "gemodel":
-                    p, r, h, k = (float(value) for value in args[index + 2 : index + 6])
+                    # tc reads a loss number as a percentage, with or without "%".
+                    p, r, h, k = (
+                        float(value.rstrip("%")) / 100.0 for value in args[index + 2 : index + 6]
+                    )
                     options["loss-gemodel"] = {"p": p, "r": r, "1-h": h, "1-k": k}
                     index += 6
                 else:
@@ -329,7 +385,8 @@ class StatefulTcExec:
         options = self.qdiscs.get(side)
         if options is None:
             return "[]"
-        return json.dumps([{"kind": "netem", "handle": "8001:", "root": True, "options": options}])
+        netem = {"kind": "netem", "handle": "1:", "root": True, "options": options}
+        return json.dumps([netem, *self.queues.get(side, [])])
 
     def __call__(self, side: str, argv):
         commands = list(argv)
@@ -338,8 +395,18 @@ class StatefulTcExec:
             return _completed(commands, stdout=GETENT)
         if commands[:4] == ["ip", "-o", "route", "get"]:
             return _completed(commands, stdout=IP_ROUTE)
+        if commands[5:6] == ["parent"]:
+            assert side in self.qdiscs, "a queue needs its netem first"
+            assert commands[3:9] == ["dev", "eth1", "parent", "1:1", "handle", "10:"]
+            spec = dict(zip(commands[10::2], commands[11::2], strict=True))
+            rate = float(spec["rate"].removesuffix("kbit")) * 125
+            burst = int(spec["burst"])
+            lat = round((int(spec["limit"]) - burst) / rate * 1e6)
+            options = {"rate": rate, "burst": burst, "lat": lat}
+            self.queues[side] = [{"kind": "tbf", "parent": "1:1", "options": options}]
+            return _completed(commands)
         if commands[:3] in (["tc", "qdisc", "add"], ["tc", "qdisc", "replace"]):
-            new = self._parse(commands[7:])
+            new = self._parse(commands[commands.index("netem") + 1 :])
             if commands[2] == "replace" and side in self.qdiscs:
                 self.qdiscs[side].update(new)
             else:
@@ -351,6 +418,7 @@ class StatefulTcExec:
                     commands, returncode=2, stderr="RTNETLINK answers: No such file or directory\n"
                 )
             del self.qdiscs[side]
+            self.queues.pop(side, None)
             return _completed(commands)
         if commands[:4] == ["tc", "-j", "qdisc", "show"]:
             return _completed(commands, stdout=self._readback(side))
@@ -362,11 +430,12 @@ def test_apply_clears_clauses_the_new_condition_omits():
     backend = NetemBackend(runner)
 
     backend.apply(params(rate_kbit=500, loss_pct=0.0, limit_pkts=None))
-    assert runner.qdiscs["rover"]["rate"] == {"rate": 62500.0}
+    assert runner.queues["rover"][0]["options"]["rate"] == 62500.0
 
     backend.apply(params(rate_kbit=None, loss_pct=5.0, limit_pkts=None))
 
     for side in ("rover", "base"):
+        assert side not in runner.queues
         assert "rate" not in runner.qdiscs[side]
         assert "limit" not in runner.qdiscs[side]
         assert runner.qdiscs[side]["loss-random"] == {"loss": 0.05}

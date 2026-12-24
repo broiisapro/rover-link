@@ -11,7 +11,9 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from itertools import pairwise
 
+from rover_video.clock import was_set_back
 from rover_video.displayable import DisplayableTracker
 from rover_video.stall import StallStats, StallTracker
 
@@ -19,6 +21,8 @@ DEFAULT_REPORT_WINDOW_S = 2.0
 # Right after the first frame the rate would be one frame over a few
 # milliseconds, and the governor takes the rate for proof of capacity.
 MIN_REPORT_WINDOW_S = 0.5
+# The first frame can't be missed before it had the time to arrive as a whole.
+FIRST_FRAME_NS = 3 * 1_000_000_000 // 15
 
 # An encoder that restarts counts from 1 again. A second copy has an old number
 # too, but was sent within half a frame interval of the original. The numbers
@@ -88,7 +92,7 @@ class ReceiverStats:
     shards of lost frames included, and the rebuilt frame adds no bytes of its
     own. The receiver subscribes
     only to video frames, so ``total_rx_kbps`` counts the same bytes as
-    ``video_rx_kbps``.
+    ``video_rx_kbps``. When the clock is set back, the window starts again.
     """
 
     def __init__(self, window_s: float = DEFAULT_REPORT_WINDOW_S) -> None:
@@ -99,6 +103,20 @@ class ReceiverStats:
         self._frames: deque[tuple[int, int, int]] = deque()  # (t_recv_ns, seq, bytes)
         self._loose_bytes: deque[tuple[int, int]] = deque()  # (t_recv_ns, bytes)
         self._first_t_ns: int | None = None
+        self._newest_ns: int | None = None
+        self._paused_ns: int | None = None
+
+    def restart(self, since_ns: int) -> None:
+        """Forget the frames of an encoder that restarted, and what it sent before."""
+        self._frames.clear()
+        self._loose_bytes = deque(entry for entry in self._loose_bytes if entry[0] >= since_ns)
+        self._first_t_ns = since_ns if self._loose_bytes else None
+
+    def _check_clock(self, now_ns: int) -> None:
+        if was_set_back(now_ns, self._newest_ns):
+            self._frames.clear()
+            self._loose_bytes.clear()
+            self._first_t_ns = self._newest_ns = self._paused_ns = None
 
     def note_frame(self, frame_seq: int, t_recv_ns: int, nbytes: int) -> None:
         frame_seq = int(frame_seq)
@@ -115,6 +133,8 @@ class ReceiverStats:
             self._loose_bytes.popleft()
 
     def _note_first(self, t_recv_ns: int) -> None:
+        self._check_clock(t_recv_ns)
+        self._newest_ns = t_recv_ns
         if self._first_t_ns is None or t_recv_ns < self._first_t_ns:
             self._first_t_ns = t_recv_ns
 
@@ -126,6 +146,9 @@ class ReceiverStats:
     def report(self, now_ns: int, paused: bool = False) -> ReceiverReportValues:
         """The numbers for now; without a frame, a paused stream has lost nothing."""
         now_ns = int(now_ns)
+        self._check_clock(now_ns)
+        if paused:
+            self._paused_ns = now_ns
         if self._first_t_ns is None or now_ns <= self._first_t_ns:
             return ReceiverReportValues(0.0, 0.0, 0.0, 0.0, 0.0)
 
@@ -138,9 +161,7 @@ class ReceiverStats:
         for t_recv_ns, frame_seq, nbytes in self._frames:
             if t_recv_ns >= window_start and frame_seq not in seen:
                 seen[frame_seq] = (t_recv_ns, nbytes)
-        anchor_t_ns = (
-            self._frames[0][0] if self._frames and self._frames[0][0] < window_start else None
-        )
+        anchor_t_ns = max((t for t, _, _ in self._frames if t < window_start), default=None)
 
         # Every received byte counts, including a duplicate copy of a frame:
         # the governor must see the real load the stream puts
@@ -155,15 +176,20 @@ class ReceiverStats:
             expected = max(seqs) - min(seqs) + 1
             loss_pct = 100.0 * max(0, expected - len(seqs)) / expected
         else:
-            loss_pct = 0.0 if paused else 100.0
+            starting = not self._frames and now_ns - self._first_t_ns < FIRST_FRAME_NS
+            loss_pct = 0.0 if paused or starting else 100.0
 
         receipts = sorted(t for t, _ in seen.values())
         if anchor_t_ns is not None:
             receipts.insert(0, anchor_t_ns)
-        if len(receipts) >= 2:
-            max_gap_ms = max(b - a for a, b in zip(receipts, receipts[1:], strict=False)) / 1e6
-        else:
-            max_gap_ms = 0.0
+        # A pause is not a gap: nothing was sent in it.
+        paused_ns = self._paused_ns
+        gaps = (
+            after - before
+            for before, after in pairwise(receipts)
+            if paused_ns is None or not before <= paused_ns < after
+        )
+        max_gap_ms = max(gaps, default=0) / 1e6
 
         return ReceiverReportValues(
             window_s=window_s,

@@ -58,6 +58,7 @@ class Watchdog:
 
     def on_heartbeat(self, now_ns: int) -> None:
         """Record a heartbeat; re-arm if the healthy window is complete."""
+        self._follow_clock(now_ns)
         continuous = self.seen_heartbeat and now_ns - self.last_heartbeat_ns <= self.timeout_ns
         self.seen_heartbeat = True
         self.last_heartbeat_ns = now_ns
@@ -84,6 +85,7 @@ class Watchdog:
 
     def update(self, now_ns: int) -> None:
         """Per-tick link evaluation; engages the failsafe on silence."""
+        self._follow_clock(now_ns)
         if self.state != ARMED:
             return
         reference = self.last_heartbeat_ns if self.seen_heartbeat else self.start_ns
@@ -91,6 +93,16 @@ class Watchdog:
             self.state = LINK_LOSS
             self.healthy_since_ns = None
             self._events.append((FAILSAFE_ENGAGED, now_ns))
+
+    def _follow_clock(self, now_ns: int) -> None:
+        """After the clock was set back, count silence and health from now on.
+
+        Otherwise silence would go unnoticed for as long as the clock went back.
+        """
+        self.last_heartbeat_ns = min(self.last_heartbeat_ns, now_ns)
+        self.start_ns = min(self.start_ns, now_ns)
+        if self.healthy_since_ns is not None:
+            self.healthy_since_ns = min(self.healthy_since_ns, now_ns)
 
     def rearm(self, now_ns: int) -> None:
         """Explicit re-arm for the auto-rearm-off configuration."""
