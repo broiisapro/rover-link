@@ -22,18 +22,22 @@
     low_rate_kbps: 0
     # Experimental, h264 only: refresh the picture gradually instead of sending
     # keyframes. A band of intra blocks crosses the picture once per keyframe
-    # interval, so there are no large frames after the first one. After a lost
-    # frame nothing is displayable until a cycle that started later is complete,
-    # which can take almost two intervals, and longer when the decoder holds
-    # pictures back after the loss. Asking for a keyframe does not shorten that
+    # interval, so there are no large frames after the first one, except where
+    # low_res_kbps changes the picture size. After a lost frame nothing is
+    # displayable until a cycle that started later is complete. That takes one to
+    # two intervals, and up to about three when the decoder holds pictures back. Asking for a keyframe does not shorten that
     # at intervals below 40 frames. low_rate_key_int is ignored while this is
     # on; with h265 the node warns and runs without it.
     intra_refresh: false
     # Smaller picture at a low bitrate: while the current target is at or below
-    # low_res_kbps, the picture is scaled down to this size, so each frame needs
-    # fewer packets and is lost less often, at the cost of detail. The full size
-    # returns once the target is more than 10 % above low_res_kbps. Each change
-    # of size starts with a keyframe. Applies to both profiles; 0 turns it off.
+    # low_res_kbps, the picture is scaled down to this size. That gives each
+    # pixel more bits and makes keyframes smaller. The other frames stay as large
+    # as before, because the encoder fills the target at any size, so they are
+    # not lost less often. The full size returns once the target is more than
+    # 10 % above low_res_kbps. Each change of size starts with a keyframe. A very
+    # small picture may not fill the target, and the governor raises that only
+    # while most of it arrives: 160x120 stops near 250 kbit/s and can stay there
+    # for good. Applies to both profiles; 0 turns it off.
     low_res_kbps: 0
     low_res_width: 320
     low_res_height: 240

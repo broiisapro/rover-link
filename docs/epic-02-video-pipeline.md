@@ -87,11 +87,11 @@ Several ways to shorten freezes on a lossy link now exist. **None has been chose
 |---|---|---|
 | `duplicate_max_kbps` | Sends every frame twice, half a frame apart, at or below this bitrate; tuned profiles only | Twice the video traffic, on top of the bitrate target |
 | `low_rate_key_int`, `low_rate_kbps` | A keyframe at least every so many frames, at or below this bitrate | Fewer bits for each picture |
-| `low_res_kbps`, `low_res_width`, `low_res_height` | A smaller picture at or below this bitrate, so a frame needs fewer packets | Detail |
-| `intra_refresh` | H.264 only: refreshes the picture band by band, so there are no large frames after the first | Recovery after a loss is slower than with a keyframe: 10 to 19 frames |
+| `low_res_kbps`, `low_res_width`, `low_res_height` | A smaller picture at or below this bitrate: more bits for each pixel and smaller keyframes, but other frames as large as before | Detail |
+| `intra_refresh` | H.264 only: refreshes the picture band by band, so there are no large frames after the first | Recovery after a loss is slower than with a keyframe: usually 10 to 19 frames |
 | `fec_enabled` | Sends every frame in pieces with spare ones, described in `docs/epic-09-video-fec.md` | Up to a third of the bitrate goes to the spare pieces |
 
-- The 10 to 19 frames follow from the rule at an interval of 10: the receiver waits for a complete refresh that started after the loss.
+- The 10 to 19 frames follow from the rule at an interval of 10: the receiver waits for a complete refresh that started after the loss. When the decoder holds pictures back it can take up to about 33.
 - The two low-bitrate options may rarely be active. They do nothing while the governor asks for more than their limit, so a comparison has to report how many frames were sent below it.
 
 **Frame duplication was measured, and stays off.** Sweep of 2026-10-27, tuned profile, quick matrix, three repetitions, duplication at or below 400 kbit/s:
