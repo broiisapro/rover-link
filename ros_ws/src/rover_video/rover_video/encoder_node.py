@@ -27,6 +27,10 @@ keyframe interval while the target is low, so a lost frame freezes the picture
 for less time. Both default to 0 (off). These keyframes are part of the
 regular stream: they are not rate-limited or logged like requested ones.
 
+``intra_refresh`` (H.264 only, off by default) replaces the keyframes after the
+first with a gradual refresh of the picture. A request then asks for a refresh
+cycle, and the low-bitrate interval is ignored.
+
 Message construction and command handling are plain functions/classes so they
 can be unit-tested without a ROS graph.
 """
@@ -83,10 +87,19 @@ def key_int_max_for(profile: str, requested: int) -> int:
     return PROFILE_KEY_INT_MAX.get(profile, KEY_INT_MAX)
 
 
-def low_rate_summary(low_rate: LowRateInterval, key_int_max: int) -> str:
+def intra_refresh_for(codec: str, requested: bool) -> bool:
+    """Whether to refresh gradually: only x264 can."""
+    return bool(requested) and codec == "h264"
+
+
+def low_rate_summary(
+    low_rate: LowRateInterval, key_int_max: int, intra_refresh: bool = False
+) -> str:
     """What the low-bitrate keyframe settings amount to, for the startup log."""
     if not low_rate.enabled:
         return "off"
+    if intra_refresh:
+        return "ignored, intra_refresh is on"
     if low_rate.key_int >= key_int_max:
         return (
             f"no effect, low_rate_key_int {low_rate.key_int} is not below key_int_max {key_int_max}"
@@ -209,6 +222,7 @@ class EncoderNode(Node):
         self.declare_parameter("duplicate_max_kbps", 0)
         self.declare_parameter("low_rate_key_int", 0)
         self.declare_parameter("low_rate_kbps", 0)
+        self.declare_parameter("intra_refresh", False)
         codec = str(self.get_parameter("codec").value)
         bitrate_kbps = int(self.get_parameter("bitrate_kbps").value)
         duplicate_max_kbps = int(self.get_parameter("duplicate_max_kbps").value)
@@ -274,11 +288,16 @@ class EncoderNode(Node):
 
         self._last_invalid_command: int | None = None
         key_int_max = key_int_max_for(profile, int(self.get_parameter("key_int_max").value))
+        intra_refresh_requested = bool(self.get_parameter("intra_refresh").value)
+        intra_refresh = intra_refresh_for(codec, intra_refresh_requested)
+        if intra_refresh_requested and not intra_refresh:
+            self.get_logger().warning(f"intra_refresh needs h264; {codec} runs without it")
         self._pipeline = EncoderPipeline(
             codec,
             bitrate_kbps,
             key_int_max=key_int_max,
             low_rate=low_rate,
+            intra_refresh=intra_refresh,
             on_warning=self._on_pipeline_warning,
         )
         self._pipeline.start()
@@ -296,8 +315,11 @@ class EncoderNode(Node):
             f"encoder started: codec={codec} bitrate_kbps={bitrate_kbps} key_int_max={key_int_max}"
         )
         self.get_logger().info(
-            f"low-bitrate keyframe interval: {low_rate_summary(low_rate, key_int_max)}"
+            "low-bitrate keyframe interval: "
+            f"{low_rate_summary(low_rate, key_int_max, intra_refresh)}"
         )
+        if intra_refresh:
+            self.get_logger().info(f"intra refresh: one cycle every {key_int_max} frames")
         if duplicator.enabled:
             self.get_logger().info(
                 f"video duplication: every frame while the target is <= "

@@ -20,6 +20,14 @@
     # unless low_rate_key_int is below the keyframe interval above.
     low_rate_key_int: 0
     low_rate_kbps: 0
+    # Experimental, h264 only: refresh the picture gradually instead of sending
+    # keyframes. A band of intra blocks crosses the picture once per keyframe
+    # interval, so there are no large frames after the first one. After a lost
+    # frame nothing is displayable until a cycle that started later is complete,
+    # which can take almost two intervals, and asking for a keyframe does not
+    # shorten that at intervals below 40 frames. low_rate_key_int is ignored
+    # while this is on; with h265 the node warns and runs without it.
+    intra_refresh: false
     # Adaptive frame duplication: while the current target is
     # at or below this many kbit/s, each access unit is published twice, 33 ms
     # apart. 0 disables it, and the node never duplicates on the baseline

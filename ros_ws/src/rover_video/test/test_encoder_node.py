@@ -8,6 +8,7 @@ from rover_video.encoder_node import (
     BitrateCommandHandler,
     ForcedKeyframeHandler,
     build_video_frame,
+    intra_refresh_for,
     key_int_max_for,
     low_rate_summary,
     video_tx_record,
@@ -281,3 +282,15 @@ def test_low_rate_interval_that_shortens_nothing_is_reported() -> None:
             low_rate_summary(LowRateInterval(key_int, 300), 10)
             == f"no effect, low_rate_key_int {key_int} is not below key_int_max 10"
         )
+
+
+def test_low_rate_interval_is_reported_as_ignored_with_intra_refresh() -> None:
+    summary = low_rate_summary(LowRateInterval(3, 300), 10, intra_refresh=True)
+    assert summary == "ignored, intra_refresh is on"
+    assert low_rate_summary(LowRateInterval(0, 0), 10, intra_refresh=True) == "off"
+
+
+def test_intra_refresh_is_for_h264_only() -> None:
+    assert intra_refresh_for("h264", True) is True
+    assert intra_refresh_for("h265", True) is False
+    assert intra_refresh_for("h264", False) is False
