@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import subprocess
 import time
 
 import pytest
@@ -78,3 +81,46 @@ def test_no_ground_truth_env(stack):
             key = entry.split("=", 1)[0]
             assert not key.startswith("RL_COND_"), f"{service} has ground truth env {key}"
             assert "NETEM" not in key, f"{service} has ground truth env {key}"
+
+
+def _docker(*args: str, timeout: float = 60.0) -> subprocess.CompletedProcess:
+    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
+
+
+@pytest.mark.docker
+def test_trace_player_is_on_the_path():
+    image = os.environ.get("RL_IMAGE", "rover-link:dev")
+    result = _docker("run", "--rm", "--network", "none", image, "rl-trace-player", "--help")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("usage: rl-trace-player")
+
+
+@pytest.mark.docker
+def test_trace_player_gets_the_stop_signal(tmp_path):
+    """It cleans up on SIGTERM; when that does not arrive, Docker kills it: 137.
+
+    The start file never comes, so the player only waits and tc is not needed.
+    """
+    image = os.environ.get("RL_IMAGE", "rover-link:dev")
+    schedule = tmp_path / "schedule.jsonl"
+    schedule.write_text('{"t_ms": 0, "delay_ms": 50, "loss_pct": 0, "rate_kbit": 1000}\n')
+    command = "rl-trace-player /s/schedule.jsonl --start-file /never --log /dev/stdout"
+    started = _docker(
+        *("run", "--detach", "--network", "none", "--volume", f"{tmp_path}:/s:ro", image),
+        *(*command.split(), "--interface", "lo"),
+    )
+    assert started.returncode == 0, started.stderr
+    container = started.stdout.strip()
+    try:
+        deadline = time.monotonic() + 20.0
+        while "rl_trace_player.py" not in _docker("top", container, "-eo", "pid,args").stdout:
+            assert time.monotonic() < deadline, _docker("logs", container).stderr
+            time.sleep(0.2)
+        time.sleep(1.0)  # Python installs its signal handler after it has started
+        assert _docker("stop", container).returncode == 0
+        code = _docker("inspect", "--format", "{{.State.ExitCode}}", container).stdout.strip()
+        logs = _docker("logs", container)
+        assert code == "0", logs.stderr
+        assert json.loads(logs.stdout.splitlines()[-1])["summary"] is True
+    finally:
+        _docker("rm", "--force", container)
