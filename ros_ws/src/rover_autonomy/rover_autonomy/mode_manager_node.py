@@ -163,8 +163,9 @@ def main() -> None:
         def on_resume(message: ResumeTeleop) -> None:
             if not manager.on_resume(events.now_ns(), message.t_ns, message.operator_name):
                 node.get_logger().warning(
-                    f"resume refused in {manager.mode}: the link must be healthy for "
-                    f"{manager.healthy_s:g} s first"
+                    f"resume refused in {manager.mode}: it took "
+                    f"{(events.now_ns() - message.t_ns) / 1e9:.1f} s to arrive, and the link "
+                    f"must be healthy for {manager.healthy_s:g} s first"
                 )
             apply_changes()
 
