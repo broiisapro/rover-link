@@ -55,6 +55,11 @@ def _decide(core: GovernorCore, row: dict[str, float]) -> dict[str, float | int 
     }
 
 
+def _expected(row: dict[str, float], decided: dict) -> dict[str, float]:
+    """The recorded decision; a traffic class added since then must get nothing."""
+    return {name: row.get(name, 0.0) for name in decided}
+
+
 def _tuned_core(**kwargs) -> GovernorCore:
     return GovernorCore(load_budget("tuned"), capacity_cfg=load_capacity_config("tuned"), **kwargs)
 
@@ -62,7 +67,7 @@ def _tuned_core(**kwargs) -> GovernorCore:
 def _assert_series_matches(core: GovernorCore) -> None:
     for row in _recorded():
         decided = _decide(core, row)
-        assert decided == {name: row[name] for name in decided}, f"t = {row['t_s']} s"
+        assert decided == _expected(row, decided), f"t = {row['t_s']} s"
 
 
 def test_default_governor_repeats_the_recorded_decisions():
@@ -81,10 +86,7 @@ def test_recorded_series_tells_the_two_modes_apart():
     core = _tuned_core(settings=GovernorSettings(loss_aware=True))
     rows = _recorded()
     decided = [_decide(core, row) for row in rows]
-    differs = [
-        any(values[name] != row[name] for name in values)
-        for values, row in zip(decided, rows, strict=True)
-    ]
+    differs = [values != _expected(row, values) for values, row in zip(decided, rows, strict=True)]
     assert sum(differs) > len(rows) / 2
 
 
