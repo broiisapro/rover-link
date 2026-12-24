@@ -73,8 +73,19 @@ def test_empty_window_stats():
     stats = LinkWindow().stats(1_000_000_000)
     assert math.isnan(stats.rtt_p50_ms)
     assert math.isnan(stats.rtt_p95_ms)
-    assert stats.probe_loss_pct == 0.0
+    assert math.isnan(stats.probe_loss_pct)
     assert stats.rx_kbps == 0.0
+
+
+def test_a_dead_link_never_reads_as_free_of_loss():
+    window = LinkWindow(window_s=5.0, echo_timeout_s=2.0)
+    readings = []
+    for tenth in range(80):
+        window.add_probe_sent(tenth, tenth * 100_000_000)
+        readings.append(window.probe_loss_pct(tenth * 100_000_000))
+    # Unknown until the first echo is overdue, then total loss.
+    assert all(math.isnan(value) for value in readings[:20])
+    assert readings[20:] == [100.0] * 60
 
 
 def test_rssi_monotonic_in_distance_mean():

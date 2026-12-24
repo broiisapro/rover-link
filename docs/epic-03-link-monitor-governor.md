@@ -6,8 +6,8 @@ Make link quality measurable and the traffic mix manageable: a monitor that prob
 
 ## How it works
 
-- **Sliding window** (`link_monitor/window.py`). A 5 s window over wall-clock nanoseconds holds RTT samples, probe sequences and received byte counts. `rtt_p50_ms`/`rtt_p95_ms` use `numpy.percentile(..., method="linear")`; `probe_loss_pct` counts probes with no echo once `echo_timeout_s` (2 s) has passed, ignores duplicate sequence numbers and treats gaps as lost; `rx_kbps` is bytes in the window over `window_s`.
-- **Simulated RSSI** (`link_monitor/rssi_model.py`). Log-distance path loss `P0 - 10*n*log10(d/d0) + N(0,sigma)` with defaults P0 = -40 dBm, d0 = 1 m, n = 2.7, sigma = 2 dB; noise is drawn from a numpy generator seeded from `RL_SEED`; distance is clamped to at least d0; the source is always labelled `simulated`.
+- **Sliding window** (`link_monitor/window.py`). A 5 s window over wall-clock nanoseconds holds RTT samples, probe sequences and received byte counts. `rtt_p50_ms`/`rtt_p95_ms` use `numpy.percentile(..., method="linear")`; `probe_loss_pct` counts probes with no echo once `echo_timeout_s` (2 s) has passed, ignores duplicate sequence numbers, treats gaps as lost, and is NaN before the first probe is that old; `rx_kbps` is bytes in the window over `window_s`.
+- **Simulated RSSI** (`link_monitor/rssi_model.py`). Log-distance path loss `P0 - 10*n*log10(d/d0) + N(0,sigma)` with defaults P0 = -40 dBm, d0 = 1 m, n = 2.7, sigma = 2 dB; noise is drawn from a numpy generator seeded from `RL_SEED`; distance is clamped to at least d0; the source is labelled `simulated`. A second source, `rssi_source: channel-model` (`channel_rssi.py`, off by default, settings in `link_monitor/config/params.yaml`), uses the channel model of the mobility scenarios: path loss, shadowing along the distance driven, and fast fading. It is labelled `simulated:channel-model`. Its random numbers are not the scenario's, so a fade in the RSSI does not mean that the link is losing packets at that moment.
 - **Monitor node** (`link_monitor/monitor_node.py`, one instance per side via the `side` parameter). Probes at 10 Hz on `/rl/link/probe/<side>`; echoes the peer's probes unchanged on `/rl/link/echo/<peer>` (the topic named after the probe's origin); measures RTT = `t_echo_recv_ns - t_sent_ns` for its own echoes; subscribes, with `profile_for(cls, profile, topic)`, to every topic whose publisher is the peer and whose subscriber list includes this side, counts serialized bytes with `ByteCounter` and feeds per-class deltas into the window; publishes `LinkQuality` at 2 Hz on `/rl/link/quality/<side>` and appends `link_quality.jsonl`. The probe/echo/quality path runs in its own callback group so video deserialization cannot delay it.
 - **Budget allocator** (`rover_link_common/budget.py`). `allocate(capacity, cfg)` fills reserves in the fixed priority order estop, teleop, link, telemetry, science, caps each class at `max_kbps`, and gives video the remainder once every reserve is met, clamped to `[video_min_kbps, min(video_max_kbps, video.max_kbps)]`. A remainder below `video_min_kbps` is left unallocated rather than thinning video below its minimum, so `sum(allocation) <= capacity` always holds. Below the sum of reserves the lower classes starve from the bottom up; estop and teleop are never zeroed even when capacity cannot cover their reserves. `ClassRateLimiter` is a byte token bucket: refill `rate_kbps * 1000 / 8` bytes/s from an injected clock, capacity `burst_bytes`, `rate_kbps == 0` unlimited, `set_rate` keeps the current tokens.
 - **Tuned `.yaml` numbers**. Reserves are sized from measured serialized sizes (heartbeat 20 B at 10 Hz, teleop 28 B at 20 Hz, rover state 60 B at 10 Hz, science sample 32796 B at 1 Hz = 262.4 kbit/s, probes/echoes/quality/reports) with 2-7 % headroom: estop 10, teleop 20, link 25, telemetry 15, science 275 kbit/s (345 total), video min 150 / max 2500. Telemetry tiers are `(15, 10 Hz)`, `(5, 5 Hz)`, `(0, 2 Hz)`. Baseline keeps the same numbers but `enabled: false`.
@@ -41,7 +41,7 @@ Make link quality measurable and the traffic mix manageable: a monitor that prob
 - `CapacityEstimator` and its evidence rule are an engineering addition (the FR names no method); the method is documented in the module docstring.
 - The ABR emits a 150 kbit/s floor when the video budget is below the configured minimum, instead of a literal clamp into an empty interval.
 - Baseline publishes a static zero allocation and the 2000 kbit/s pin at 1 Hz. The issue wording allowed "absent or static"; absent would deadlock the frozen readiness check that sweep cells depend on.
-- The monitor's RTT minimum uses the p50 history only; `rssi_dbm` remains simulated in every path and is labelled `simulated` in topic and JSONL.
+- The monitor's RTT minimum uses the p50 history only; `rssi_dbm` remains simulated in every path and is labelled `simulated` or `simulated:channel-model` in topic and JSONL.
 
 ## Known limitations and deferred items
 
@@ -88,8 +88,8 @@ kept unchanged for history.
   tuned stream never runs at the old 2000 kbit/s default while the link is
   still unknown. A TCP-style slow start then doubles the estimate per second
   and adds 400 kbit/s per second to the target until the first congestion
-  signal; the budget clamps every command. The RTT trigger also needs a
-  100 ms absolute rise, so scheduler jitter on the 1-2 ms loopback is not read
+  signal; the budget clamps every command. The ABR's RTT trigger also needs
+  a 50 ms absolute rise, so scheduler jitter on the 1-2 ms loopback is not read
   as a queue. Measured on `c00_clean_d50`: the first 10 s of `video_tx.jsonl`
   fell from 2.60 MB (2078 kbit/s mean) to 0.92 MB (734 kbit/s mean), and the
   target still reached the 2155 kbit/s ceiling at 44.7 s on the recorded run
@@ -106,3 +106,55 @@ kept unchanged for history.
   repaired or the governor leaves room for the reserved classes. The system on
   `main` keeps the plain 5 % loss rule until then; the measurements and the
   before/after table are in the PR.
+
+## Status (24 December 2026)
+
+How the governor on the tuned profile behaves now, what is optional, and what is
+still open. Where this differs from the text above, this is right.
+
+**Behaviour**
+
+- It probes upward while nothing points to congestion: doubling at first, then
+  100 kbit/s per second for the capacity estimate and 200 for the bitrate.
+- It starts at 500 kbit/s, and it backs off once receiver reports have been
+  missing for 2 s.
+- More than 5 % frame loss counts as congestion. So does a round trip more than
+  half above its 10 s minimum, if it rose by at least 20 ms for the capacity
+  estimate or 50 ms for the bitrate. Without the 20 ms, a busy machine was
+  enough: on a link of 3.5 ms, 2.4 ms more had cut the estimate twice.
+
+**Optional, both off by default** (`link_governor/config/params.yaml`)
+
+- `loss_aware`: loss that a link always has is not congestion. Video may then use
+  the capacity minus the other classes' reserves and minus
+  `reliable_headroom_frac` (0.15), which reliable traffic needs to send lost
+  packets again. It replaces draft PR #155, which had no such limit.
+- `science_floor`: video never gets the science reserve while science has samples
+  to send. Science slows down when samples queue up, which the governor sees from
+  two things: less arrives than is sent, or a sample takes more than a second to
+  reach the governor itself, because it waits behind a full router.
+
+With both off, steady random loss is still read as congestion, and science is
+still the first class to be cut.
+
+**Checked**
+
+- All tests that the requirements name for the budget, the bitrate controller and
+  the link monitor exist and pass.
+- The controller's code reads no impairment settings, and no environment variable
+  carries them into the containers.
+
+**Open**
+
+- Whether `loss_aware`, `science_floor` or both become the tuned default. That
+  needs repeated runs on a quiet machine at 10 % and 20 % loss and at 5 % loss
+  with 800 kbit/s.
+- Earlier sweeps also recorded dashboard pictures over the measured link, which
+  raised the round-trip time the governor reacts to (fixed in PR #215). With a
+  rate limit they also dropped small packets that the limit should have let
+  through (fixed in PR #237). Their numbers for the governor have to be measured
+  again.
+- The containers mount the whole `runs` folder. A sweep writes `condition.json`
+  only after a cell is finished, but those of earlier cells are readable on the
+  rover, and the folder of the current run is named after its condition. Nothing
+  on the rover reads either. The requirement asks that they are not there at all.

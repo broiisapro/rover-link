@@ -16,12 +16,17 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "quiet-session.sh"
+# Only ends a test that hangs. How fast the script is on a busy machine is not tested.
+HANG_S = 180
+# In a fake: say that it is running and wait until the test lets it go on.
+HOLD = 'touch "$FAKE/holding"; until [ -e "$FAKE/go" ]; do sleep 0.02; done'
 
 UPTIME = r"""
 { read -r load; IFS= read -r -d '' rest; } < "$FAKE/loads"
@@ -39,7 +44,7 @@ DOCKER = r"""
 echo "docker $*" >> "$FAKE/calls"
 case "$*" in
   *" down "*)
-    if [ -e "$FAKE/slow-down" ]; then touch "$FAKE/holding"; sleep 0.5; fi
+    if [ -e "$FAKE/slow-down" ]; then @HOLD@; fi
     [ ! -e "$FAKE/fail-down" ] || exit 1 ;;
 esac
 project=${4##*=}
@@ -51,7 +56,7 @@ case "$*" in
   "ps -aq --filter label="*) [ ! -e "$FAKE/stacks/$project" ] || echo "$project" ;;
 esac
 [ "$1" != image ] || [ -e "$FAKE/image" ]
-"""
+""".replace("@HOLD@", HOLD)
 
 MAKE = r"""
 echo "make $*" >> "$FAKE/calls"
@@ -212,6 +217,7 @@ class Session:
         self.out = tmp_path / "out"
         self.work = tmp_path / "work"
         self.list = tmp_path / "list.yaml"
+        self.started: list[subprocess.Popen] = []
 
     def blocks(self, *blocks: dict) -> None:
         self.list.write_text(json.dumps({"blocks": blocks}))  # JSON is YAML
@@ -228,8 +234,31 @@ class Session:
 
     def run(self, *options: str) -> subprocess.CompletedProcess:
         return subprocess.run(
-            self.command(*options), env=self.env, capture_output=True, text=True, timeout=60
+            self.command(*options), env=self.env, capture_output=True, text=True, timeout=HANG_S
         )
+
+    def start(self, *options: str, sigint=signal.SIG_DFL) -> subprocess.Popen:
+        """Start it without waiting. Its Ctrl-C does not depend on how pytest was started:
+        a shell starts background jobs with SIGINT ignored, and bash cannot undo that."""
+        process = subprocess.Popen(
+            self.command(*options),
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+            preexec_fn=lambda: signal.signal(signal.SIGINT, sigint),
+        )
+        self.started.append(process)
+        return process
+
+    def close(self) -> None:
+        """Leave nothing running, also when the test failed."""
+        (self.fake / "go").touch()
+        for process in self.started:
+            if process.poll() is None:
+                process.kill()  # its watcher then ends the command
+            process.communicate(timeout=HANG_S)
 
     def calls(self, start: str = "") -> list[str]:
         lines = (self.fake / "calls").read_text().splitlines()
@@ -254,8 +283,10 @@ def checker(monkeypatch):
 
 
 @pytest.fixture
-def session(tmp_path, repo, checker) -> Session:
-    return Session(tmp_path, repo, checker)
+def session(tmp_path, repo, checker) -> Iterator[Session]:
+    session = Session(tmp_path, repo, checker)
+    yield session
+    session.close()
 
 
 def test_a_failed_cell_stops_nothing_and_what_finished_is_analysed(session):
@@ -315,19 +346,12 @@ def test_a_failed_cell_stops_nothing_and_what_finished_is_analysed(session):
     assert "with FAILURES in: check " in session.summary()
 
 
-def start_and_hold(session: Session, *options: str, **popen) -> subprocess.Popen:
-    process = subprocess.Popen(
-        session.command(*options),
-        env=session.env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        start_new_session=True,
-        **popen,
-    )
-    deadline = time.monotonic() + 30
+def start_and_hold(session: Session, *options: str, **how) -> subprocess.Popen:
+    process = session.start(*options, **how)
+    deadline = time.monotonic() + HANG_S
     while not (session.fake / "holding").exists():
-        assert process.poll() is None and time.monotonic() < deadline, process.communicate()[0]
+        assert process.poll() is None, process.communicate(timeout=HANG_S)[0]
+        assert time.monotonic() < deadline
         time.sleep(0.01)
     return process
 
@@ -345,10 +369,10 @@ def test_stop_and_resume(session, sent, code):
     refused = session.run("--resume")
     assert refused.returncode == 2 and "is using" in refused.stderr
     process.send_signal(sent)
-    output = process.communicate(timeout=20)[0]
+    output = process.communicate(timeout=HANG_S)[0]
 
     assert process.returncode == code, output
-    deadline = time.monotonic() + 10  # after SIGKILL the watcher cleans up a moment later
+    deadline = time.monotonic() + HANG_S  # after SIGKILL the watcher cleans up a moment later
     while len(os.listdir(session.fake / "stacks")) > 1 and time.monotonic() < deadline:
         time.sleep(0.02)
     assert os.listdir(session.fake / "stacks") == ["rover-link"]
@@ -378,13 +402,14 @@ def test_a_signal_before_the_project_is_known_touches_no_stack(session):
     """With an empty project name, compose takes the folder's: somebody else's stack."""
     session.planned({"name": "a", "command": "true", "minutes": 1})
     assert session.run().returncode == 0
-    slow = 'touch "$FAKE/holding"; sleep 0.5; exec /usr/bin/cksum "$@"'
-    (session.tmp / "bin/cksum").write_text(f"#!/bin/bash\n{slow}\n")
+    held = f'{HOLD}; exec /usr/bin/cksum "$@"'
+    (session.tmp / "bin/cksum").write_text(f"#!/bin/bash\n{held}\n")
     (session.tmp / "bin/cksum").chmod(0o755)
     (session.fake / "calls").write_text("")
     process = start_and_hold(session, "--resume")
     process.send_signal(signal.SIGINT)
-    output = process.communicate(timeout=20)[0]
+    (session.fake / "go").touch()
+    output = process.communicate(timeout=HANG_S)[0]
     assert process.returncode != 0, output
     assert [call for call in session.calls("docker") if " down" in call] == []
 
@@ -395,7 +420,8 @@ def test_a_command_that_ended_is_not_repeated_after_a_stop(session):
     session.planned({"name": "check", "command": command, "minutes": 1}, sweep_block("one"))
     process = start_and_hold(session)
     process.send_signal(signal.SIGTERM)
-    output = process.communicate(timeout=20)[0]
+    (session.fake / "go").touch()
+    output = process.communicate(timeout=HANG_S)[0]
     assert process.returncode == 143, output
     (session.fake / "slow-down").unlink()
     result = session.run("--resume")
@@ -403,6 +429,50 @@ def test_a_command_that_ended_is_not_repeated_after_a_stop(session):
     assert session.calls("ran") == ["ran"]
     assert session.results() == [("check", "failed"), ("one", "ok")]
     assert (session.out / "results/check/block.json").exists()
+
+
+def test_a_command_is_repeated_when_a_sweep_it_reads_was_measured_again(session):
+    tables = """\
+echo tables >> "$FAKE/calls"
+if [ -e "$FAKE/hold-tables" ]; then touch "$FAKE/holding"; sleep 30; fi
+cp "$RESULTS_DIR/one/summary.csv" "$RESULTS_DIR/tables/cells.csv"
+"""
+    block = {"name": "tables", "command": tables, "minutes": 1, "reads": ["one"]}
+    session.planned(sweep_block("one"), block)
+
+    def rows() -> int:
+        return (session.out / "results/tables/cells.csv").read_text().count("c,False,x")
+
+    (session.fake / "fail-one-1").touch()
+    assert session.run().returncode == 1
+    assert rows() == 1
+
+    # Stopped after the sweep has its missing cell, but before the tables were made again.
+    (session.fake / "fail-one-1").unlink()
+    (session.fake / "hold-tables").touch()
+    process = start_and_hold(session, "--resume")
+    process.send_signal(signal.SIGTERM)
+    output = process.communicate(timeout=20)[0]
+    assert process.returncode == 143, output
+    # Until then the summary says that the tables lack a cell.
+    assert "- tables: its results are older than those of a sweep it reads" in session.summary()
+    (session.fake / "hold-tables").unlink()
+
+    result = session.run("--resume")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert rows() == 2
+    assert "are older than" not in session.summary()
+    assert session.results()[2:] == [("one", "ok"), ("tables", "interrupted"), ("tables", "ok")]
+
+    # Nothing has changed since, so nothing is repeated.
+    assert session.run("--resume").returncode == 0
+    assert session.calls("tables") == ["tables"] * 3
+
+    # A table of the sweep that was made again by hand is a change too.
+    with open(session.work / "results/one/summary.csv", "a") as handle:
+        handle.write("c,False,x\n")
+    session.run("--resume")
+    assert rows() == 3
 
 
 def test_a_stack_that_stays_is_a_failure(session):
@@ -438,11 +508,9 @@ def test_a_session_started_in_the_background_interrupts_its_sweep(session):
     session.planned(sweep_block("one"))
     (session.fake / "hold-one-1").touch()
 
-    process = start_and_hold(
-        session, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN)
-    )
+    process = start_and_hold(session, sigint=signal.SIG_IGN)
     process.send_signal(signal.SIGTERM)
-    output = process.communicate(timeout=20)[0]
+    output = process.communicate(timeout=HANG_S)[0]
 
     assert process.returncode == 143, output
     assert "INTERRUPTED" in (session.out / "logs/one.1.log").read_text()
@@ -507,6 +575,10 @@ def test_a_bad_list_is_refused_before_anything_runs(session):
         ({"name": "two", "sweep": "configs/sweeps/two.yaml"}, "reps: Field required"),
         ({"name": "two", "command": "true"}, "minutes: Field required"),
         ({"name": "one", "command": "true", "minutes": 1}, "two blocks are called one"),
+        (
+            {"name": "two", "command": "true", "minutes": 1, "reads": ["one", "tow"]},
+            "block 2: reads: no sweep before it is called tow",
+        ),
     ],
 )
 def test_list_problems(session, repo, checker, monkeypatch, capsys, block, reason):
@@ -595,19 +667,20 @@ echo "$now"
 
 def test_a_silent_command_is_stopped(session):
     # The limit is three times the expected time and ten minutes; the clock is moved.
-    session.planned({"name": "stuck", "command": "touch $FAKE/late; sleep 60", "minutes": 1})
+    session.planned({"name": "stuck", "command": f"sleep {2 * HANG_S}", "minutes": 1})
     (session.tmp / "bin/date").write_text(FAKE_DATE)
     (session.tmp / "bin/date").chmod(0o755)
     (session.fake / "jump").write_text("0")
-    process = subprocess.Popen(
-        session.command(), env=session.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-    )
-    while not (session.fake / "late").exists():
-        assert process.poll() is None
+    process = session.start()
+    # Once the block is running: one sample before the command and two by the watcher,
+    # which has then noted when the silence began.
+    running, samples = session.work / "state/running", session.work / "state/loads"
+    deadline = time.monotonic() + HANG_S
+    while not running.exists() or len(samples.read_text().splitlines()) < 3:
+        assert process.poll() is None and time.monotonic() < deadline
         time.sleep(0.02)
-    time.sleep(0.5)
     (session.fake / "jump").write_text("2000")
-    process.communicate(timeout=30)
+    process.communicate(timeout=HANG_S)
     assert process.returncode == 1
     assert session.results() == [("stuck", "failed")]
     assert "printed nothing for too long" in session.summary()

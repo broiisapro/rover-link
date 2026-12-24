@@ -94,7 +94,9 @@ class LinkWindow:
         A probe becomes eligible for loss accounting once
         ``echo_timeout_s`` has passed since it was sent, so probes still in
         flight are not reported as lost. Gaps in the sequence are lost;
-        duplicates are ignored. With no eligible probes the result is 0.
+        duplicates are ignored. With no eligible probes, as in the first
+        seconds, nothing is known and the result is NaN: 0 would call a dead
+        link perfect.
         """
         now = int(now_ns)
         deadline = now - int(round(self.echo_timeout_s * 1e9))
@@ -102,7 +104,7 @@ class LinkWindow:
         self._prune(cutoff)
         sent = [seq for seq, t_ns in self._sent.items() if cutoff <= t_ns <= deadline]
         if not sent:
-            return 0.0
+            return float("nan")
         received = sum(1 for seq in sent if seq in self._echoed)
         return 100.0 * (len(sent) - received) / len(sent)
 

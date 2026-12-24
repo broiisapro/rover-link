@@ -24,7 +24,12 @@ from rover_link_harness.failover import (
     FailoverRow,
     summarize_failover,
 )
-from rover_link_harness.metrics import BAG_REQUIRED_TOPICS, bag_topic_counts, summarize_cell
+from rover_link_harness.metrics import (
+    BAG_REQUIRED_TOPICS,
+    bag_topic_counts,
+    router_restarts,
+    summarize_cell,
+)
 from rover_link_harness.plots import write_plots
 from rover_link_harness.report import REPORT_FILE, render_report
 from rover_link_harness.schemas import SUMMARY_COLUMNS, SummaryRow
@@ -105,6 +110,11 @@ def build_meta(directory: Path, cells: list[Path], rows: list[SummaryRow]) -> di
         "git_shas": sorted(git_shas),
         "backends": sorted(backends),
         "max_load_avg": max(loads) if loads else None,
+        "router_restarts": {
+            f"{row.condition_id}/{row.profile}#{row.rep}": count
+            for cell, row in zip(cells, rows, strict=True)
+            if (count := router_restarts(cell))
+        },
         "docker_stats": {
             "max_cpu_pct": max(cpu_pcts) if cpu_pcts else None,
             "max_mem_mib": max(mem_mibs) if mem_mibs else None,
