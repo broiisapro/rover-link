@@ -8,6 +8,9 @@ row, and optionally compare against another profile. NaN anywhere in the data a
 check uses fails that check; gates print one line each and the run exits 0 only
 when every gate passes.
 
+Rows of variants (``tuned:key3``) are experiments: a check sees them only when it
+names one as its profile, so trying a setting can neither pass nor fail a gate.
+
 One exception, for profile comparisons only: when a gate asks
 whether a lower-is-better metric is smaller than another profile's, and that
 other profile's value is NaN because its delivery for the same rows is below
@@ -88,6 +91,8 @@ def _compare(value: Any, op: str, target: Any) -> bool:
 def _select_rows(rows: list[dict], condition: str | None, profile: str | None) -> list[dict]:
     selected = []
     for row in rows:
+        if profile is None and ":" in str(row.get("profile")):
+            continue
         if condition is not None and str(row.get("condition_id")) != condition:
             continue
         if profile is not None and str(row.get("profile")) != profile:
