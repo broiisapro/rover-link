@@ -324,7 +324,11 @@ class NetemBackend:
                     *args,
                 ],
             )
+        return self.verify(cond)
 
+    def verify(self, cond: ConditionParams) -> Readback:
+        """Read both sides back; raise unless they match the condition."""
+        interfaces = {side: self.interface(side) for side in self._sides}
         readback: dict[str, list] = {}
         for side in self._sides:
             result = self._run(side, ["tc", "-j", "qdisc", "show", "dev", interfaces[side]])

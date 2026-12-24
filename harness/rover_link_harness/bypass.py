@@ -22,16 +22,15 @@ from pathlib import Path
 from typing import Protocol
 
 from rover_link_harness.compose import Compose, ComposeError
-from rover_link_harness.impair.netem import (
-    NetemBackend,
-    build_netem_args,
-    readback_matches,
-)
+from rover_link_harness.impair.netem import NetemBackend, build_netem_args
 from rover_link_harness.schemas import ConditionParams
 from rover_link_harness.sweep import load_matrix
 
 BYPASS_MATRIX = Path("configs") / "sweeps" / "bypass.yaml"
 EXCLUSION_NS = 50_000_000
+# "$1" is the interface; the rest are netem's arguments.
+TC_BLACKOUT = 'dev=$1; shift; tc qdisc replace dev "$dev" root netem "$@"'
+TC_CLEAR = 'tc qdisc del dev "$1" root'
 FAILSAFE_LIMIT_MS = 600.0
 REARM_LIMIT_MS = 3000.0
 POST_CLEAR_S = 3.5
@@ -75,53 +74,8 @@ class BypassIO(Protocol):
     def wait_for_teleop(self) -> None: ...
 
     def apply_blackout(self) -> int:
-        """Apply both qdiscs and return the moment the base egress was impaired.
-
-        The base egress carries heartbeats and teleop toward the rover, so that
-        is the instant the watchdog starts counting from. Applying through the
-        backend would only return after both readbacks, which can be a few
-        hundred milliseconds late; here the qdiscs are applied with the same
-        builder and verified with the same readback comparison.
-        """
-        heartbeats = self._heartbeats()
-        if not heartbeats:
-            raise BypassError("no heartbeats before the blackout")
-        age_ns = self._now() - int(heartbeats[-1]["t_recv_ns"])
-        if age_ns > 250_000_000:
-            raise BypassError(
-                f"heartbeat is {age_ns / 1e6:.0f} ms old before the blackout; the link is unhealthy"
-            )
-        if self._failsafe_active(self._streams()[2]):
-            raise BypassError("failsafe is engaged before the blackout")
-        args = build_netem_args(self.params)
-        interfaces = {side: self.backend.interface(side) for side in ("rover", "base")}
-        start_ns = self._now()
-        for side in ("rover", "base"):
-            result = self.compose.exec_in(
-                side,
-                ["tc", "qdisc", "replace", "dev", interfaces[side], "root", "netem", *args],
-            )
-            if result.returncode != 0:
-                raise BypassError(
-                    f"{side}: tc qdisc replace failed: {one_line(result.stderr or result.stdout)}"
-                )
-            if side == "base":
-                start_ns = self._now()
-        for side in ("rover", "base"):
-            result = self.compose.exec_in(
-                side, ["tc", "-j", "qdisc", "show", "dev", interfaces[side]]
-            )
-            if result.returncode != 0:
-                raise BypassError(
-                    f"{side}: tc -j failed: {one_line(result.stderr or result.stdout)}"
-                )
-            try:
-                raw = json.loads(result.stdout)
-            except json.JSONDecodeError as exc:
-                raise BypassError(f"{side}: tc -j is not JSON: {exc}") from exc
-            if not readback_matches(self.params, raw):
-                raise BypassError(f"{side}: netem readback does not match the blackout")
-        return start_ns
+        """Silence both sides; return when the base went silent."""
+        ...
 
     def sleep(self, seconds: float) -> None: ...
 
@@ -342,7 +296,7 @@ class ComposeBypassIO:
             heartbeats = self._heartbeats()
             events = self._streams()[2]
             if heartbeats and not self._failsafe_active(events):
-                age_ns = time.time_ns() - int(heartbeats[-1]["t_recv_ns"])
+                age_ns = self._now() - int(heartbeats[-1]["t_recv_ns"])
                 if age_ns <= 100_000_000:
                     break
             self._sleep(0.01)
@@ -351,18 +305,36 @@ class ComposeBypassIO:
                 "no fresh heartbeat with the failsafe armed before the blackout; "
                 "the link is unhealthy, so the blackout result would be meaningless"
             )
-        self.backend.apply(self.params)
-        return self._now()
+        # The base first: its silence is what the rover's watchdog counts from.
+        start_ns = self._timed("base", TC_BLACKOUT, *build_netem_args(self.params))
+        self._timed("rover", TC_BLACKOUT, *build_netem_args(self.params))
+        self.backend.verify(self.params)
+        return start_ns
+
+    def _timed(self, side: str, command: str, *args: str) -> int:
+        """Run ``tc`` in a container and return that container's time right after it.
+
+        The events carry the containers' time. The host learns that the command
+        has run only when ``docker exec`` returns, which on a slow machine took
+        longer than the watchdog's 500 ms.
+        """
+        interface = self.backend.interface(side)
+        script = f"{command} && date +%s%N"
+        result = self.compose.exec_in(side, ["sh", "-c", script, "sh", interface, *args])
+        if result.returncode != 0 or not result.stdout.strip().isdigit():
+            raise BypassError(f"{side}: tc failed: {one_line(result.stderr or result.stdout)}")
+        return int(result.stdout)
 
     def sleep(self, seconds: float) -> None:
         self._sleep(seconds)
 
     def clear(self) -> int:
-        self.backend.clear()
-        return self._now()
+        clear_ns = self._timed("base", TC_CLEAR)
+        self._timed("rover", TC_CLEAR)
+        return clear_ns
 
     def now_ns(self) -> int:
-        return self._now()
+        return self._timed("base", "true")
 
     def read_streams(self) -> tuple[list[dict], list[dict], list[dict]]:
         return self._streams()
