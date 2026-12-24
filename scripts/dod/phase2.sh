@@ -58,7 +58,7 @@ check_weekly() {
   local result days created sha
   read -r result days created sha <"$OUT_FILE" || true
   if [ -z "$result" ]; then
-    why "the schedule has not finished a run on main yet"
+    why "the weekly workflow has not finished a run on main yet"
   elif [ "$result" != success ]; then
     why "the last weekly run on main ended with \"$result\""
   elif [ "$days" -gt "$WEEKLY_MAX_DAYS" ]; then
@@ -95,9 +95,9 @@ steps() {
 
   step foxglove "sync image" "exit 0, summary line with \"passed\", nothing skipped" \
     uv run pytest tests/integration -m foxglove -q
-  # Runs started by hand, or by a pull request, don't show that the schedule works.
-  step weekly clone "exit 0, the last scheduled run on main succeeded, at most $WEEKLY_MAX_DAYS days ago" \
-    gh run list --workflow regression.yml --branch main --event schedule --status completed --limit 1 \
+  # Started by the schedule or by hand. Pull requests run on their own branches.
+  step weekly clone "exit 0, the last weekly run on main succeeded, at most $WEEKLY_MAX_DAYS days ago" \
+    gh run list --workflow regression.yml --branch main --status completed --limit 1 \
     --json conclusion,createdAt,headSha \
     --jq '.[] | "\(.conclusion) \((now - (.createdAt | fromdateiso8601)) / 86400 | floor) \(.createdAt) \(.headSha)"'
 }

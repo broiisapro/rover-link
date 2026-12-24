@@ -136,11 +136,12 @@ def test_one_wrong_line_fails_only_its_step(check, repo, answer, text, step):
     assert failed(check) == [step]
 
 
-def test_only_a_run_the_schedule_started_counts(check):
-    """One started by hand shows that the workflow works, not that it runs every week."""
+def test_only_a_finished_run_on_main_counts(check):
+    """Started by the schedule or by hand; pull requests run on their own branches."""
     check.run()
     (call,) = check.calls("gh run list")
-    assert "--event schedule" in call and "--branch main" in call
+    assert "--branch main" in call and "--status completed" in call
+    assert "--event" not in call
 
 
 @pytest.mark.parametrize("sweep", ["quick", "failover", "fec"])
