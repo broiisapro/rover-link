@@ -102,8 +102,12 @@ if side == "base" and any(";" in link for link in links):
     hosts = {(host, int(port)): None for _, host, port, _ in parts}
     answered = []
     deadline = time.monotonic() + float(wait_s)
-    while not answered and time.monotonic() < deadline:
-        for host, port in hosts:
+    asked_again = False
+    while len(answered) < len(hosts) and not asked_again and time.monotonic() < deadline:
+        # The router may have started after a radio was asked and before the next
+        # one was. So once one has answered, the silent ones are asked once more.
+        asked_again = bool(answered)
+        for host, port in [link for link in hosts if link not in answered]:
             try:
                 hosts[host, port] = socket.gethostbyname(host)
                 socket.create_connection((hosts[host, port], port), timeout=1).close()
