@@ -23,7 +23,7 @@ Matrix YAML schema, documented at the top of every file in
         delay_ms: int
         jitter_ms: int = 0
         rate_kbit: int | null  # null = no cap
-        limit_pkts: int | null # null = derived from the rate
+        limit_pkts: int | null # null = 100 ms of bytes, see impair/netem.py
         networks:              # two radios: replaces the fields from loss_pct on
           radio900: {loss_pct: 1, delay_ms: 30, rate_kbit: 250}
           radio24: {loss_pct: 5, delay_ms: 5, rate_kbit: 10000}
