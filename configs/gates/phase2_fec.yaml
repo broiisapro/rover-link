@@ -1,0 +1,31 @@
+# Gates for the error-correction sweep (configs/sweeps/fec.yaml):
+#   uv run rover-link gate results/fec --gates configs/gates/phase2_fec.yaml
+#
+# Error correction costs bandwidth, so it has to earn it: at 10 % loss the video
+# must stall less with it than without it, compared by the median over the
+# repetitions. 5 and 20 % are measured to show the trend and decide nothing. The
+# other two gates only say that the cells can be trusted. How a gate is
+# evaluated is documented in phase1.yaml.
+
+agg: median
+gates:
+  - id: E1
+    title: error correction reduces video stalls at 10 % loss
+    checks:
+      - condition: l10_d100_r2000
+        profile: "tuned:fec_on"
+        column: video_stall_pct
+        op: "<"
+        other_profile: "tuned:fec_off"
+
+  - id: E2
+    title: every condition read back
+    checks:
+      - {scope: every_row, profile: "tuned:fec_off", column: readback_ok, op: "==", value: true}
+      - {scope: every_row, profile: "tuned:fec_on", column: readback_ok, op: "==", value: true}
+
+  - id: E3
+    title: every bag closed and populated
+    checks:
+      - {scope: every_row, profile: "tuned:fec_off", column: bag_ok, op: "==", value: true}
+      - {scope: every_row, profile: "tuned:fec_on", column: bag_ok, op: "==", value: true}
