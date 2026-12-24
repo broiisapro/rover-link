@@ -94,6 +94,10 @@ class RadioInterface:
             self._next_try_ns = now_ns + RETRY_NS
             self._samples.clear()
             return None
+        if self._samples and now_ns < self._samples[-1][0]:
+            # The clock was set back: nothing older can be dated any more.
+            self._samples.clear()
+            self._answers.clear()
         self._samples.append((now_ns, counters))
         # Keep one sample from before the window to compare with.
         while len(self._samples) > 1 and self._samples[1][0] <= now_ns - WINDOW_NS:

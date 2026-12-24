@@ -86,6 +86,14 @@ def test_steady_loss_is_reported_and_does_not_take_the_radio_down():
     assert health.rtt_ms == pytest.approx(RTT_MS)
 
 
+def test_four_lost_probes_in_a_row_are_not_an_outage():
+    """Half a second of silence is a bad moment, not yet a dead radio."""
+    radio = Radio()
+    radio.run(5000)
+    seen = radio.run(20_000, passes=lambda seq: seq % 10 >= 4)
+    assert all(up for _, up in seen)
+
+
 def test_an_outage_shows_in_every_field():
     radio = Radio()
     radio.run(5000)
