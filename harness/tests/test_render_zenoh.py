@@ -59,6 +59,12 @@ def test_publication_entries_cover_classes_and_overrides():
         "congestion_control": "drop",
         "priority": "data_low",
     }
+    # The resume order keeps the priority of its class.
+    assert entries["*/rl/autonomy/resume/**"] == {
+        "congestion_control": "block",
+        "priority": "real_time",
+        "express": True,
+    }
     # Thumbnails go ahead of full video and behind telemetry.
     assert entries["*/rl/video/thumb_stream/**"] == {
         "congestion_control": "drop",

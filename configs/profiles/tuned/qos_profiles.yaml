@@ -77,3 +77,14 @@ overrides:
     deadline_ms: null
     zenoh_priority: real_time
     congestion_control: block
+
+  # Reliable like its class, but not latched: an old resume must never reach a
+  # node that starts or reconnects later and hand control back by itself.
+  /rl/autonomy/resume:
+    reliability: reliable
+    history: keep_last
+    depth: 1
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: real_time
+    congestion_control: block
