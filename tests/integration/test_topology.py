@@ -371,6 +371,26 @@ def test_only_router_link_crosses_radio(profile_stack):
 
 
 @pytest.mark.docker
+def test_ready_waits_for_the_udp_link(profile_stack):
+    """Every topic arrives over TCP alone, so readiness has to look at the link.
+
+    Pointing the check at a folder without a router log is the same to it as a
+    router that has not brought the link up yet.
+    """
+    no_log = ("-e", "RL_RUN_DIR=/runs/no-such-run")
+    for side in ("rover", "base"):
+        result = profile_stack.compose(
+            "exec", "-T", *no_log, side, "/opt/rl/ready.sh", "--timeout", "15"
+        )
+        if profile_stack.profile == "tuned":
+            assert result.returncode == 1, result.stdout
+            assert "NOT READY: missing: UDP router link (0/1)" in result.stdout, result.stdout
+        else:
+            # Baseline is TCP only, so there is nothing more to wait for.
+            assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+
+
+@pytest.mark.docker
 def test_tuned_uses_udp_for_best_effort(stack):
     _wait_for_ready(stack)
 
