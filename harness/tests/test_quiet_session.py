@@ -53,12 +53,16 @@ echo "make $*" >> "$FAKE/calls"
 
 UV = r"""
 echo "uv $*" >> "$FAKE/calls"
-[ "$1" = run ] || exit 0
+if [ "$1" = sync ]; then
+  mkdir -p .venv/bin
+  ln -sf "${0%/*}/rover-link" .venv/bin/rover-link
+  exit
+fi
 shift
 while [ "${1#--}" != "$1" ]; do shift; done
 if [ "$1" = python ]; then
   [ -d "$FAKE/plan" ] || { shift; exec "$REAL_PYTHON" "$@"; }
-  cp -R "$FAKE/plan/" "$5"  # python <checker> <list> --write <folder>
+  cp -R "$FAKE/plan/." "$5"  # python <checker> <list> --write <folder>
   exit
 fi
 exec "$@"
@@ -67,6 +71,7 @@ exec "$@"
 # Measures one cell per condition and repetition, each with the kinds of files
 # a real one leaves behind.
 ROVER_LINK = r"""
+echo "rover-link $*" >> "$FAKE/calls"
 command=$1; shift
 case "$command" in
 sweep)
@@ -270,11 +275,11 @@ def test_a_failed_cell_stops_nothing_and_what_finished_is_analysed(session):
     assert "not reached" not in (session.out / "logs/check.1.log").read_text()
 
     # The sweeps were told to resume, to wait for quiet and to use their own stack.
+    sweeps = session.calls("rover-link sweep")
+    assert len(sweeps) == 2
     env = (session.fake / "env-two").read_text()
     assert "RL_WAIT_QUIET=5\n" in env and "RL_WAIT_QUIET_MAX_S=1800\n" in env
-    assert all(
-        " --reps 1 --resume" in call for call in session.calls("uv run --frozen rover-link sweep")
-    )
+    assert all(" --reps 1 --resume" in call for call in sweeps)
     # Built once, on the commit that is recorded.
     assert len(session.calls("make image")) == 1
     facts = json.loads((session.out / "session.json").read_text())
@@ -521,6 +526,14 @@ def test_a_silent_command_is_stopped(session):
     assert process.returncode == 1
     assert session.results() == [("stuck", "failed")]
     assert "printed nothing for too long" in session.summary()
+
+
+def test_an_empty_plan_is_not_a_success(session):
+    session.planned({"name": "a", "command": "true", "minutes": 1})
+    (session.fake / "plan" / "rows").write_text("")
+    result = session.run()
+    assert result.returncode == 2
+    assert "the plan is empty" in result.stderr
 
 
 def test_the_everyday_stack_is_not_a_session(session):
