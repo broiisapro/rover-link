@@ -11,7 +11,7 @@ Rover Link is a ROS 2 Jazzy communications layer for a planetary-style rover on 
 - The host harness controls containers only through `docker compose` and `docker compose exec`. No control traffic crosses the radio.
 - Both containers have `NET_ADMIN` so the harness can apply `tc netem` to each container's radio interface (found with `ip -o route get <peer-ip>`, never assumed to be `eth0`).
 - Config files are bind-mounted read-only from `configs/`; run outputs are bind-mounted read-write from `runs/`.
-- Compose is always invoked from the repo root as `docker compose --project-directory . -f docker/compose.yaml <cmd>`, so the root `.env` sets `COMPOSE_PROJECT_NAME` and relative paths resolve against the repo root. Each checkout uses its own project name, so several stacks can run side by side.
+- Compose is always invoked from the repo root as `docker compose --project-directory . -f docker/compose.yaml <cmd>`, so the root `.env` sets `COMPOSE_PROJECT_NAME` and relative paths resolve against the repo root. Overlays given with `--compose FILE` add one more `-f` each, after the base file and in the order given. Each checkout uses its own project name, so several stacks can run side by side.
 
 ## Traffic classes
 

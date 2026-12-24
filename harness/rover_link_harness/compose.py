@@ -6,10 +6,13 @@ canonical invocation from decision K13::
     docker compose --project-directory <repo> -f <repo>/docker/compose.yaml ...
 
 so the root ``.env`` applies and relative paths resolve against the repo
-root. ``up`` exports ``RL_PROFILE`` and ``RL_RUN_DIR`` for the containers and
-waits for ``/opt/rl/ready.sh`` on both sides; ``down`` is SIGINT-safe and
-always removes the project; ``status`` prints the compose state and the
-impairment qdisc of each side.
+root. Extra compose files are layered after the base file, in the order given,
+on every call, so exec and down act on the same stack that up started.
+
+``up`` exports ``RL_PROFILE`` and ``RL_RUN_DIR`` for the containers and waits
+for ``/opt/rl/ready.sh`` on both sides; ``down`` is SIGINT-safe and always
+removes the project; ``status`` prints the compose state and the impairment
+qdisc of each side.
 
 All subprocess calls go through the injected ``run(argv, env)`` callable, so
 tests exercise the exact command lines with a fake runner.
@@ -68,6 +71,7 @@ class Compose:
         env: dict[str, str] | None = None,
         start: Path | None = None,
         router_timeout_s: float = ROUTER_WAIT_S,
+        compose_files: Sequence[Path | str] = (),
     ) -> None:
         self.run = run
         root = Path(repo_root) if repo_root is not None else find_repo_root(start)
@@ -76,17 +80,23 @@ class Compose:
         self.repo_root = root
         self.env = dict(os.environ if env is None else env)
         self.router_timeout_s = router_timeout_s
+        self.compose_files = [root / file for file in compose_files]
+        for path in self.compose_files:
+            if not path.is_file():
+                raise ComposeError(f"compose file not found: {path}")
+
+    def files(self) -> list[Path]:
+        """The compose files of this stack, base first, each of them once."""
+        unique: dict[Path, Path] = {}
+        for path in (self.repo_root / "docker" / "compose.yaml", *self.compose_files):
+            unique.setdefault(path.resolve(), path)
+        return list(unique.values())
 
     def command(self, *args: str) -> list[str]:
-        return [
-            "docker",
-            "compose",
-            "--project-directory",
-            str(self.repo_root),
-            "-f",
-            str(self.repo_root / "docker" / "compose.yaml"),
-            *args,
-        ]
+        command = ["docker", "compose", "--project-directory", str(self.repo_root)]
+        for path in self.files():
+            command += ["-f", str(path)]
+        return [*command, *args]
 
     def run_compose(
         self,
@@ -226,9 +236,12 @@ def main(
     repo_root: Path | str | None = None,
     env: dict[str, str] | None = None,
     start: Path | None = None,
+    compose_files: Sequence[Path | str] = (),
     **options: object,
 ) -> int:
-    compose = Compose(run=run, repo_root=repo_root, env=env, start=start)
+    compose = Compose(
+        run=run, repo_root=repo_root, env=env, start=start, compose_files=compose_files
+    )
     if action == "up":
         compose.up(
             profile=str(options.get("profile", "tuned")),

@@ -14,6 +14,19 @@ def _completed(argv, returncode=0, stdout="", stderr=""):
     return subprocess.CompletedProcess(list(argv), returncode, stdout=stdout, stderr=stderr)
 
 
+def _compose_args(commands: list[str]) -> list[str]:
+    """The compose subcommand and its arguments, after any number of -f files."""
+    index = 4
+    while commands[index : index + 1] == ["-f"]:
+        index += 2
+    return commands[index:]
+
+
+def _compose_files(commands: list[str]) -> list[str]:
+    end = len(commands) - len(_compose_args(commands))
+    return commands[5:end:2]
+
+
 class FakeRunner:
     def __init__(
         self,
@@ -45,7 +58,7 @@ class FakeRunner:
                 return _completed(commands)
             return _completed(commands, returncode=1, stderr="Cannot connect to the Docker daemon")
         assert commands[:3] == ["docker", "compose", "--project-directory"], commands
-        args = commands[6:]
+        args = _compose_args(commands)
         if args[:2] == ["up", "-d"]:
             return _completed(commands, returncode=0)
         if args[:3] == ["exec", "-T", "rover"] or args[:3] == ["exec", "-T", "base"]:
@@ -78,10 +91,13 @@ class FakeRunner:
         raise AssertionError(f"unexpected command: {commands}")
 
     def compose_args(self, index: int = -1) -> list[str]:
-        return self.calls[index][0][6:]
+        return _compose_args(self.calls[index][0])
 
     def subcommands(self) -> list[list[str]]:
-        return [commands[6:] for commands, _ in self.calls if len(commands) > 6]
+        return [_compose_args(commands) for commands in self.compose_calls()]
+
+    def compose_calls(self) -> list[list[str]]:
+        return [commands for commands, _ in self.calls if commands[:2] == ["docker", "compose"]]
 
 
 @pytest.fixture
@@ -245,3 +261,57 @@ def test_up_fails_when_router_never_listens(repo_root):
     with pytest.raises(ComposeError) as excinfo:
         compose.up(profile="tuned")
     assert "zenoh router did not listen on rover" in str(excinfo.value)
+
+
+def _overlay(repo_root: Path, name: str) -> Path:
+    path = repo_root / "docker" / name
+    path.write_text("services: {}\n", encoding="utf-8")
+    return path
+
+
+def test_overlays_follow_the_base_file_in_order_for_every_call(repo_root):
+    second = _overlay(repo_root, "b.yaml")
+    first = _overlay(repo_root, "z.yaml")
+    runner = FakeRunner(ps_output="rover running\nbase running\n")
+    compose = Compose(run=runner, repo_root=repo_root, compose_files=["docker/z.yaml", str(second)])
+    compose.up()
+    compose.status()
+    compose.down()
+    assert {args[0] for args in runner.subcommands()} == {"up", "exec", "ps", "stop", "down"}
+    base = repo_root / "docker" / "compose.yaml"
+    for commands in runner.compose_calls():
+        assert _compose_files(commands) == [str(base), str(first), str(second)]
+
+
+def test_relative_overlay_ignores_the_working_directory(repo_root, tmp_path_factory, monkeypatch):
+    overlay = _overlay(repo_root, "nav.yaml")
+    monkeypatch.chdir(tmp_path_factory.mktemp("elsewhere"))
+    compose = Compose(run=FakeRunner(), repo_root=repo_root, compose_files=["docker/nav.yaml"])
+    assert _compose_files(compose.command("ps"))[1:] == [str(overlay)]
+
+
+def test_a_file_is_layered_once(repo_root):
+    overlay = _overlay(repo_root, "nav.yaml")
+    compose = Compose(
+        run=FakeRunner(),
+        repo_root=repo_root,
+        compose_files=["docker/compose.yaml", "docker/nav.yaml", "docker/../docker/nav.yaml"],
+    )
+    assert _compose_files(compose.command("ps"))[1:] == [str(overlay)]
+
+
+def test_missing_overlay_fails_before_any_command(repo_root):
+    runner = FakeRunner()
+    with pytest.raises(ComposeError) as excinfo:
+        Compose(run=runner, repo_root=repo_root, compose_files=["docker/nope.yaml"])
+    assert str(excinfo.value) == f"compose file not found: {repo_root / 'docker' / 'nope.yaml'}"
+    assert runner.calls == []
+
+
+def test_main_passes_compose_files(repo_root):
+    overlay = _overlay(repo_root, "nav.yaml")
+    runner = FakeRunner()
+    compose_module.main(
+        action="up", run=runner, repo_root=repo_root, compose_files=["docker/nav.yaml"]
+    )
+    assert all(_compose_files(c)[1:] == [str(overlay)] for c in runner.compose_calls())
