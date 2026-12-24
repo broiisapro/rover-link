@@ -1,0 +1,75 @@
+# Two-radio profile: the bandwidth budget is active, with a budget per radio.
+#
+# radio900 is slow and reaches far. It carries everything needed to stay in
+# control, and has room for small pictures when the video radio is down.
+# radio24 is fast and carries science and video. A full or dead radio24 cannot
+# take anything from the control classes, because they are not on it.
+#
+# Reserves are the tuned profile's (see the comment there), except:
+#   link         25 as on the tuned profile, plus one probe topic per radio at
+#                10 Hz with its answers (about 6 kbit/s each on the wire)  -> 40
+#   video_thumb  160x120 at 2 frames per second                            -> 60
+# Together radio900 sets aside 145 of its 250 kbit/s. The rest is room for the
+# link's headers, for control bursts, and for sending lost packets again.
+enabled: true
+
+radios:
+  # Classes in the order in which their reserves are met. limit_kbps is the
+  # radio's fixed rate. null: the capacity is measured, see `capacity` below.
+  radio900:
+    limit_kbps: 250.0
+    classes: [estop, teleop, telemetry, link, video_thumb]
+  radio24:
+    limit_kbps: null
+    classes: [science, video]
+
+classes:
+  estop:
+    reserve_kbps: 10.0
+    max_kbps: 50.0
+  teleop:
+    reserve_kbps: 20.0
+    max_kbps: 100.0
+  telemetry:
+    reserve_kbps: 15.0
+    max_kbps: 100.0
+  link:
+    reserve_kbps: 40.0
+    max_kbps: 200.0
+  video_thumb:
+    reserve_kbps: 60.0
+    max_kbps: 60.0
+  science:
+    reserve_kbps: 275.0
+    max_kbps: 600.0
+  video:
+    reserve_kbps: 150.0
+    max_kbps: 2500.0
+
+video_min_kbps: 150.0
+video_max_kbps: 2500.0
+
+# Telemetry downsampling tiers as (min_alloc_kbps, hz), highest tier first.
+# radio900 always covers the full rate; the lower tiers are here because every
+# active profile needs them.
+telemetry_tiers:
+  - [15.0, 10.0]
+  - [5.0, 5.0]
+  - [0.0, 2.0]
+
+# Estimate of the capacity of radio24. The rules and most values are the tuned
+# profile's, explained there. max_kbps is the video ceiling plus the science
+# reserve: more than that cannot buy a higher bitrate.
+capacity:
+  initial_kbps: 500.0
+  min_kbps: 10.0
+  max_kbps: 2775.0
+  slow_start_factor: 2.0
+  increase_kbps_per_s: 100.0
+  decrease_factor: 0.8
+  loss_threshold_pct: 5.0
+  rtt_inflation_ratio: 1.5
+  rtt_inflation_min_ms: 20.0
+  rtt_window_s: 10.0
+  delivered_window_s: 5.0
+  staleness_s: 2.0

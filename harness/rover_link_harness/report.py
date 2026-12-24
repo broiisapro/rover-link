@@ -1,9 +1,8 @@
 """Markdown report and resume line for analyzed sweep results.
 
 ``report.md`` contains the full summary table, states the backend, the
-netem-seeding limitation and that every result is emulated, and carries a
-fidelity note when the relay backend was used. ``--resume-line`` prints the
-resume line filled from fixed definitions: X is the tuned ``teleop_p95_ms``
+netem-seeding limitation and that every result is emulated. ``--resume-line``
+prints the resume line filled from fixed definitions: X is the tuned ``teleop_p95_ms``
 median at ``l20_d100_r2000``, B the baseline median there, Y is
 ``100 * (1 - tuned / baseline)`` of ``video_stall_pct`` at ``l5_d100_r800``
 (integers, rounded half up), and Z is ``failsafe_ms`` from ``bypass.json``
@@ -26,6 +25,7 @@ import pandas as pd
 from rover_link_harness.schemas import SUMMARY_COLUMNS
 
 REPORT_FILE = "report.md"
+COUNT_KEYS: tuple[str, ...] = ("run_count", "condition_count", "reps")
 BYPASS_FILE = "bypass.json"
 TELEOP_CONDITION = "l20_d100_r2000"
 VIDEO_CONDITION = "l5_d100_r800"
@@ -65,6 +65,14 @@ def read_meta(directory: Path) -> dict[str, Any] | None:
     return json.loads(path.read_text())
 
 
+def meta_count(meta: dict[str, Any] | None, key: str) -> int:
+    """One of the :data:`COUNT_KEYS` of ``meta.json``; missing is an error, not a guess."""
+    value = (meta or {}).get(key)
+    if value is None:
+        raise ValueError(f"meta.json has no {key}")
+    return int(value)
+
+
 def _is_nan(value: Any) -> bool:
     if value is None or isinstance(value, bool):
         return value is None
@@ -99,23 +107,26 @@ def render_report(rows: list[dict[str, Any]], meta: dict[str, Any] | None = None
         "",
         f"Backend(s): {', '.join(backends) if backends else 'unknown'}.",
     ]
-    if meta is not None and meta.get("run_count") is not None:
+    if meta is not None and all(meta.get(key) is not None for key in COUNT_KEYS):
         lines += [
             "",
             f"Runs: {meta['run_count']}; conditions: {meta['condition_count']}; "
-            f"repetitions per profile and condition: {meta.get('reps', 1)}.",
+            f"repetitions per profile and condition: {meta['reps']}.",
+        ]
+    restarts = (meta or {}).get("router_restarts")
+    if restarts is not None:
+        where = ", ".join(f"{cell} ({count})" for cell, count in sorted(restarts.items()))
+        total = f"{sum(restarts.values())}, in {where}" if restarts else "none"
+        lines += [
+            "",
+            f"Router restarts: {total}. The tuned profiles start a router again when it has "
+            "lost track of the other side, which stops all traffic for a second or two. "
+            "The baseline has nothing like it.",
         ]
     lines += [
         "",
         SEEDING_NOTE,
     ]
-    if "relay" in backends:
-        lines += [
-            "",
-            "Fidelity note: at least one cell used the userspace relay backend "
-            "(`backend: relay`), which approximates delay, loss and rate limiting "
-            "in userspace and is not equivalent to kernel netem.",
-        ]
     lines += ["", "## Summary", ""]
     header = "| " + " | ".join(SUMMARY_COLUMNS) + " |"
     divider = "|" + "|".join(["---"] * len(SUMMARY_COLUMNS)) + "|"

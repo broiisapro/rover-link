@@ -70,7 +70,16 @@ def test_one_driver_at_a_time(stack) -> None:
 
     _operator_stop(stack, True)
     _wait_for(stack, 0.0, OPERATOR)
+    # Lifting the stop doesn't send the rover off again: the return is over.
     _operator_stop(stack, False)
+    _wait_for(stack, 0.0, ARMED)
+    speeds = [float(rover_state(stack)["v"]) for _ in range(4)]
+    assert speeds == [0.0] * 4
+
+    # Only a new one drives.
+    _announce(stack, "AUTONOMY_HOLD")
+    time.sleep(1.0)
+    _announce(stack, "AUTONOMY_RETURN")
     _wait_for(stack, NAV_SPEED, ARMED)
 
     # The base is gone, commands and heartbeats with it: Nav2 drives on.

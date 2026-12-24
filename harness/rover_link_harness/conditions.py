@@ -6,6 +6,10 @@ semantics: "delay 100, loss 5" means both independently on each side) and
 prints the applied parameters. ``clear`` removes the root qdisc on both
 sides. The backend defaults to :class:`NetemBackend` over the canonical
 compose invocation and can be injected by tests.
+
+On a stack with two radios ``clear`` cleans both of them. ``apply`` refuses to
+run there, because one condition cannot say which radio it is for; sweep files
+can, with ``networks``.
 """
 
 from __future__ import annotations
@@ -15,7 +19,8 @@ from pathlib import Path
 
 from rover_link_harness.compose import SIDES, Compose, Run, run_command
 from rover_link_harness.impair.base import ImpairBackend
-from rover_link_harness.impair.netem import NetemBackend, default_limit
+from rover_link_harness.impair.dual import DualNetemBackend, has_two_radios
+from rover_link_harness.impair.netem import NetemBackend, has_byte_queue, queue_bytes
 from rover_link_harness.schemas import ConditionParams, GEParams
 
 GE_OPTION_KEYS = ("ge_p", "ge_r", "ge_h", "ge_k")
@@ -75,9 +80,10 @@ def describe(params: ConditionParams) -> str:
         parts.append(f"loss={params.loss_pct:g}%")
     if params.rate_kbit:
         parts.append(f"rate={int(params.rate_kbit)}kbit")
-    limit = params.limit_pkts if params.limit_pkts is not None else default_limit(params.rate_kbit)
-    if limit is not None:
-        parts.append(f"limit={int(limit)}")
+    if has_byte_queue(params):
+        parts.append(f"queue={queue_bytes(params.rate_kbit)}B")
+    elif params.limit_pkts is not None:
+        parts.append(f"limit={int(params.limit_pkts)}")
     return " ".join(parts)
 
 
@@ -100,6 +106,13 @@ def main(
     if backend is None:
         compose = Compose(run=run, repo_root=repo_root, env=env)
         backend = NetemBackend(compose.exec_in)
+        if has_two_radios(compose.exec_in):
+            if action == "apply":
+                raise ValueError("this stack has two radios: use a sweep file with 'networks'")
+            if action == "clear":
+                DualNetemBackend(compose.exec_in, compose.radio_interfaces).clear()
+                print("CLEARED: root qdisc removed on radio900 and radio24, on both sides")
+                return 0
 
     if action == "apply":
         params = params_from_options(dict(options))

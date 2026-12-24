@@ -13,16 +13,17 @@ from rover_link_harness.schemas import SUMMARY_COLUMNS
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 CELL_KNOWN = FIXTURES / "cell_known"
 
+QUEUE = {"kind": "tbf", "options": {"rate": 250000, "burst": 1600, "lat": 96552}}
 MATCHING_TC = [
     {
         "kind": "netem",
         "options": {
             "delay": {"delay": 0.1, "jitter": 0.0, "correlation": 0.0},
             "loss-random": {"loss": 0.2, "correlation": 0.0},
-            "rate": {"rate": 250000},
-            "limit": 17,
+            "limit": 10000,
         },
-    }
+    },
+    QUEUE,
 ]
 MISMATCHED_TC = [
     {
@@ -30,10 +31,10 @@ MISMATCHED_TC = [
         "options": {
             "delay": {"delay": 0.05, "jitter": 0.0},
             "loss-random": {"loss": 0.2},
-            "rate": {"rate": 250000},
-            "limit": 17,
+            "limit": 10000,
         },
-    }
+    },
+    QUEUE,
 ]
 REQUIRED_TOPIC_COUNTS = {"/rl/rover/state": 5, "/rl/link/quality/rover": 3}
 
@@ -290,6 +291,25 @@ def test_analyze_writes_summary_bags_and_meta(tmp_path: Path) -> None:
     assert meta["docker_stats"]["max_cpu_pct"] == 42.0
     assert meta["docker_stats"]["max_mem_mib"] == 512.0
     assert meta["docker_stats"]["containers"] == ["rl-test-rover-1"]
+
+
+def test_cells_with_a_router_restart_are_named(tmp_path: Path) -> None:
+    """``tuned`` starts a stuck router again and ``baseline`` doesn't, so say when it did."""
+    for profile in ("baseline", "tuned"):
+        make_cell(tmp_path, condition_id="c01_l5_d100", profile=profile)
+    assert analysis.analyze(tmp_path)["meta"]["router_restarts"] == {}
+    assert "Router restarts: none." in (tmp_path / "report.md").read_text()
+
+    cell = tmp_path / "c01_l5_d100" / "tuned" / "rep01"
+    for side, events in {
+        "rover": ["session_lost", "router_restarted"],
+        "base": ["router_restarted"],
+    }.items():
+        lines = [json.dumps({"event": event, "t_ns": 1}) + "\n" for event in events]
+        (cell / side / "zenoh_events.jsonl").write_text("".join(lines))
+
+    assert analysis.analyze(tmp_path)["meta"]["router_restarts"] == {"c01_l5_d100/tuned#1": 2}
+    assert "Router restarts: 2, in c01_l5_d100/tuned#1 (2)." in (tmp_path / "report.md").read_text()
 
 
 def test_analyze_skips_cells_without_done_marker(tmp_path: Path) -> None:

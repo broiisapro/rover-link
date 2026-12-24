@@ -20,7 +20,11 @@ position from ``/odom`` and the ``odom -> base_link`` transform.
 is logged to ``telemetry_tx.jsonl``; received heartbeats, without copies, go to
 ``heartbeat_rx.jsonl`` and every watchdog transition to
 ``estop_events.jsonl``. The integration uses wall-clock ``dt``, so delayed
-ticks cannot make the simulated motion drift from real time.
+ticks cannot make the simulated motion drift from real time; only a pause of
+more than ``MAX_STEP_S`` is cut short.
+
+The rover starts with the failsafe engaged and may drive after the first second
+of heartbeats, also when only this node was restarted.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import time
 import rclpy
 from geometry_msgs.msg import Twist
 from rcl_interfaces.msg import SetParametersResult
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
 from rclpy.serialization import serialize_message
 from rover_link_common import events
@@ -41,9 +46,9 @@ from rover_link_msgs.msg import EStop, Heartbeat, LinkMode, RoverState, TeleopCo
 
 from rover_sim.commands import DEFAULT_TIMEOUT_NS, CommandFilter
 from rover_sim.drive_source import DriveSource
-from rover_sim.estop_gate import EstopGate
+from rover_sim.estop_gate import INITIAL_REASON, EstopGate
 from rover_sim.heartbeats import HeartbeatFilter
-from rover_sim.kinematics import Pose, battery_pct, step
+from rover_sim.kinematics import Pose, battery_pct, step, step_s
 from rover_sim.odometry import OdometryPublisher
 from rover_sim.watchdog import Watchdog
 
@@ -83,7 +88,7 @@ def main() -> None:
         if cmd_timeout_ns < 0:
             node.get_logger().error("cmd_timeout_ms must be 0 (no limit) or more")
             raise SystemExit(2)
-        watchdog = Watchdog(start_ns=events.now_ns())
+        watchdog = Watchdog.starting(events.now_ns())
         estop_gate = EstopGate()
         heartbeats = HeartbeatFilter()
         drive = DriveSource()
@@ -102,6 +107,8 @@ def main() -> None:
             node.get_logger().error(f"tier_hz must be one of {TIER_CHOICES}")
             raise SystemExit(2)
         timers: dict[str, object] = {"publish": None}
+        # A timer on the wall clock stands still for as long as that was set back.
+        steady = Clock(clock_type=ClockType.STEADY_TIME)
 
         def log_estop_events() -> None:
             for name, t_ns in watchdog.drain_events():
@@ -136,9 +143,9 @@ def main() -> None:
             now_ns = events.now_ns()
             # Motion takes the time that passed, whatever happens to the wall clock.
             step_ns = time.monotonic_ns()
-            dt = (step_ns - state["last_step_ns"]) / 1e9
+            dt = step_s(state["last_step_ns"], step_ns)
+            state["elapsed_s"] += (step_ns - state["last_step_ns"]) / 1e9
             state["last_step_ns"] = step_ns
-            state["elapsed_s"] += dt
             watchdog.update(now_ns)
             log_estop_events()
             teleop = state["filter"].velocity(now_ns)
@@ -172,8 +179,9 @@ def main() -> None:
             )
             if not accepted:
                 node.get_logger().warning(
-                    f"discarded stale command seq={message.seq} "
-                    f"age_ms={(now_ns - message.t_sent_ns) / 1e6:.1f}"
+                    f"discarded stale or impossible command seq={message.seq} "
+                    f"age_ms={(now_ns - message.t_sent_ns) / 1e6:.1f} "
+                    f"v={message.linear_x:g} w={message.angular_z:g}"
                 )
 
         def on_heartbeat(message: Heartbeat) -> None:
@@ -190,13 +198,17 @@ def main() -> None:
             watchdog.on_heartbeat(t_recv_ns)
             if estop_gate.heartbeat(bool(message.estop_engaged), message.t_sent_ns):
                 watchdog.on_estop(t_recv_ns, engaged=True)
+                drive.on_stop()
             log_estop_events()
 
         def on_estop(message: EStop) -> None:
             engaged = bool(message.engaged)
-            if not estop_gate.accept(engaged, message.t_sent_ns):
+            initial = message.reason == INITIAL_REASON
+            if not estop_gate.accept(engaged, message.t_sent_ns, initial=initial):
                 return
             watchdog.on_estop(events.now_ns(), engaged)
+            if engaged:
+                drive.on_stop()
             log_estop_events()
 
         def on_set_parameters(params: list) -> SetParametersResult:
@@ -213,7 +225,7 @@ def main() -> None:
                     old = timers["publish"]
                     old.cancel()
                     old.destroy()
-                    timers["publish"] = node.create_timer(1.0 / value, publish_state)
+                    timers["publish"] = node.create_timer(1.0 / value, publish_state, clock=steady)
             return SetParametersResult(successful=True)
 
         node.add_on_set_parameters_callback(on_set_parameters)
@@ -239,8 +251,8 @@ def main() -> None:
             LinkMode, MODE_TOPIC, on_mode, profile_for(TopicClass.TELEMETRY, profile, MODE_TOPIC)
         )
         node.create_subscription(Twist, NAV_TOPIC, on_nav, 1)
-        node.create_timer(1.0 / INTEGRATION_HZ, integrate)
-        timers["publish"] = node.create_timer(1.0 / state["tier_hz"], publish_state)
+        node.create_timer(1.0 / INTEGRATION_HZ, integrate, clock=steady)
+        timers["publish"] = node.create_timer(1.0 / state["tier_hz"], publish_state, clock=steady)
         node.get_logger().info(
             f"sim: {INTEGRATION_HZ:g} Hz integration, telemetry tier {state['tier_hz']:g} Hz"
         )

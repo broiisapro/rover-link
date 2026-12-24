@@ -1,0 +1,16 @@
+# Quiet session 1, one condition: every setting that is compared at it, next to
+# plain `tuned`. session-1.yaml runs it.
+duration_s: 60
+warmup_s: 5
+rerun_mode: "off"
+conditions:
+  - {id: c01_l5_d100, loss_pct: 5, delay_ms: 100}
+profiles: [tuned]
+variants:
+  # Video: keyframes more often, always or only at a low bitrate; every frame
+  # twice at a low bitrate; gradual refresh instead of keyframes.
+  - {name: key3, profile: tuned, params: {encoder_node: {key_int_max: 3}}}
+  - {name: key1, profile: tuned, params: {encoder_node: {key_int_max: 1}}}
+  - {name: low1, profile: tuned, params: {encoder_node: {low_rate_key_int: 1, low_rate_kbps: 300}}}
+  - {name: twice, profile: tuned, params: {encoder_node: {duplicate_max_kbps: 400}}}
+  - {name: refresh, profile: tuned, params: {encoder_node: {intra_refresh: true}}}

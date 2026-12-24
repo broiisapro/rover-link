@@ -2,7 +2,8 @@
 
 Runs against a real stack: the encoder's frame rate at base, displayability
 on a clean link, a live bitrate command changing the encoder's byte rate,
-receiver reports reaching the rover, and the containers' resource use.
+receiver reports reaching the rover, the video numbers and the small picture
+for the dashboard, and the containers' resource use.
 """
 
 from __future__ import annotations
@@ -23,6 +24,34 @@ REPORT_TOPIC = "/rl/video/receiver_report"
 # at 400 kbit/s and the encoded rate has to follow it.
 LOW_BITRATE_KBPS = 400
 HIGH_BITRATE_KBPS = 2000
+
+# Runs at the base and prints what the receiver publishes there for 10 s.
+# One program for both topics, because every `ros2 topic` call first spends
+# seconds on finding the others.
+LISTENER = """
+import json, time, zlib
+import rclpy
+from rclpy.qos import qos_profile_sensor_data as qos
+from rover_link_msgs.msg import VideoStats
+from sensor_msgs.msg import Image
+
+stats, pictures = [], []
+rclpy.init()
+node = rclpy.create_node("video_output_listener")
+node.create_subscription(VideoStats, "/rl/video/stats", lambda m: stats.append(
+    [time.monotonic(), m.fps_displayable, m.stall_active]), qos)
+node.create_subscription(Image, "/rl/video/thumb", lambda m: pictures.append(
+    [time.monotonic(), m.width, m.height, m.encoding, len(m.data), zlib.crc32(m.data)]), qos)
+waiting_until = time.monotonic() + 20
+while not (stats and pictures) and time.monotonic() < waiting_until:
+    rclpy.spin_once(node, timeout_sec=0.1)
+stats.clear()
+pictures.clear()
+until = time.monotonic() + 10
+while time.monotonic() < until:
+    rclpy.spin_once(node, timeout_sec=0.1)
+print(json.dumps({"stats": stats, "pictures": pictures}))
+"""
 
 
 def _read_jsonl(path: Path) -> list[dict]:
@@ -75,7 +104,7 @@ def _wait_for_window(
 def _kbps(records: list[dict], t_lo_ns: int, t_hi_ns: int) -> float:
     """Encoded byte rate over a window: one access unit per ``frame_seq``.
 
-    The encoder may publish a second copy of a frame (decision K53); that copy
+    The encoder may publish a second copy of a frame; that copy
     is wire load and is counted in the receiver report, not in the encoded
     rate this helper measures.
     """
@@ -130,7 +159,7 @@ def test_bitrate_command_changes_frame_bytes_rate(stack):
     test observes the encoder's own live bitrate control; nothing else in
     the stack depends on it.
 
-    The governor starts conservatively and ramps up (K51), so the test waits
+    The governor starts conservatively and ramps up, so the test waits
     for the target to pass 1500 kbit/s before stopping it; otherwise the
     "before" sample would measure the startup ramp, not the encoder.
     """
@@ -190,6 +219,12 @@ def test_bitrate_command_changes_frame_bytes_rate(stack):
         after = _kbps(records, after_ns - 4_000_000_000, after_ns)
         if after < 0.8 * before and 300.0 <= after <= 500.0:
             break
+    # The rate has to stay there: one that is still falling also passes
+    # through the band. This window shares no frame with the one above.
+    time.sleep(5.0)
+    records = _read_jsonl(video_tx)
+    after_ns = time.time_ns()
+    after = _kbps(records, after_ns - 4_000_000_000, after_ns)
     assert after < 0.8 * before, f"rate did not drop: {before:.1f} -> {after:.1f} kbit/s"
     assert 300.0 <= after <= 500.0, (
         f"rate after the command is {after:.1f} kbit/s, not near {LOW_BITRATE_KBPS} +/- 25%"
@@ -231,12 +266,70 @@ def test_receiver_reports_reach_the_rover(stack):
     assert result is not None and result.returncode == 0, result.stderr if result else "no result"
     output = result.stdout
     assert "frame_loss_pct" in output, output
+    assert re.search(r"packet_loss_pct: \.nan", output), "unknown with whole frames, not 0"
     window_s = re.search(r"window_s: ([0-9.]+)", output)
     loss = re.search(r"frame_loss_pct: ([0-9.]+)", output)
     rx_kbps = re.search(r"video_rx_kbps: ([0-9.]+)", output)
     assert window_s and float(window_s.group(1)) == pytest.approx(2.0, abs=0.1)
     assert loss and float(loss.group(1)) < 10.0, f"clean-link loss is {loss and loss.group(1)}"
     assert rx_kbps and float(rx_kbps.group(1)) > 10.0, f"rx rate is {rx_kbps and rx_kbps.group(1)}"
+
+
+def _wrong_outputs(heard: dict) -> list[str]:
+    """What is wrong with ten seconds of ``VideoStats`` and small pictures."""
+    wrong = []
+    for name, hz in (("stats", 2.0), ("pictures", 5.0)):
+        times = [message[0] for message in heard[name]]
+        if len(times) < 3:
+            wrong.append(f"{name}: only {len(times)} messages")
+            continue
+        rate = (len(times) - 1) / (times[-1] - times[0])
+        # The pictures come from a 15 Hz stream, so a tick can find no new one.
+        if not 0.8 * hz <= rate <= 1.1 * hz:
+            wrong.append(f"{name}: {rate:.2f} Hz instead of {hz}")
+    fps = [message[1] for message in heard["stats"]]
+    if fps and not 13.0 <= sorted(fps)[len(fps) // 2] <= 17.0:
+        wrong.append(f"stats: {fps} displayable frames a second instead of 15")
+    if sum(message[2] for message in heard["stats"]) > len(fps) / 2:
+        wrong.append("stats: stalled most of the time on a clean link")
+    shapes = {tuple(message[1:5]) for message in heard["pictures"]}
+    if shapes - {(160, 120, "rgb8", 160 * 120 * 3)}:
+        wrong.append(f"pictures: {shapes}")
+    if len({message[5] for message in heard["pictures"]}) < len(heard["pictures"]):
+        wrong.append("pictures: the same one was sent again, but the source always moves")
+    return wrong
+
+
+# Needs no stack, but only tests with this mark run together with the one below.
+@pytest.mark.docker
+def test_wrong_outputs_are_found() -> None:
+    stats = [[0.5 * i, 15.0, False] for i in range(20)]
+    pictures = [[0.2 * i, 160, 120, "rgb8", 57600, i] for i in range(50)]
+    assert _wrong_outputs({"stats": stats, "pictures": pictures}) == []
+
+    broken = {
+        "nothing": ([], pictures),
+        "no picture": (stats, []),
+        "half the rate": (stats[::2], pictures),
+        "too few pictures": (stats, pictures[::2]),
+        "no frames shown": ([[t, 0.0, False] for t, _, _ in stats], pictures),
+        "stalled": ([[t, fps, True] for t, fps, _ in stats], pictures),
+        "wrong size": (stats, [[p[0], 640, 480, *p[3:]] for p in pictures]),
+        "frozen": (stats, [[*p[:5], 7] for p in pictures]),
+    }
+    for name, (some_stats, some_pictures) in broken.items():
+        assert _wrong_outputs({"stats": some_stats, "pictures": some_pictures}), name
+
+
+@pytest.mark.docker
+def test_video_numbers_and_small_picture_reach_the_dashboard(stack):
+    """The base publishes ``VideoStats`` twice a second and a 160x120 picture at 5 Hz."""
+    listen = 'source /opt/rl/env.sh && exec python3 -c "$0"'
+    result = stack.exec("base", "bash", "-c", listen, LISTENER, timeout=60.0)
+    assert result.returncode == 0, result.stderr
+    heard = json.loads(result.stdout.strip().splitlines()[-1])
+    print(f"{len(heard['stats'])} VideoStats and {len(heard['pictures'])} pictures in 10 s")
+    assert _wrong_outputs(heard) == []
 
 
 @pytest.mark.docker
