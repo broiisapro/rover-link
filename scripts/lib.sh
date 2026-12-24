@@ -161,7 +161,10 @@ run_child() { # run_child <folder> <stdout> <stderr> <seconds of silence> <comma
   (
     cd "$dir" || exit 127
     trap - PIPE
-    exec "$@"
+    # A shell starts background jobs with SIGINT ignored, every child inherits
+    # that, and bash cannot undo it. A sweep would then go on without the tools
+    # that stop_group() has just ended.
+    exec perl -e '$SIG{INT} = "DEFAULT"; exec { $ARGV[0] } @ARGV; exit 127' -- "$@"
   ) >>"$out" 2>>"$err" </dev/null &
   CHILD=$!
   watch_child "$CHILD" "$silence" "$out" "$err" >/dev/null 2>&1 </dev/null &
@@ -283,7 +286,7 @@ clean_env() {
 
 need_tools() {
   local tool
-  for tool in "$@"; do
+  for tool in perl "$@"; do
     command -v "$tool" >/dev/null 2>&1 || refuse "$tool is not installed"
   done
   docker info >/dev/null 2>&1 || refuse "Docker is not running"
