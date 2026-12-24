@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -41,7 +43,8 @@ class FakeRunner:
         down_ok: bool = True,
         router_listening: bool = True,
         running_files: list[Path] | None = None,
-        config_ok: bool = True,
+        broken_files: Sequence[Path] = (),
+        running_labels: list[list[Path]] | None = None,
     ) -> None:
         self.calls: list[tuple[list[str], dict[str, str] | None]] = []
         self.docker_ok = docker_ok
@@ -53,7 +56,9 @@ class FakeRunner:
         self.down_ok = down_ok
         self.router_listening = router_listening
         self.running_files = running_files or []
-        self.config_ok = config_ok
+        self.broken_files = {str(path) for path in broken_files}
+        # One list of files per container.
+        self.running_labels = running_labels or [self.running_files] * 2
 
     def __call__(self, cmd, env=None):
         commands = list(cmd)
@@ -94,10 +99,10 @@ class FakeRunner:
         if args[:2] == ["ps", "--format"]:
             return _completed(commands, stdout=self.ps_output)
         if args == ["ps", "-a", "--format", '{{.Label "com.docker.compose.project.config_files"}}']:
-            label = ",".join(str(path) for path in self.running_files)
-            return _completed(commands, stdout=f"{label}\n{label}\n" if label else "")
+            labels = [",".join(str(path) for path in files) for files in self.running_labels]
+            return _completed(commands, stdout="".join(f"{label}\n" for label in labels if label))
         if args == ["config", "--quiet"]:
-            if self.config_ok:
+            if not self.broken_files & set(_compose_files(commands)):
                 return _completed(commands)
             return _completed(commands, returncode=1, stderr="required variable is missing")
         raise AssertionError(f"unexpected command: {commands}")
@@ -409,23 +414,70 @@ def test_down_without_overlays_uses_the_base_file_only(repo_root, capsys):
     assert capsys.readouterr().err == ""
 
 
-def test_down_still_works_when_an_overlay_is_gone(repo_root, capsys):
+@pytest.mark.parametrize("why", ["gone", "broken"])
+def test_down_leaves_out_only_the_overlay_it_cannot_use(repo_root, capsys, why):
+    dual = _overlay(repo_root, "compose.dual.yaml")
     nav = _overlay(repo_root, "nav.yaml")
-    gone = repo_root / "docker" / "gone.yaml"
+    bad = repo_root / "docker" / "bad.yaml" if why == "gone" else _overlay(repo_root, "bad.yaml")
     base = repo_root / "docker" / "compose.yaml"
-    runner = FakeRunner(running_files=[base, gone, nav])
+    runner = FakeRunner(
+        running_files=[base, dual, bad, nav], broken_files=[bad] if why == "broken" else []
+    )
     assert compose_module.main(action="down", run=runner, repo_root=repo_root) == 0
-    assert _removal_files(runner) == [[], []]
-    assert "networks may be left behind" in capsys.readouterr().err
+    assert _removal_files(runner) == [[str(dual), str(nav)]] * 2
+    err = capsys.readouterr().err
+    assert err.count("networks may be left behind") == 1
+    assert f"{bad} ignored" in err
 
 
-def test_down_still_works_when_an_overlay_no_longer_loads(repo_root, capsys):
+def test_down_reads_the_files_of_every_container(repo_root):
+    """A container that a second `up` did not change keeps its first list."""
+    dual = _overlay(repo_root, "compose.dual.yaml")
     nav = _overlay(repo_root, "nav.yaml")
     base = repo_root / "docker" / "compose.yaml"
-    runner = FakeRunner(running_files=[base, nav], config_ok=False)
+    runner = FakeRunner(running_labels=[[base], [base, dual], [base, dual, nav]])
     assert compose_module.main(action="down", run=runner, repo_root=repo_root) == 0
-    assert _removal_files(runner) == [[], []]
-    assert "required variable is missing" in capsys.readouterr().err
+    assert _removal_files(runner) == [[str(dual), str(nav)]] * 2
+
+
+def test_up_first_removes_a_stack_with_other_overlays(repo_root, capsys):
+    dual = _overlay(repo_root, "compose.dual.yaml")
+    base = repo_root / "docker" / "compose.yaml"
+    runner = FakeRunner(running_files=[base, dual])
+    assert compose_module.main(action="up", run=runner, repo_root=repo_root, profile="tuned") == 0
+    steps = [args[0] for args in runner.subcommands() if args[0] in ("stop", "down", "up")]
+    assert steps == ["stop", "down", "up"]
+    assert _removal_files(runner) == [[str(dual)]] * 2
+    (up,) = [c for c in runner.compose_calls() if _compose_args(c)[0] == "up"]
+    assert _compose_files(up) == [str(base)]
+    assert "it was started with compose.dual.yaml" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("profile", ["tuned", "tuned-dual"])
+def test_up_keeps_a_stack_with_the_same_or_fewer_overlays(repo_root, profile):
+    dual = _overlay(repo_root, "compose.dual.yaml")
+    base = repo_root / "docker" / "compose.yaml"
+    runner = FakeRunner(running_files=[base, dual] if profile == "tuned-dual" else [base])
+    assert compose_module.main(action="up", run=runner, repo_root=repo_root, profile=profile) == 0
+    assert "down" not in {args[0] for args in runner.subcommands()}
+
+
+def test_a_profile_that_cannot_start_leaves_the_running_stack_alone(repo_root):
+    other = _overlay(repo_root, "nav.yaml")
+    base = repo_root / "docker" / "compose.yaml"
+    runner = FakeRunner(running_files=[base, other])
+    with pytest.raises(ComposeError, match="compose.dual.yaml"):
+        compose_module.main(action="up", run=runner, repo_root=repo_root, profile="tuned-dual")
+    assert runner.calls == []
+
+
+def test_up_names_the_settings_of_this_run(repo_root, capsys):
+    env = {"RL_PARAMS_OVERRIDE": "/runs/key7/params_override.yaml"}
+    Compose(run=FakeRunner(), repo_root=repo_root, env=env).up(run_dir="/runs/key7")
+    assert capsys.readouterr().out == (
+        "STACK UP: profile=tuned run_dir=/runs/key7 "
+        "params_override=/runs/key7/params_override.yaml\n"
+    )
 
 
 def test_status_needs_no_overlay(repo_root, capsys):
@@ -454,3 +506,98 @@ def test_every_mounted_folder_is_in_a_fresh_checkout():
             ["git", "ls-files", "--", source], cwd=root, capture_output=True, text=True, check=True
         )
         assert tracked.stdout.strip(), f"{source} is not in the repository"
+
+
+# `ip -j addr` (only the names and addresses) and `getent ahostsv4`, recorded on
+# both sides of a running two-radio stack.
+RECORDED = {
+    "rover": {
+        "ip_addr": [
+            {
+                "ifname": "lo",
+                "addr_info": [
+                    {"family": "inet", "local": "127.0.0.1"},
+                    {"family": "inet6", "local": "::1"},
+                ],
+            },
+            {"ifname": "eth0", "addr_info": [{"family": "inet", "local": "172.19.0.2"}]},
+            {"ifname": "eth1", "addr_info": [{"family": "inet", "local": "172.20.0.2"}]},
+        ],
+        "getent": {
+            "rover-radio900": (
+                "172.20.0.2      STREAM rover-radio900\n"
+                "172.20.0.2      DGRAM  \n"
+                "172.20.0.2      RAW    \n"
+            ),
+            "rover-radio24": (
+                "172.19.0.2      STREAM rover-radio24\n"
+                "172.19.0.2      DGRAM  \n"
+                "172.19.0.2      RAW    \n"
+            ),
+        },
+    },
+    "base": {
+        "ip_addr": [
+            {
+                "ifname": "lo",
+                "addr_info": [
+                    {"family": "inet", "local": "127.0.0.1"},
+                    {"family": "inet6", "local": "::1"},
+                ],
+            },
+            {"ifname": "eth0", "addr_info": [{"family": "inet", "local": "172.19.0.3"}]},
+            {"ifname": "eth1", "addr_info": [{"family": "inet", "local": "172.20.0.3"}]},
+            {"ifname": "eth2", "addr_info": [{"family": "inet", "local": "172.18.0.2"}]},
+        ],
+        "getent": {
+            "base-radio900": (
+                "172.20.0.3      STREAM base-radio900\n"
+                "172.20.0.3      DGRAM  \n"
+                "172.20.0.3      RAW    \n"
+            ),
+            "base-radio24": (
+                "172.19.0.3      STREAM base-radio24\n"
+                "172.19.0.3      DGRAM  \n"
+                "172.19.0.3      RAW    \n"
+            ),
+        },
+    },
+}
+
+
+def _recorded_side(command: list[str]) -> subprocess.CompletedProcess:
+    side, *inner = _compose_args(command)[2:]
+    if inner == ["ip", "-j", "addr"]:
+        return _completed(command, stdout=json.dumps(RECORDED[side]["ip_addr"]))
+    assert inner[:2] == ["getent", "ahostsv4"], inner
+    found = RECORDED[side]["getent"].get(inner[2])
+    return _completed(command, stdout=found or "", returncode=0 if found else 2)
+
+
+def test_radio_interfaces_of_a_recorded_stack(repo_root):
+    stack = Compose(repo_root=repo_root, run=lambda command, env=None: _recorded_side(command))
+    # Not in the order of the names: Docker numbers the interfaces.
+    assert stack.radio_interfaces("rover") == {"radio900": "eth1", "radio24": "eth0"}
+    assert stack.radio_interfaces("base") == {"radio900": "eth1", "radio24": "eth0"}
+
+
+def test_radio_interfaces_needs_a_two_radio_stack(repo_root):
+    def one_radio(command, env=None):
+        if "getent" in command:
+            return _completed(command, returncode=2)
+        return _recorded_side(command)
+
+    stack = Compose(repo_root=repo_root, run=one_radio)
+    with pytest.raises(ComposeError, match="no address for rover-radio900"):
+        stack.radio_interfaces("rover")
+
+
+def test_radio_interfaces_never_guesses(repo_root):
+    def moved(command, env=None):
+        if "getent" in command:
+            return _completed(command, stdout="172.31.0.9      STREAM rover-radio900\n")
+        return _recorded_side(command)
+
+    stack = Compose(repo_root=repo_root, run=moved)
+    with pytest.raises(ComposeError, match="no interface holds 172.31.0.9"):
+        stack.radio_interfaces("rover")

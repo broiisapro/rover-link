@@ -1,4 +1,4 @@
-"""Per-key Zenoh priorities on the wire (PRD §17 risk 2).
+"""Per-key Zenoh priorities on the wire.
 
 Two facts are checked against the live stack:
 
@@ -18,7 +18,7 @@ config on the switching flows) was run as well. At 800 kbit/s one run measured
 tuned p95 124 ms vs no-priority 140 ms; at 300 kbit/s runs measured 290 vs 331,
 375 vs 366 and 355 vs 359 ms. The direction is not stable across host-load
 changes: the kernel netem FIFO and the socket send buffer dominate the queue,
-which is exactly PRD §17 risk 3. The overrides are therefore verified by the
+so messages wait where Zenoh can no longer reorder them. The overrides are therefore verified by the
 loaded config and the operational gate, not by a strict latency ordering that
 the emulation cannot reproduce reliably. The transport split from #94 (TCP for
 reliable classes, UDP for best-effort) is the part of FR-1.4 that the earlier

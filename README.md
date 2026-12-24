@@ -11,28 +11,16 @@ actually feels: teleop latency percentiles, telemetry delivery and video stall
 rate, for the stock configuration and for Rover Link.
 
 Everything runs on one laptop in two Docker containers, with no rover or radio
-hardware: the link is emulated, and every number in this README is regenerated
-by `make sweep-full`. The measured comparison is in [Results](#results) below.
-It was built around a university rover team's communications needs, and every
-design choice answers the question that team asks: which settings keep the
-operator in control while the link degrades?
+hardware: the link is emulated. It was built around a university rover team's
+communications needs, and every design choice answers the question that team
+asks: which settings keep the operator in control while the link degrades?
 
-Status: Phase 1 complete. Phases 2–4 are on the roadmap at the end.
+**Status:** the first phase is built and tested; it is everything described here
+up to the [roadmap](#roadmap), which lists phases 2 to 4. Its measurements are
+not published yet, so this page makes no claim about how much Rover Link helps.
 
-## Results
-
-<!-- results:begin -->
-TBD — this block is generated from `results/published/` by
-`uv run python -m rover_link_harness.publish readme results/published README.md`
-when the published sweep lands.
-<!-- results:end -->
-
-The three comparison plots live in
-[`results/published/plots/`](results/published/plots/): teleop p95 vs loss,
-video stall vs rate cap, and telemetry delivery vs loss. They come from the full
-sweep (`configs/sweeps/full.yaml`, three repetitions per cell), and
-`results/published/report.md` carries the complete table with the measurement
-context of every row.
+*Recording of the demo: pending. Results plot: pending, together with the
+[results](#results).*
 
 ## Run it in 5 commands
 
@@ -43,11 +31,11 @@ about 10 GB of free disk. No API keys, no paid services, no hardware.
 # 1. clone and enter the repository
 git clone https://github.com/broiisapro/rover-link.git && cd rover-link
 
-# 2. no secrets: the defaults are the emulated topology
-cp .env.example .env
+# 2. host dependencies
+uv sync --frozen
 
-# 3. host dependencies and the arm64 image (a few minutes the first time)
-uv sync --frozen && make image
+# 3. the arm64 image (a few minutes the first time)
+make image
 
 # 4. play the 60 s demo storyline and save the dashboard recording
 uv run rover-link demo --duration 60 --rrd results/demo.rrd
@@ -55,6 +43,9 @@ uv run rover-link demo --duration 60 --rrd results/demo.rrd
 # 5. check that the recording contains every dashboard entity
 uv run rover-link rrd-check results/demo.rrd
 ```
+
+There is nothing to configure: these commands work without a `.env` file, and no
+secrets are involved. To change a default, start from `.env.example`.
 
 Command 4 prints each phase as it starts — clean link, 20 % loss at 100 ms, a
 500 kbit/s cap with 5 % loss, recovery — and writes a Rerun recording that
@@ -69,12 +60,12 @@ uv run rover-link probe              # is kernel netem available in this Docker 
 make sweep-quick                     # 6 conditions x 2 profiles x 30 s, about 12 minutes
 uv run rover-link analyze results/quick
 uv run rover-link gate results/quick --gates configs/gates/phase1.yaml
-uv run rover-link report results/published --resume-line
 ```
 
-`make sweep-full` runs the published matrix (`configs/sweeps/full.yaml`: every
-condition × both profiles × three repetitions of 60 s, resumable where it
-stopped). `make test-host` runs the harness unit tests, including the named
+`make sweep-full` runs the matrix meant for publication
+(`configs/sweeps/full.yaml`: 17 conditions × both profiles × three repetitions of
+60 s, 102 cells and more than two hours, resumable where it stopped). Run sweeps
+on an otherwise idle machine: a busy one distorts the timing. `make test-host` runs the harness unit tests, including the named
 classic-bug tests; `make test-ros` builds and tests the ROS packages in the
 image; `make test-integration` runs the Docker-backed checks, including the
 bypass check that proves no traffic escapes the impaired network.
@@ -162,13 +153,12 @@ messages still in flight at teardown are never counted as lost.
   kilobytes per second. Impairments apply per direction: "100 ms delay, 20 %
   loss" means 100 ms and 20 % independently on each side, so a probe round trip
   is about 200 ms.
-- **netem caveats.** netem's randomness cannot be seeded, so the published sweep
+- **netem caveats.** netem's randomness cannot be seeded, so the full sweep
   repeats every cell three times and reports medians; the plots draw the min–max
   range over repetitions. A cell is marked `contended` when the host load
   average exceeds 8 while it runs, and a published set refuses contended rows.
-  If the Docker VM's kernel lacks `sch_netem`, the harness falls back to a
-  userspace relay backend, labels every cell `backend: relay` and adds a
-  fidelity note to the report; the published numbers come from kernel netem.
+  The Docker VM's kernel must have `sch_netem`, which Docker Desktop's does;
+  `rover-link probe` checks it, and there is no fallback without it.
 
 Nine declarative gates turn these definitions into a pass/fail line: clean-link
 teleop latency, RTT against the configured delay, teleop p95 under 20 % loss,
@@ -176,6 +166,20 @@ telemetry delivery, video stalls under a bandwidth cap, science integrity and
 delivery, readback of every applied impairment, a readable bag per cell, and the
 failsafe timing. `uv run rover-link gate <dir> --gates configs/gates/phase1.yaml`
 prints one line per gate and exits non-zero if any of them fail.
+
+## Results
+
+<!-- results:begin -->
+TBD — nothing has been published yet. This block will be generated from
+`results/published/` by
+`uv run python -m rover_link_harness.publish readme results/published README.md`,
+never typed by hand.
+<!-- results:end -->
+
+The published set will come from the full sweep on an idle machine. It will hold
+the complete table, the measurement context of every row, and three plots: teleop
+p95 against loss, video stall against the rate cap, and telemetry delivery
+against loss.
 
 ## What's simulated
 
@@ -190,8 +194,8 @@ All of it, deliberately, so the whole experiment is reproducible on one machine:
 | Traffic | the driving profile, science payloads and noise are seeded and synthetic |
 
 There is no rover, radio or camera hardware, and nothing here is a field or
-on-vehicle test. Every number is an emulated result from the Docker stack on one
-laptop.
+on-vehicle test. Every number this project produces is an emulated result from
+the Docker stack on one laptop.
 
 ## Roadmap
 

@@ -1,0 +1,34 @@
+# Two emulated radios instead of one. Layered over compose.yaml:
+#   uv run rover-link up --profile tuned --compose docker/compose.dual.yaml
+#
+# radio900 stands for a slow long-range control radio, radio24 for a fast video
+# radio. Both are plain internal networks here; what makes them slow or lossy is
+# applied per interface while a stack runs.
+#
+# Each side has one name per radio, because `rover` alone can resolve to either
+# of its two addresses. The same names tell which interface is which radio: it is
+# the one that holds the address. Docker numbers eth0, eth1, ... in no fixed
+# order, and fixed interface names need Docker 28.1, which hosted runners lack.
+
+services:
+  rover:
+    networks: !override
+      radio900:
+        aliases: [rover-radio900]
+      radio24:
+        aliases: [rover-radio24]
+
+  base:
+    networks: !override
+      radio900:
+        aliases: [base-radio900]
+      radio24:
+        aliases: [base-radio24]
+      ground: {}
+
+networks:
+  radio: !reset null
+  radio900:
+    internal: true
+  radio24:
+    internal: true
