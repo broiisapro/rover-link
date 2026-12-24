@@ -2,7 +2,12 @@
 
 A crumb is dropped every 2 m while the received signal is above -85 dBm and
 probe loss is below 10 %. Both limits are strict, and a value that isn't a
-number fails them, so an unknown link never counts as a good one.
+number fails them.
+
+These numbers alone don't prove a working link. A lost probe is counted about
+2 s late, and a link that was never measured also reads 0 % loss. So the caller
+offers positions only while the base answers, and takes back what was dropped
+after the last answer with ``forget_after``.
 
 Pure and ROS-free: the caller passes positions and link values in.
 """
@@ -53,6 +58,11 @@ class BreadcrumbTrail:
     def latest(self) -> Breadcrumb | None:
         """The newest good spot, or None before the first."""
         return self._crumbs[-1] if self._crumbs else None
+
+    def forget_after(self, t_ns: int) -> None:
+        """Take back every crumb that is newer than ``t_ns``."""
+        while self._crumbs and self._crumbs[-1].t_ns > t_ns:
+            self._crumbs.pop()
 
     def offer(
         self, *, t_ns: int, x: float, y: float, rssi_dbm: float, probe_loss_pct: float

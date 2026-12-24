@@ -110,3 +110,20 @@ def test_limits_can_be_set() -> None:
 def test_spacing_must_be_positive() -> None:
     with pytest.raises(ValueError):
         BreadcrumbTrail(spacing_m=0.0)
+
+
+def test_crumbs_dropped_after_the_link_died_can_be_taken_back() -> None:
+    """Loss is noticed late, so the newest crumbs can lie where nothing works."""
+    trail = BreadcrumbTrail()
+    drive(trail, [0.0, 2.0, 4.0, 6.0])
+
+    trail.forget_after(1)
+    assert trail.latest().x == 2.0
+    assert len(trail) == 2
+
+    # The spacing counts from what is left.
+    assert trail.offer(t_ns=9, x=3.0, y=0.0, **GOOD) is None
+    assert trail.offer(t_ns=9, x=4.0, y=0.0, **GOOD) is not None
+
+    trail.forget_after(-1)
+    assert trail.latest() is None
