@@ -1,2 +1,16 @@
 /**:
-  ros__parameters: {}
+  ros__parameters:
+    # Tell steady random loss from congestion. Off (the default), any frame loss
+    # above 5 % counts as congestion. On, loss counts only when it rises clearly
+    # above what the link has been losing all along; video is also cut while more
+    # than half of its frames are lost, and is held below the capacity estimate
+    # by the headroom that follows. A growing round-trip time counts as
+    # congestion either way. Only the tuned profile uses this setting: the
+    # baseline governor makes no decisions.
+    loss_aware: false
+    # Share of the estimated capacity, on top of the other classes' reserves,
+    # that video leaves free while loss_aware is on, so reliable traffic can
+    # send lost packets again. At least 0 and below 1, written with a decimal
+    # point (0.0, not 0). The 150 kbit/s video floor still applies.
+    reliable_headroom_frac: 0.15
+    # Both are read once at start and cannot be changed while the node runs.
