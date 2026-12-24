@@ -14,6 +14,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -72,15 +73,21 @@ def _tc_percent(text: str) -> float:
     return float(text.removesuffix("%")) / 100
 
 
-def _tc_rate_bytes(text: str) -> int:
-    for suffix, factor in (("kbit", 125), ("kbps", 1000)):
-        if text.endswith(suffix):
-            return int(text.removesuffix(suffix)) * factor
-    raise AssertionError(f"unexpected rate {text}")
+def _class_rate(kbit: int) -> str:
+    """The way tc prints it: the largest unit that loses nothing."""
+    for unit in ("Kbit", "Mbit", "Gbit"):
+        if kbit % 1000 or unit == "Gbit":
+            return f"{kbit}{unit}"
+        kbit //= 1000
+    raise AssertionError
 
 
 class FakeTc:
-    """Stands in for tc, ip and getent, keeping one interface's root qdisc."""
+    """Stands in for tc, ip and getent, keeping one interface's qdiscs.
+
+    ``options`` are netem's, plus ``rate`` (kbit/s, of the htb class) and ``queue``
+    (bytes, of the bfifo below it). ``changes`` counts the changes of netem.
+    """
 
     def __init__(self, clock: FakeClock) -> None:
         self.clock = clock
@@ -90,6 +97,7 @@ class FakeTc:
         self.show_cost_ms = 0.0
         self.fail_changes: set[int] = set()
         self.fail_add = False
+        self.fail_below: str | None = None
         self.on_change = None
         self.corrupt = None
         self.changes = 0
@@ -97,8 +105,8 @@ class FakeTc:
     def verbs(self) -> list[str]:
         return [call[2] if call[1] == "qdisc" else call[0] for _, call in self.calls]
 
-    def commands(self, verb: str) -> list[list[str]]:
-        return [c for _, c in self.calls if c[0] == "tc" and verb in c]
+    def commands(self, verb: str, kind: str = "netem") -> list[list[str]]:
+        return [c for _, c in self.calls if c[0] == "tc" and verb in c and kind in c]
 
     def __call__(self, argv):
         argv = list(argv)
@@ -113,8 +121,40 @@ class FakeTc:
             assert argv == ["tc", "-j", "qdisc", "show", "dev", "eth1"]
             self.clock.advance(round(self.show_cost_ms * MS))
             return self._done(argv, self._show())
-        assert argv[:2] == ["tc", "qdisc"] and argv[3:6] == ["dev", "eth1", "root"]
-        return getattr(self, f"_{argv[2]}")(argv)
+        if argv == ["tc", "class", "show", "dev", "eth1"]:
+            self.clock.advance(round(self.show_cost_ms * MS))
+            return self._done(argv, self._show_classes())
+        assert argv[3:5] == ["dev", "eth1"]
+        if argv[5:] == ["root"]:
+            assert argv[1:3] == ["qdisc", "del"]
+            return self._del(argv)
+        if argv[5:9] == ["root", "handle", "1:", "netem"]:
+            assert argv[1] == "qdisc"
+            return getattr(self, f"_{argv[2]}")(argv)
+        return self._below(argv)
+
+    def _below(self, argv):
+        """The shaper, its class and the queue: each needs the one above it."""
+        kind, verb, words = argv[1], argv[2], " ".join(argv[5:])
+        exists = self.options is not None
+        if (kind, verb, words) == ("qdisc", "add", "parent 1:1 handle 10: htb default 1"):
+            key, value = "htb", True
+        elif kind == "class":
+            found = re.fullmatch(
+                r"parent 10: classid 10:1 htb rate (\d+)kbit burst 1600 cburst 1600", words
+            )
+            exists = exists and "htb" in self.options
+            key, value = "rate", int(found[1])
+        else:
+            found = re.fullmatch(r"parent 10:1 handle 20: bfifo limit (\d+)", words)
+            exists = exists and "rate" in self.options
+            key, value = "queue", int(found[1])
+        if not exists or (verb == "change" and key not in self.options):
+            return self._done(argv, code=2, stderr="Error: Failed to find specified qdisc.\n")
+        if key == self.fail_below:
+            return self._done(argv, code=2, stderr="Error: Specified qdisc kind is unknown.\n")
+        self.options[key] = value
+        return self._done(argv)
 
     def _done(self, argv, stdout="", code=0, stderr=""):
         return subprocess.CompletedProcess(argv, code, stdout=stdout, stderr=stderr)
@@ -149,17 +189,13 @@ class FakeTc:
         return self._done(argv)
 
     def _set(self, argv):
-        assert argv[6] == "netem"
-        words = argv[7:]
+        words = argv[9:]
         options = {"limit": 1000, "delay": {"delay": 0, "jitter": 0, "correlation": 0}}
-        if "rate" in self.options:
-            options["rate"] = self.options["rate"]
+        options |= {k: v for k, v in self.options.items() if k in ("htb", "rate", "queue")}
         while words:
             clause = words.pop(0)
             if clause == "delay":
                 options["delay"]["delay"] = float(words.pop(0).removesuffix("ms")) / 1000
-            elif clause == "rate":
-                options["rate"] = {"rate": _tc_rate_bytes(words.pop(0))}
             elif clause == "limit":
                 options["limit"] = int(words.pop(0))
             elif clause == "loss" and words[0] == "gemodel":
@@ -177,10 +213,28 @@ class FakeTc:
     def _show(self):
         if self.options is None:
             return '[{"kind":"noqueue","handle":"0:","root":true,"refcnt":2,"options":{}}]'
+        shown = self._shown()
+        kinds = [("netem", {k: v for k, v in shown.items() if k not in ("htb", "rate", "queue")})]
+        kinds += [("htb", {"default": "0x1"})] if "htb" in shown else []
+        kinds += [("bfifo", {"limit": shown["queue"]})] if "queue" in shown else []
+        return json.dumps([{"kind": kind, "options": options} for kind, options in kinds])
+
+    def _shown(self) -> dict:
         shown = json.loads(json.dumps(self.options))
         if self.corrupt:
             self.corrupt(shown)
-        return json.dumps([{"kind": "netem", "handle": "8001:", "root": True, "options": shown}])
+        return shown
+
+    def _show_classes(self) -> str:
+        shown = self._shown() if self.options is not None else {}
+        lines = ["class netem 1:1 parent 1: leaf 10: "] if shown else []
+        if "rate" in shown:
+            rate = _class_rate(shown["rate"])
+            lines.append(
+                f"class htb 10:1 root leaf 20: prio 0 rate {rate} ceil {rate} "
+                "burst 1600b cburst 1600b "
+            )
+        return "".join(line + "\n" for line in lines)
 
 
 class Rig:
@@ -245,6 +299,7 @@ def test_player_timing(tmp_path):
         "steps_total": 5,
         "steps_applied": 5,
         "late_over_50ms": 1,
+        "overdue": 0,
         "late_p95_ms": pytest.approx(np.percentile(delays, 95)),
         "failed": 0,
         "player_ok": False,
@@ -294,7 +349,7 @@ def test_sleeps_are_short_and_follow_a_clock_step(tmp_path):
 # --- what is sent ----------------------------------------------------------
 
 
-def test_every_step_sends_every_clause(tmp_path):
+def test_every_step_sends_what_differs(tmp_path):
     entries = [
         entry(0, 50, 1000, loss_pct=1.5),
         entry(100, 20.5, 8000, ge_params=GE),
@@ -302,33 +357,91 @@ def test_every_step_sends_every_clause(tmp_path):
     ]
     rig = Rig(tmp_path, entries)
     rig.play()
-    prefix = ["tc", "qdisc", "change", "dev", "eth1", "root", "netem"]
-    assert rig.tc.commands("change") == [
-        [*prefix, *"delay 50ms loss 1.5% rate 1000kbit limit 10".split()],
-        [*prefix, *"delay 20.5ms loss gemodel 1% 10% 70% 0.1% rate 8000kbit limit 67".split()],
-        [*prefix, *"delay 0ms loss 0% rate 250kbit limit 10".split()],
+    netem = "tc qdisc change dev eth1 root handle 1: netem"
+    shaper = "tc class change dev eth1 parent 10: classid 10:1 htb"
+    queue = "tc qdisc change dev eth1 parent 10:1 handle 20: bfifo"
+    assert [" ".join(call) for _, call in rig.tc.calls if "change" in call] == [
+        f"{netem} delay 50ms loss 1.5% limit 10000",
+        f"{netem} delay 20.5ms loss gemodel 1% 10% 70% 0.1% limit 10000",
+        f"{shaper} rate 8000kbit burst 1600 cburst 1600",
+        f"{queue} limit 101438",
+        f"{netem} delay 0ms loss 0% limit 10000",
+        f"{shaper} rate 250kbit burst 1600 cburst 1600",
+        f"{queue} limit 15140",
     ]
     assert rig.summary["player_ok"] is True
+
+
+def test_an_outage_is_sent_as_total_loss(tmp_path):
+    rig = Rig(tmp_path, [entry(0, loss_pct=100), entry(100, loss_pct=99.9)])
+    rig.play()
+    sent = [c[c.index("loss") + 1] for c in rig.tc.commands("add") + rig.tc.commands("change")]
+    assert sent == ["100%", "100%", "99.9%"]
 
 
 def test_rate_unit_is_only_ever_kbit(tmp_path):
     rig = Rig(tmp_path, [entry(i * 100, rate_kbit=r) for i, r in enumerate((1, 999, 50_000))])
     rig.play()
-    rates = [c[c.index("rate") + 1] for c in rig.tc.commands("add") + rig.tc.commands("change")]
-    assert rates == ["1kbit", "1kbit", "999kbit", "50000kbit"]
+    calls = rig.tc.commands("add", "class") + rig.tc.commands("change", "class")
+    rates = [c[c.index("rate") + 1] for c in calls]
+    assert rates == ["1kbit", "999kbit", "50000kbit"]
 
 
 def test_ge_is_sent_as_percentages(tmp_path):
     tiny = {"p": 0.00001, "r": 1, "h": 0, "k": 1}
     rig = Rig(tmp_path, [entry(0, ge_params=GE), entry(100, ge_params=tiny)])
     rig.play()
-    sent = [c[c.index("gemodel") + 1 :][:4] for c in rig.tc.commands("change")]
+    calls = rig.tc.commands("add") + rig.tc.commands("change")
+    sent = [c[c.index("gemodel") + 1 :][:4] for c in calls]
     assert sent == [["1%", "10%", "70%", "0.1%"], ["0.001%", "100%", "100%", "0%"]]
 
 
-def test_limit_matches_the_harness():
+def test_unchanged_bursty_loss_is_not_sent_again(tmp_path):
+    """Each change ends the burst, so repeating one makes the link better than asked."""
+    same = [entry(100 * n, ge_params=GE) for n in range(4)]
+    slower = entry(400, 66, ge_params=GE)
+    rig = Rig(tmp_path, [*same, slower, {**slower, "t_ms": 500}])
+    assert rig.play() == 0
+    assert [at for at, call in rig.tc.calls if "change" in call] == [T_ZERO + 400 * MS]
+    # The steps are still read back, counted and judged like any other.
+    assert len(rig.steps) == rig.summary["steps_applied"] == 6
+    assert all(step["ok"] and step["applied"] for step in rig.steps)
+    assert rig.summary["player_ok"]
+
+
+def test_a_new_rate_does_not_end_a_burst(tmp_path):
+    rig = Rig(tmp_path, [entry(0, 50, 1000, ge_params=GE), entry(100, 50, 2000, ge_params=GE)])
+    assert rig.play() == 0
+    assert rig.tc.commands("change") == []
+    assert [step["applied"]["rate_kbit"] for step in rig.steps] == [1000, 2000]
+
+
+def test_plain_loss_is_sent_at_every_step(tmp_path):
+    rig = Rig(tmp_path, [entry(0), entry(100), entry(200)])
+    rig.play()
+    assert len(rig.tc.commands("change")) == 3
+
+
+def test_bursty_loss_is_sent_again_after_a_failure(tmp_path):
+    same = [entry(100 * n, ge_params=GE) for n in range(4)]
+    rig = Rig(tmp_path, [entry(0), *same[1:]])
+    rig.tc.fail_changes = {1}
+    assert rig.play() == 1
+    assert len(rig.tc.commands("change")) == 3
+    assert [step["ok"] for step in rig.steps] == [True, False, True, True]
+
+    rig = Rig(tmp_path, same[:2])
+    rig.tc.fail_add = True
+    rig.play()
+    assert len(rig.tc.commands("change")) == 2
+
+
+def test_queue_matches_the_harness():
+    """The harness counts full packets, and a full packet is 1514 bytes on the wire."""
     rates = [*range(1, 3000, 7), 1200, 1201, 12_000, 12_001, 50_000, 1_000_000]
-    assert [rl_trace_player.queue_limit(r) for r in rates] == [default_limit(r) for r in rates]
+    assert [rl_trace_player.queue_bytes(r) for r in rates] == [
+        1514 * default_limit(r) for r in rates
+    ]
 
 
 # --- start and warm-up -----------------------------------------------------
@@ -339,11 +452,17 @@ def test_warm_up_runs_under_step_zero(tmp_path):
     rig.tc.options = {"rate": {"rate": 1}}
     rig.play()
 
-    assert rig.tc.verbs()[:3] == ["del", "add", "change"]
-    (added_at, add), (changed_at, change) = rig.tc.calls[1:3]
+    assert [" ".join(call) for _, call in rig.tc.calls[:5]] == [
+        "tc qdisc del dev eth1 root",
+        "tc qdisc add dev eth1 root handle 1: netem delay 33ms loss 1% limit 10000",
+        "tc qdisc add dev eth1 parent 1:1 handle 10: htb default 1",
+        "tc class add dev eth1 parent 10: classid 10:1 htb rate 1000kbit burst 1600 cburst 1600",
+        "tc qdisc add dev eth1 parent 10:1 handle 20: bfifo limit 15140",
+    ]
+    (added_at, add), (changed_at, change) = rig.tc.calls[1], rig.tc.calls[5]
     assert added_at == T_ZERO - 2000 * MS
     assert changed_at == T_ZERO
-    assert add[7:] == change[7:]
+    assert change[2] == "change" and add[3:] == change[3:]
     assert "33ms" in add
     assert [s["step"] for s in rig.steps] == [0, 1]
 
@@ -415,7 +534,7 @@ def test_late_steps_are_applied_at_once_and_in_order(tmp_path):
     assert slept[1] == slept[2] == slept[3] == slept[4] < slept[5]
 
 
-@pytest.mark.parametrize(("change_ms", "read"), [(94, True), (96, False)])
+@pytest.mark.parametrize(("change_ms", "read"), [(89, True), (91, False)])
 def test_readback_leaves_room_before_the_next_step(tmp_path, change_ms, read):
     rig = Rig(tmp_path, [entry(0), entry(100)])
     rig.tc.change_cost_ms = [change_ms]
@@ -451,6 +570,7 @@ def test_stop_while_waiting_for_the_start_file(tmp_path):
             "steps_total": 1,
             "steps_applied": 0,
             "late_over_50ms": 0,
+            "overdue": 0,
             "late_p95_ms": None,
             "failed": 0,
             "player_ok": False,
@@ -468,6 +588,35 @@ def test_stop_in_the_middle_does_not_count_later_steps(tmp_path):
     assert rig.tc.verbs()[-1] == "del"
     assert rig.tc.options is None
     assert rig.clock.now <= T_ZERO + 1550 * MS
+
+
+def test_steps_overdue_at_the_stop_count_as_late(tmp_path):
+    """A player that was behind must not look punctual because it was stopped."""
+    rig = Rig(tmp_path, [entry(i * 100) for i in range(200)])
+    rig.tc.change_cost_ms = [0] * 100 + [4960]
+    rig.tc.on_change = lambda index: index == 100 and rig.player.stop()
+    rig.play()
+    # At 14.96 s, steps 101 to 149 are due; all of them by more than 50 ms.
+    assert (rig.summary["steps_applied"], rig.summary["overdue"]) == (101, 49)
+    assert rig.summary["late_over_50ms"] == 50
+    assert rig.summary["player_ok"] is False
+
+
+def test_a_step_that_just_came_due_at_the_stop_is_not_late(tmp_path):
+    rig = Rig(tmp_path, [entry(0), entry(100), entry(200)])
+    rig.tc.change_cost_ms = [0, 150]
+    rig.tc.on_change = lambda index: index == 1 and rig.player.stop()
+    rig.play()
+    assert rig.summary["overdue"] == 0
+
+
+def test_the_late_share_is_of_the_steps_that_came_due(tmp_path):
+    rig = Rig(tmp_path, [entry(i * 200) for i in range(400)])
+    rig.tc.change_cost_ms = [51] * 3
+    rig.stop_after(100 * 200 - 100)
+    rig.play()
+    assert (rig.summary["steps_applied"], rig.summary["late_over_50ms"]) == (100, 3)
+    assert rig.summary["player_ok"] is False
 
 
 def test_stop_during_a_change_still_logs_that_step(tmp_path):
@@ -522,17 +671,25 @@ def test_log_uses_schedule_units(tmp_path):
         "delay_ms": 50,
         "rate_kbit": 1000,
         "loss_pct": 2.5,
-        "limit_pkts": 10,
+        "queue_bytes": 15140,
     }
     assert first["applied"] == first["requested"]
     assert second["requested"] == {
         "delay_ms": 20.5,
         "rate_kbit": 8000,
         "ge_params": GE,
-        "limit_pkts": 67,
+        "queue_bytes": 101438,
     }
     assert second["applied"] == second["requested"]
     assert (second["t_ms"], second["ok"], second["error"]) == (100, True, None)
+
+
+def test_applied_is_what_tc_says_not_what_was_asked(tmp_path):
+    rig = Rig(tmp_path, [entry(0, 50)])
+    rig.tc.corrupt = lambda options: options["delay"].update(delay=0.0503)
+    rig.play()
+    step = rig.steps[0]
+    assert (step["requested"]["delay_ms"], step["applied"]["delay_ms"]) == (50, 50.3)
 
 
 def test_every_line_is_flushed(tmp_path):
@@ -554,9 +711,9 @@ def test_every_line_is_flushed(tmp_path):
         ({"loss_pct": 5}, lambda o: o["loss-random"].update(loss=0.0509), True),
         ({"loss_pct": 5}, lambda o: o["loss-random"].update(loss=0.0512), False),
         ({"loss_pct": 5}, lambda o: o.pop("loss-random"), False),
-        ({"loss_pct": 5}, lambda o: o.update(rate={"rate": 125_001}), False),
-        ({"loss_pct": 5}, lambda o: o.pop("rate"), False),
-        ({"loss_pct": 5}, lambda o: o.update(limit=1000), False),
+        ({"loss_pct": 5}, lambda o: o.update(rate=1001), False),
+        ({"loss_pct": 5}, lambda o: o.pop("queue"), False),
+        ({"loss_pct": 5}, lambda o: o.update(queue=15141), False),
         ({"ge_params": GE}, lambda o: o["loss-gemodel"].update(p=0.0109), True),
         ({"ge_params": GE}, lambda o: o["loss-gemodel"].update(p=0.0112), False),
         ({"ge_params": GE}, lambda o: o["loss-gemodel"].update({"1-h": 0.3}), False),
@@ -582,7 +739,7 @@ def test_readback_tolerances(tmp_path, loss, corrupt, ok):
 def test_failing_tc_is_logged_and_the_player_carries_on(tmp_path):
     rig = Rig(tmp_path, [entry(i * 100) for i in range(4)])
     rig.tc.fail_changes = {1}
-    assert rig.play() == 0
+    assert rig.play() == 1
     assert [s["ok"] for s in rig.steps] == [True, False, True, True]
     assert rig.steps[1]["applied"] is None
     assert "RTNETLINK answers: Invalid argument" in rig.steps[1]["error"]
@@ -593,7 +750,7 @@ def test_failing_tc_is_logged_and_the_player_carries_on(tmp_path):
 def test_unreadable_readback_is_a_failure(tmp_path):
     rig = Rig(tmp_path, [entry(0), entry(100)])
     rig.tc._show = lambda: "not json"
-    assert rig.play() == 0
+    assert rig.play() == 1
     assert [(s["ok"], s["applied"]) for s in rig.steps] == [(False, None)] * 2
     assert "readback" in rig.steps[0]["error"]
 
@@ -602,12 +759,90 @@ def test_failed_warm_up_marks_step_zero_failed(tmp_path):
     rig = Rig(tmp_path, [entry(0), entry(100)])
     rig.tc.fail_add = True
     rig.tc.options = None
-    assert rig.play() == 0
+    assert rig.play() == 1
     assert "Operation not permitted" in rig.steps[0]["error"]
     assert len(rig.steps) == 2
     assert rig.summary["steps_applied"] == 0
     assert rig.summary["player_ok"] is False
-    assert rig.tc.verbs().count("del") == 1  # nothing was added, so nothing is removed at the end
+
+
+@pytest.mark.parametrize("part", ["htb", "rate", "queue"])
+def test_a_link_without_its_rate_is_a_failure(tmp_path, part):
+    """A kernel without htb, for example: netem alone would be a faster link."""
+    rig = Rig(tmp_path, [entry(0), entry(100)])
+    rig.tc.fail_below = part
+    assert rig.play() == 1
+    assert "kind is unknown" in rig.steps[0]["error"]
+    assert rig.summary["failed"] == 2
+    assert rig.tc.options is None
+
+
+def test_everything_is_sent_again_after_a_wrong_readback(tmp_path):
+    rig = Rig(tmp_path, [entry(0), entry(100), entry(200)])
+    rig.tc.corrupt = lambda o: o.update(rate=999) if rig.tc.changes == 1 else None
+    assert rig.play() == 1
+    assert [step["ok"] for step in rig.steps] == [False, True, True]
+    assert len(rig.tc.commands("change", "class")) == 1
+    assert len(rig.tc.commands("change", "bfifo")) == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "kbit"),
+    [("1Kbit", 1), ("1234Kbit", 1234), ("1Mbit", 1000), ("12Mbit", 12000), ("1Gbit", 1000000)],
+)
+def test_rates_are_read_the_way_tc_prints_them(text, kbit):
+    qdiscs = json.dumps([{"kind": "netem", "options": {}}])
+    line = f"class htb 10:1 root leaf 20: prio 0 rate {text} ceil 9Kbit burst 1600b cburst 1600b"
+    found = rl_trace_player.parse_readback(qdiscs, f"class netem 1:1 parent 1: leaf 10: \n{line}\n")
+    assert found["rate_kbit"] == kbit
+
+
+def test_a_missing_class_is_not_read_as_a_rate():
+    qdiscs = json.dumps([{"kind": "netem", "options": {}}])
+    with pytest.raises(ValueError, match="no htb class"):
+        rl_trace_player.parse_readback(qdiscs, "class netem 1:1 parent 1: leaf 10: \n")
+
+
+def test_a_qdisc_whose_add_timed_out_is_removed(tmp_path):
+    """tc can be cut off after the kernel has done what it asked for."""
+    rig = Rig(tmp_path, [entry(0)])
+    add = rig.tc._add
+    rig.tc._add = lambda argv: subprocess.CompletedProcess(add(argv).args, 124, "", "no answer")
+    assert rig.play() == 1
+    assert "no answer" in rig.steps[0]["error"]
+    assert rig.tc.options is None
+
+
+def test_a_qdisc_left_behind_is_a_failure(tmp_path, capsys):
+    rig = Rig(tmp_path, [entry(0)])
+
+    def refuse(argv):
+        rig.tc._del = lambda argv: subprocess.CompletedProcess(argv, 2, "", "Device is busy")
+        return FakeTc._del(rig.tc, argv)
+
+    rig.tc._del = refuse
+    assert rig.play() == 1
+    assert "qdisc not removed: Device is busy" in capsys.readouterr().err
+
+
+def test_failing_readback_command_is_a_failure(tmp_path):
+    """Even when it printed something that looks right."""
+    rig = Rig(tmp_path, [entry(0)])
+    done = rig.tc._done
+
+    def failing(argv, stdout="", code=0, stderr=""):
+        return done(argv, stdout, 1 if argv[1] == "-j" else code, stderr)
+
+    rig.tc._done = failing
+    assert rig.play() == 1
+    assert (rig.steps[0]["ok"], rig.steps[0]["applied"]) == (False, None)
+
+
+def test_a_command_that_hangs_is_a_failed_call(monkeypatch):
+    monkeypatch.setattr(rl_trace_player, "COMMAND_TIMEOUT_S", 0.2)
+    result = rl_trace_player.run_command(["sleep", "20"])
+    assert result.returncode != 0
+    assert "no answer in 0.2 s" in result.stderr
 
 
 def test_missing_command_is_a_failed_call_not_a_crash():
@@ -688,6 +923,23 @@ def test_bad_schedule_is_rejected_before_any_command(tmp_path, capsys, restore_s
         assert f"line {len(lines)}" in error
 
 
+def test_a_stop_while_the_schedule_loads_is_not_lost(tmp_path, monkeypatch, restore_signals):
+    schedule = tmp_path / "schedule.jsonl"
+    schedule.write_text(json.dumps(entry(0)) + "\n")
+    load = rl_trace_player.load_schedule
+
+    def interrupted(path):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return load(path)
+
+    monkeypatch.setattr(rl_trace_player, "load_schedule", interrupted)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # what process 1 in a container has
+    clock = FakeClock(T_ZERO)
+    argv = [str(schedule), "--start-file", str(tmp_path / "never"), "--log", str(tmp_path / "log")]
+    assert rl_trace_player.main([*argv, "--interface", "eth1"], run=pytest.fail, clock=clock) == 0
+    assert clock.sleeps == []
+
+
 def test_missing_schedule_is_one_clear_line(tmp_path, capsys, restore_signals):
     argv = [str(tmp_path / "none.jsonl"), "--start-file", "s", "--log", "l", "--peer", "base"]
     assert rl_trace_player.main(argv, run=pytest.fail, clock=FakeClock(0)) != 0
@@ -723,13 +975,15 @@ SHOWN = [
         "kind": "netem",
         "root": True,
         "options": {
-            "limit": 10,
+            "limit": 10_000,
             "delay": {"delay": 0.05, "jitter": 0, "correlation": 0},
             "loss-random": {"loss": 0.01, "correlation": 0},
-            "rate": {"rate": 125_000},
         },
-    }
+    },
+    {"kind": "htb", "handle": "10:", "parent": "1:1", "options": {"default": "0x1"}},
+    {"kind": "bfifo", "handle": "20:", "parent": "10:1", "options": {"limit": 15140}},
 ]
+SHOWN_CLASSES = "class htb 10:1 root leaf 20: prio 0 rate 1Mbit ceil 1Mbit burst 1600b cburst 1600b"
 
 
 class RealRun:
@@ -745,6 +999,7 @@ class RealRun:
             "tc": 'case "$*" in\n'
             f'  "-j "*) cat "{tmp_path}/shown.json" ;;\n'
             f'  *" change "*) sleep 0.3; echo "changed" >> "{self.calls_file}" ;;\n'
+            f'  "class show "*) echo "{SHOWN_CLASSES}" ;;\n'
             "esac\n",
             "ip": 'echo "172.24.0.2 dev eth7 src 172.24.0.3 uid 0"\n',
             "getent": 'echo "172.24.0.2      base"\n',
@@ -815,14 +1070,18 @@ def test_interrupt_during_a_running_tc_call(real_run):
     assert (step["step"], step["ok"], step["error"]) == (0, True, None)
     assert step["late_ms"] >= 300
     assert (summary["steps_total"], summary["steps_applied"]) == (2, 1)
-    clauses = "dev eth7 root netem delay 50ms loss 1% rate 1000kbit limit 10"
+    clauses = "dev eth7 root handle 1: netem delay 50ms loss 1% limit 10000"
     assert real_run.calls() == [
         "getent hosts base",
         "ip -o route get 172.24.0.2",
         "tc qdisc del dev eth7 root",
         f"tc qdisc add {clauses}",
+        "tc qdisc add dev eth7 parent 1:1 handle 10: htb default 1",
+        "tc class add dev eth7 parent 10: classid 10:1 htb rate 1000kbit burst 1600 cburst 1600",
+        "tc qdisc add dev eth7 parent 10:1 handle 20: bfifo limit 15140",
         f"tc qdisc change {clauses}",
         "changed",
         "tc -j qdisc show dev eth7",
+        "tc class show dev eth7",
         "tc qdisc del dev eth7 root",
     ]
