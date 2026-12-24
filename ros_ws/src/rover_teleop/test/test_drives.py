@@ -155,6 +155,11 @@ def test_unknown_drive_names_the_ones_that_exist() -> None:
         "drives:\n  a: {jitter_duration_s: 0.0, segments: []}\n",
         "drives:\n  a:\n    jitter_duration_s: 0.0\n    note: x\n    segments:\n"
         "      - {duration_s: 1.0, linear_x: 0.0, angular_z: 0.0}\n",
+        *(
+            "drives:\n  a:\n    jitter_duration_s: 0.0\n    segments:\n"
+            f"      - {{duration_s: 1.0, linear_x: {value}, angular_z: 0.0}}\n"
+            for value in (".nan", ".inf")
+        ),
     ],
 )
 def test_malformed_drives_are_rejected(tmp_path, drives: str) -> None:
@@ -209,3 +214,12 @@ def test_holding_mid_drive_stops_and_the_next_release_starts_over() -> None:
 
     clock.set_held(False, 10 * SECOND)
     assert clock.command(10 * SECOND) == SHORT[0]
+
+
+@pytest.mark.parametrize("name", ["", *NAMED])
+def test_nothing_is_driven_before_the_start(name: str) -> None:
+    spec = load_profile(drive=name)
+    segments = expand(spec, 42)
+
+    for t_s in (-0.001, -5.0, -1000.0):
+        assert command_at(segments, t_s, loop=spec.loop) == STOP

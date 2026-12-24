@@ -61,7 +61,8 @@ The path can be computed without ROS, in four steps:
    its heading, and a turn on the spot adds `angular_z * d` to the heading. For
    a segment that does both, use the closed form in `kinematics.py::step`.
 4. Time zero is the first row of `teleop_tx.jsonl`, or the moment `hold_drive`
-   went from true to false.
+   went from true to false. The driver logs that moment as
+   `hold_drive=False t_ns=…`; `teleop_tx.jsonl` also has the stops sent before it.
 
 `hold_drive` keeps the rover still until a run is ready to measure; releasing it
 starts the drive from its beginning. Without it the drive is already under way
