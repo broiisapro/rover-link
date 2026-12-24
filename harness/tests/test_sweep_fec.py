@@ -15,7 +15,7 @@ MATRIX = CONFIGS / "sweeps" / "fec.yaml"
 GATES = CONFIGS / "gates" / "phase2_fec.yaml"
 
 
-def rows(stall_on: float, stall_off: float, **changes) -> list[dict]:
+def rows(stall_on: float, stall_off: float) -> list[dict]:
     """One analysed sweep: made-up stalls at 10 % loss, everything else healthy."""
     result = []
     for cell in expand_cells(load_matrix(MATRIX), reps=3):
@@ -29,8 +29,9 @@ def rows(stall_on: float, stall_off: float, **changes) -> list[dict]:
             "video_stall_pct": stall if at_gate else (0.0 if cell.variant == "fec_on" else 90.0),
             "readback_ok": True,
             "bag_ok": True,
+            "contended": False,
         }
-        result.append(row | (changes if cell.variant == "fec_on" else {}))
+        result.append(row)
     return result
 
 
@@ -84,8 +85,22 @@ def test_the_gate_fails_when_error_correction_does_not_help(tmp_path: Path, stal
     assert [line[:7] for line in lines if line.startswith("FAIL")] == ["FAIL E1"]
 
 
-@pytest.mark.parametrize(("column", "gate"), [("readback_ok", "E2"), ("bag_ok", "E3")])
-def test_an_invalid_cell_fails_its_gate(tmp_path: Path, column: str, gate: str) -> None:
-    code, lines = evaluate(tmp_path, rows(12.0, 30.0, **{column: False}))
+@pytest.mark.parametrize("variant", ["fec_on", "fec_off"])
+@pytest.mark.parametrize(
+    ("column", "bad", "gate"),
+    [("readback_ok", False, "E2"), ("bag_ok", False, "E3"), ("contended", True, "E4")],
+)
+def test_an_invalid_cell_fails_its_gate(tmp_path: Path, column, bad, gate, variant) -> None:
+    data = rows(12.0, 30.0)
+    next(row for row in data if row["profile"] == f"tuned:{variant}")[column] = bad
+    code, lines = evaluate(tmp_path, data)
     assert code == 1
     assert [line[:7] for line in lines if line.startswith("FAIL")] == [f"FAIL {gate}"]
+
+
+def test_missing_cells_fail_a_gate(tmp_path: Path) -> None:
+    """One lucky pair out of 18 cells decides nothing."""
+    data = rows(12.0, 30.0)
+    code, lines = evaluate(tmp_path, data[:-1])
+    assert code == 1
+    assert any("8 rows, expected 9" in line for line in lines), lines
