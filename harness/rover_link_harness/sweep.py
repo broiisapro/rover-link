@@ -60,6 +60,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import takewhile
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -436,9 +437,14 @@ def _node_settings(compose: Compose, clock: RealClock, node: str) -> dict[str, o
         # daemon, because it would keep running beside the measured stack.
         for side in SIDES:
             result = compose.exec_in(side, ["ros2", "param", "dump", "--no-daemon", f"/{node}"])
-            tree = yaml.safe_load(result.stdout) if result.returncode == 0 else None
-            if isinstance(tree, dict) and isinstance(tree.get(f"/{node}"), dict):
-                return flat(tree[f"/{node}"].get("ros__parameters") or {})
+            lines = result.stdout.splitlines()
+            if result.returncode == 0 and f"/{node}:" in lines:
+                # The session's own log lines come first on the same stream.
+                block = takewhile(
+                    lambda line: line[:1] == " ", lines[lines.index(f"/{node}:") + 1 :]
+                )
+                tree = yaml.safe_load("\n".join(block)) or {}
+                return flat(tree.get("ros__parameters") or {})
             reason = " ".join((result.stderr or result.stdout).split()) or reason
     raise ComposeError(f"could not read the settings of {node}: {reason}")
 
@@ -515,7 +521,7 @@ def store_cell(run_dir: Path, out_dir: Path, *, done: bool) -> None:
 
     The copy gets its name, and a finished cell its marker, only once every
     file is there. An interruption can therefore not leave a cell that looks
-    finished, and nothing of an earlier run stays behind.
+    finished.
     """
     partial = out_dir.with_name(f".{out_dir.name}.partial")
     if partial.exists():
@@ -523,8 +529,6 @@ def store_cell(run_dir: Path, out_dir: Path, *, done: bool) -> None:
     shutil.copytree(run_dir, partial)
     if done:
         (partial / DONE_MARKER).write_text(DONE_TEXT, encoding="utf-8")
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
     partial.rename(out_dir)
 
 
@@ -565,6 +569,13 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
         run_dir_host.mkdir(parents=True)
     except FileExistsError:
         return False, f"run folder already exists: {run_dir_host}"
+    # Before the run, not after it: a process killed half-way stores nothing,
+    # and the old results would then be analysed as if they belonged here.
+    try:
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
+    except OSError as exc:
+        return False, f"could not remove the old results: {exc}"
 
     # Every cell runs in fresh containers, and Docker can assign the radio
     # network to a different interface name than in the previous cell. A new

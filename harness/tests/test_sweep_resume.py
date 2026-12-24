@@ -164,3 +164,18 @@ def test_a_run_folder_is_never_used_twice(factory, cells):
     ok, reason = run_cell(factory.context(), cells[0])
     assert not ok
     assert "already exists" in reason
+
+
+def test_old_results_are_gone_while_the_cell_runs_again(factory, cells):
+    # A killed process stores nothing. The old cell, measured with other
+    # settings, must not be left there for the analysis to pick up.
+    out_dir = finish_cell(factory.context(), cells[0])
+    ctx = next_run(factory)
+    ctx.duration_s = 60
+    seen = []
+    sleep = ctx.clock.sleep
+    ctx.clock.sleep = lambda seconds: (seen.append(out_dir.exists()), sleep(seconds))
+
+    assert run_cells(ctx, cells[:1], resume=True) == 1
+    assert seen == [False, False, False]
+    assert (out_dir / "done.marker").is_file()

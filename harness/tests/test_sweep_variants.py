@@ -31,6 +31,14 @@ variants:
 """
 
 
+# The Zenoh session prints its warnings to stdout, before the settings.
+ZENOH_WARNING = (
+    "\x1b[2m2026-12-24T05:39:39.892879Z\x1b[0m \x1b[33m WARN\x1b[0m ThreadId(01) "
+    "\x1b[2mzenoh_config\x1b[0m\x1b[2m:\x1b[0m `routing.router.peers_failover_brokering` is "
+    "deprecated and has no effect; please remove it from your configuration\n"
+)
+
+
 class ParamRun:
     """Adds ``ros2 param dump`` to the fake stack.
 
@@ -64,7 +72,7 @@ class ParamRun:
         settings = yaml.safe_load(path.read_text())[node.strip("/")]["ros__parameters"]
         settings = {"use_sim_time": False, **settings, **self.reported.get(node.strip("/"), {})}
         out = yaml.safe_dump({node: {"ros__parameters": settings}})
-        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=ZENOH_WARNING + out + "\n", stderr="")
 
 
 @pytest.fixture
@@ -200,7 +208,9 @@ def test_a_misspelt_setting_fails_the_cell(setup, matrix, capsys, monkeypatch):
     def without_it(cmd, env=None):
         result = inner(cmd, env)
         if list(cmd)[9:12] == ["ros2", "param", "dump"]:
-            result.stdout = "/encoder_node:\n  ros__parameters:\n    key_int_maximum: 15\n"
+            result.stdout = (
+                ZENOH_WARNING + "/encoder_node:\n  ros__parameters:\n    key_int_maximum: 15\n"
+            )
         return result
 
     ctx.compose.run = without_it
