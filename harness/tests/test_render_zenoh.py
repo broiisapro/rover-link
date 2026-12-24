@@ -8,6 +8,7 @@ import re
 import shutil
 from pathlib import Path
 
+import yaml
 from rover_link_harness import render_zenoh
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -184,5 +185,21 @@ def test_rendered_block_is_valid_json():
     quoted = re.sub(r"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*):", r'\1"\2":', quoted)
     quoted = re.sub(r",(\s*[}\]])", r"\1", quoted)
     parsed = json.loads(quoted)
+<<<<<<< HEAD
     # One entry per class and one per overridden topic.
     assert len(parsed["publication"]) == len(qos["classes"]) + len(qos["overrides"])
+=======
+    assert len(parsed["publication"]) == 7
+
+
+def test_tuned_base_router_connects_tcp_before_udp():
+    """Only a router with exit_on_failure waits for one link before the next."""
+    router = (REPO_ROOT / "configs/profiles/tuned/zenoh_router.json5").read_text(encoding="utf-8")
+    connect = router[router.index("\n  connect: {") : router.index("\n  listen: {")]
+    assert re.search(r"^\s+exit_on_failure: \{ router: true,", connect, re.MULTILINE)
+    assert re.search(r"^\s+timeout_ms: \{ router: -1,", connect, re.MULTILINE)
+
+    endpoints = (REPO_ROOT / "configs/profiles/tuned/endpoints.yaml").read_text(encoding="utf-8")
+    links = yaml.safe_load(endpoints)["base_router_connect"]
+    assert [link.split("/")[0] for link in links] == ["tcp", "udp"]
+>>>>>>> fix/base-waits-for-peer-name

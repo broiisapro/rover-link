@@ -15,7 +15,6 @@ from rover_link_harness.compose import Compose
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RADIOS = ("radio900", "radio24")
 SIDES = ("rover", "base")
-IP_ADDR = ("ip", "-j", "addr")
 
 
 @pytest.fixture(scope="module")
@@ -44,33 +43,43 @@ def _output(stack: Compose, side: str, *argv: str) -> str:
     return result.stdout
 
 
-def _address(stack: Compose, side: str, interface: str) -> str:
-    (link,) = json.loads(_output(stack, side, "ip", "-j", "-4", "addr", "show", "dev", interface))
-    (address,) = [entry["local"] for entry in link["addr_info"]]
+def _address(stack: Compose, side: str, name: str) -> str:
+    lines = _output(stack, side, "getent", "ahostsv4", name).splitlines()
+    (address,) = {line.split()[0] for line in lines}
     return address
 
 
-@pytest.mark.docker
-def test_each_side_has_both_radios_and_only_base_has_more(dual):
-    names = {
-        side: {link["ifname"].split("@")[0] for link in json.loads(_output(dual, side, *IP_ADDR))}
-        for side in SIDES
+def _radio_interfaces(stack: Compose, side: str) -> dict[str, str]:
+    """The interface of each radio: the one that holds the side's address on it."""
+    interfaces = {
+        entry["local"]: link["ifname"].split("@")[0]
+        for link in json.loads(_output(stack, side, "ip", "-j", "addr"))
+        for entry in link["addr_info"]
     }
-    assert names["rover"] == {"lo", *RADIOS}, names
-    assert names["base"] > {"lo", *RADIOS}, names
+    return {radio: interfaces[_address(stack, side, f"{side}-{radio}")] for radio in RADIOS}
+
+
+@pytest.mark.docker
+def test_each_side_has_an_interface_per_radio(dual):
+    for side in SIDES:
+        radios = set(_radio_interfaces(dual, side).values())
+        every = {
+            link["ifname"].split("@")[0]
+            for link in json.loads(_output(dual, side, "ip", "-j", "-4", "addr"))
+        }
+        assert len(radios) == 2, radios
+        # Only the base has a way out besides the radios.
+        assert len(every - radios - {"lo"}) == (1 if side == "base" else 0), every
 
 
 @pytest.mark.docker
 @pytest.mark.parametrize("radio", RADIOS)
 def test_routers_reach_each_other_over_each_radio(dual, radio):
     for side, other in (SIDES, SIDES[::-1]):
-        address = _address(dual, other, radio)
         name = f"{other}-{radio}"
-        assert _output(dual, side, "getent", "ahostsv4", name).split()[0] == address
-
         # The route decides which radio carries a packet, whatever the name says.
-        route = _output(dual, side, "ip", "route", "get", address)
-        assert re.search(rf"\bdev {radio}\b", route), route
+        route = _output(dual, side, "ip", "route", "get", _address(dual, side, name))
+        assert re.search(rf"\bdev {_radio_interfaces(dual, side)[radio]}\b", route), route
 
         connect = f"exec 3<>/dev/tcp/{name}/7447"
         _output(dual, side, "timeout", "5", "bash", "-c", connect)

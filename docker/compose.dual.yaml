@@ -5,27 +5,24 @@
 # radio. Both are plain internal networks here; what makes them slow or lossy is
 # applied per interface while a stack runs.
 #
-# Each interface is named after its radio, because the order in which Docker
-# numbers eth0, eth1, ... is not fixed. Each side also has one name per radio:
-# `rover` alone can resolve to either of its two addresses.
+# Each side has one name per radio, because `rover` alone can resolve to either
+# of its two addresses. The same names tell which interface is which radio: it is
+# the one that holds the address. Docker numbers eth0, eth1, ... in no fixed
+# order, and fixed interface names need Docker 28.1, which hosted runners lack.
 
 services:
   rover:
     networks: !override
       radio900:
-        interface_name: radio900
         aliases: [rover-radio900]
       radio24:
-        interface_name: radio24
         aliases: [rover-radio24]
 
   base:
     networks: !override
       radio900:
-        interface_name: radio900
         aliases: [base-radio900]
       radio24:
-        interface_name: radio24
         aliases: [base-radio24]
       ground: {}
 
