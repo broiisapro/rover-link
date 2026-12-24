@@ -44,7 +44,9 @@ class StreamReceiver:
 
     ``make_decoder(codec)`` returns a started decoder, or None when it cannot
     be started. ``write_record`` takes one ``video_rx.jsonl`` record and
-    ``send_request`` one keyframe request.
+    ``send_request`` one keyframe request; without it the stream asks for none,
+    which suits thumbnails, where every picture is a keyframe. ``stream`` is the
+    name written into every record.
     """
 
     def __init__(
@@ -52,9 +54,10 @@ class StreamReceiver:
         *,
         make_decoder: Callable[[str], Any | None],
         write_record: Callable[[dict], None],
-        send_request: Callable[[KeyframeRequest], None],
+        send_request: Callable[[KeyframeRequest], None] | None,
         log_info: Callable[[str], None],
         log_warning: Callable[[str], None],
+        stream: str = "full",
     ) -> None:
         self._make_decoder = make_decoder
         self._write_record = write_record
@@ -62,7 +65,7 @@ class StreamReceiver:
         self._log_info = log_info
         self._log_warning = log_warning
 
-        self._core = ReceiverCore()
+        self._core = ReceiverCore(stream=stream)
         self._stats = ReceiverStats()
         self._requester = KeyframeRequester()
         self._dedupe = DuplicateFilter()
@@ -125,7 +128,7 @@ class StreamReceiver:
             self._decoder = None
 
     def _request(self, request: KeyframeRequest | None) -> None:
-        if request is not None:
+        if request is not None and self._send_request is not None:
             self._send_request(request)
 
     def _ensure_decoder(self, codec: str) -> bool:
@@ -165,3 +168,9 @@ class StreamReceiver:
             t_decoded_ns,
         )
         self._write_record(record.to_json())
+
+
+def newest_picture(*receivers: StreamReceiver) -> Any | None:
+    """The most recently decoded picture of any stream, or None."""
+    pictures = [r.latest_picture for r in receivers if r.latest_picture is not None]
+    return max(pictures, key=lambda picture: picture.t_decoded_ns, default=None)
