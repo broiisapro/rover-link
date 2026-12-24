@@ -144,7 +144,7 @@ Where this note differs from the text above, the note is right.
 
   | Node | Setting | Default | What it does |
   |---|---|---|---|
-  | `heartbeat_node` | `heartbeat_hz` | 10.0 | heartbeats per second, 5 to 50 |
+  | `heartbeat_node` | `heartbeat_hz` | 10.0 | heartbeats per second, 6 to 50 |
   | `heartbeat_node` | `heartbeat_burst` | false | sends every heartbeat twice, 5 ms apart; the rover counts it once |
   | `sim_node` | `cmd_timeout_ms` | 500 | how long a command drives the rover after it was sent; 0 means no limit |
 
