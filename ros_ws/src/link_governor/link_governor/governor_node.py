@@ -10,31 +10,55 @@ science rate to ``/science_node`` through an rclpy parameter client; absent
 nodes are logged once and retried on later ticks. On the baseline profile the
 governor stays passive: no allocation, no bitrate commands, no parameter
 writes.
+
+On a profile with two radios the node also publishes ``VideoMode``: on every
+change, and once a second so that a restarted encoder learns it. Changes are
+logged to ``video_mode.jsonl``.
+
+The fields of ``GovernorSettings`` are this node's parameters, set in
+``config/params.yaml``.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import os
 
 import rclpy
+from rcl_interfaces.msg import ParameterDescriptor
+from rclpy.exceptions import ParameterException
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.parameter_client import AsyncParameterClient
 from rover_link_common.budget import load_budget
 from rover_link_common.classes import TopicClass
-from rover_link_common.events import now_ns
+from rover_link_common.events import EventWriter, now_ns, stream_path
 from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
-from rover_link_msgs.msg import BitrateCommand, BudgetAllocation, LinkQuality, ReceiverReport
+from rover_link_msgs.msg import (
+    BitrateCommand,
+    BudgetAllocation,
+    LinkQuality,
+    RadioHealth,
+    ReceiverReport,
+    ScienceSample,
+    VideoMode,
+)
 
 from link_governor.capacity import load_capacity_config
 from link_governor.governor import GovernorCore, GovernorRunner
+from link_governor.settings import GovernorSettings
 
 ALLOCATION_TOPIC = "/rl/budget/allocation"
 BITRATE_TOPIC = "/rl/video/bitrate_cmd"
 QUALITY_TOPIC = "/rl/link/quality/rover"
 REPORT_TOPIC = "/rl/video/receiver_report"
+BASE_QUALITY_TOPIC = "/rl/link/quality/base"
+SCIENCE_TOPIC = "/rl/science/sample"
+RADIO_HEALTH_TOPIC = "/rl/link/radio_health"
+MODE_TOPIC = "/rl/video/mode"
+MODE_LOG = "video_mode"
 TICK_PERIOD_S = 1.0
 STARTUP_PERIOD_S = 0.2
 SIM_NODE = "sim_node"
@@ -127,6 +151,22 @@ class RosParameterSink:
             self._logged_failure = True
 
 
+def declare_settings(node: Node) -> GovernorSettings:
+    """Declare every governor setting as a parameter and validate the values.
+
+    The parameters are read-only because the controllers are built from them
+    once: a change at run time is refused instead of silently ignored. Raises
+    ``ParameterException`` for a wrong type and ``ValueError`` for a wrong value.
+    """
+    values = {
+        field.name: node.declare_parameter(
+            field.name, field.default, ParameterDescriptor(read_only=True)
+        ).value
+        for field in dataclasses.fields(GovernorSettings)
+    }
+    return GovernorSettings(**values)
+
+
 class GovernorNode(Node):
     """The ROS wrapper around :class:`GovernorRunner`."""
 
@@ -140,9 +180,10 @@ class GovernorNode(Node):
             raise SystemExit(2)
 
         try:
+            settings = declare_settings(self)
             cfg = load_budget(profile)
             capacity_cfg = load_capacity_config(profile)
-        except ValueError as exc:
+        except (ParameterException, ValueError) as exc:
             self.get_logger().error(str(exc))
             self.destroy_node()
             rclpy.shutdown()
@@ -150,7 +191,7 @@ class GovernorNode(Node):
 
         logger = self.get_logger()
         self.runner = GovernorRunner(
-            GovernorCore(cfg, capacity_cfg=capacity_cfg),
+            GovernorCore(cfg, capacity_cfg=capacity_cfg, settings=settings),
             RosGovernorPublisher(self, profile),
             RosParameterSink(self, SIM_NODE, logger.warning),
             RosParameterSink(self, SCIENCE_NODE, logger.warning),
@@ -163,6 +204,31 @@ class GovernorNode(Node):
         qos = profile_for(TopicClass.LINK, profile)
         self.create_subscription(ReceiverReport, REPORT_TOPIC, self._on_report, qos)
         self.create_subscription(LinkQuality, QUALITY_TOPIC, self._on_link, qos)
+        if self.runner.core.science is not None:
+            self.create_subscription(
+                ScienceSample,
+                SCIENCE_TOPIC,
+                self._on_science,
+                profile_for(TopicClass.SCIENCE, profile, SCIENCE_TOPIC),
+            )
+            # topics.yaml lists only the base as a reader of this topic: the
+            # readiness check waits for every listed one, and with the setting
+            # off nobody on the rover reads it.
+            self.create_subscription(LinkQuality, BASE_QUALITY_TOPIC, self._on_base_link, qos)
+        self._mode_writer: EventWriter | None = None
+        if self.runner.core.failover is not None:
+            self._mode_pub = self.create_publisher(
+                VideoMode, MODE_TOPIC, profile_for(TopicClass.LINK, profile, MODE_TOPIC)
+            )
+            self._mode_writer = EventWriter(stream_path(MODE_LOG))
+            self._publish_mode(now_ns(), log=True)
+            self.create_subscription(
+                RadioHealth,
+                RADIO_HEALTH_TOPIC,
+                self._on_radio_health,
+                profile_for(TopicClass.LINK, profile, RADIO_HEALTH_TOPIC),
+            )
+            self.create_timer(TICK_PERIOD_S, lambda: self._publish_mode(now_ns()))
         self.create_timer(TICK_PERIOD_S, self._tick)
 
         # The encoder starts from its own parameter default, and the first
@@ -177,6 +243,13 @@ class GovernorNode(Node):
 
         if cfg.enabled:
             logger.info("governor active with the tuned budget")
+            if settings.loss_aware:
+                logger.info(
+                    "loss-aware mode on, video leaves "
+                    f"{settings.reliable_headroom_frac:.0%} of the capacity free"
+                )
+            if settings.science_floor:
+                logger.info("science reserve is held while science has data waiting")
         else:
             logger.info("budget disabled (baseline): governor stays passive")
 
@@ -192,6 +265,35 @@ class GovernorNode(Node):
 
     def _on_link(self, msg: LinkQuality) -> None:
         self._link = msg
+
+    def _on_science(self, msg: ScienceSample) -> None:
+        self.runner.core.science.note_sample(len(msg.payload), msg.t_sent_ns / 1e9, now_ns() / 1e9)
+
+    def _on_base_link(self, msg: LinkQuality) -> None:
+        self.runner.core.science.note_arrivals(float(msg.rx_kbps), now_ns() / 1e9)
+
+    def _on_radio_health(self, msg: RadioHealth) -> None:
+        stamp = now_ns()
+        failover = self.runner.core.failover
+        if failover.on_health(str(msg.radio), bool(msg.up), float(msg.rtt_ms), stamp / 1e9):
+            self._publish_mode(stamp, log=True)
+            self.get_logger().info(f"video mode {failover.mode}: {failover.reason}")
+
+    def _publish_mode(self, t_ns: int, log: bool = False) -> None:
+        failover = self.runner.core.failover
+        msg = VideoMode()
+        msg.t_ns = int(t_ns)
+        msg.mode = failover.mode
+        msg.reason = failover.reason
+        self._mode_pub.publish(msg)
+        if log:
+            self._mode_writer.write(
+                {"t_ns": int(t_ns), "mode": failover.mode, "reason": failover.reason}
+            )
+
+    def close_log(self) -> None:
+        if self._mode_writer is not None:
+            self._mode_writer.close()
 
     def _tick(self) -> None:
         if self._report is None or self._link is None:
@@ -218,6 +320,7 @@ def main() -> None:
         pass
     finally:
         if node is not None:
+            node.close_log()
             node.destroy_node()
         try_shutdown()
 
