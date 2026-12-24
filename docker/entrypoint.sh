@@ -81,9 +81,12 @@ setsid bash -c '
     rm -f "$1"
     code=0
     ros2 run rmw_zenoh_cpp rmw_zenohd || code=$?
-    [ -e "$1" ] || exit "$code"
+    if [ ! -e "$1" ]; then
+      echo "entrypoint: zenoh router exited with code $code" >&3
+      exit "$code"
+    fi
   done
-' router "$restart_flag" >>"$router_log" 2>&1 &
+' router "$restart_flag" 3>&1 >>"$router_log" 2>&1 &
 router_pid=$!
 
 for _ in $(seq 1 50); do
@@ -115,7 +118,13 @@ fi
 # forwarded, and it does not recover (eclipse-zenoh/zenoh#2864). The router then
 # logs about 90 of the lines below per second. A single burst of 15 was seen on
 # a link that went on working, so a restart takes 50 within 5 seconds.
-python3 -u - "$router_log" "$events_file" "$restart_flag" <<'PY' &
+#
+# These lines can come from the healthy router: it no longer understands what
+# the other one sends. Restarting either of the two is enough, because a new
+# router has a new ID and both then build up their routing from nothing.
+#
+# baseline stands for the stock settings, so it gets no such help.
+python3 -u - "$router_log" "$events_file" "$restart_flag" "$profile" <<'PY' &
 import json
 import os
 import re
@@ -125,10 +134,11 @@ import time
 from collections import deque
 from pathlib import Path
 
-log_path, events_path, restart_flag = sys.argv[1:4]
+log_path, events_path, restart_flag, profile = sys.argv[1:5]
 lost_track = re.compile(
     r"Cannot find link|Could not find corresponding link in routers network"
     r"|unknown link mapping|unknown routing context id|from unknown router node_id"
+    r"|unknown node mapping|Cannot find local psid for context"
 )
 LINES, WITHIN_S, PAUSE_S = 50, 5.0, 30.0
 recent = deque(maxlen=LINES)
@@ -165,7 +175,7 @@ with open(log_path, encoding="utf-8", errors="replace") as log, \
             now = time.monotonic()
             recent.append(now)
             enough = len(recent) == LINES and now - recent[0] <= WITHIN_S
-            if enough and now - last_restart > PAUSE_S:
+            if profile != "baseline" and enough and now - last_restart > PAUSE_S:
                 last_restart = now
                 recent.clear()
                 restart_router(events)
