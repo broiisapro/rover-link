@@ -177,3 +177,20 @@ outage stays behind the plan by the distance it missed.
   or low-battery behaviour; nothing consumes it yet.
 - Video, link-monitor and dashboard nodes are other epics; `sim_node` does not
   depend on them.
+
+## Correction note (24 December 2026)
+
+Where this note differs from the text above, the note is right.
+
+- **The e-stop state is repeated every second.** The table says `heartbeat_node` sends one `EStop` at startup and one per change. Since 20 October it also repeats the current state once a second (`REPUBLISH_HZ`). The baseline profile is volatile, so without the repeat a rover that joins late would never learn that a stop is engaged. `EstopGate` drops the repeats, so they produce no event.
+- **One shutdown guard for every node.** The "Guarded shutdown" entry describes the first version, copied into each node. Since 20 October all nodes call `rover_link_common.lifecycle.try_shutdown`, which treats a context that is already down as success and lets no `RuntimeError` from the shutdown call escape.
+- **New settings**, each with a comment in its package's `config/params.yaml` and read at startup:
+
+  | Node | Setting | Default | What it does |
+  |---|---|---|---|
+  | `heartbeat_node` | `heartbeat_hz` | 10.0 | heartbeats per second, 6 to 50 |
+  | `heartbeat_node` | `heartbeat_burst` | false | sends every heartbeat twice, 5 ms apart; the rover counts it once |
+  | `sim_node` | `cmd_timeout_ms` | 500 | how long a command drives the rover after it was sent; 0 means no limit |
+
+  The two heartbeat options are for lossy links. Neither has been measured on a quiet machine yet, so both are off. The 500 ms failsafe is not a setting.
+- **Every heartbeat carries the operator's e-stop state** (`estop_engaged`), as described above under "The operator's stop travels twice".
