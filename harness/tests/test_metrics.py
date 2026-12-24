@@ -1,5 +1,6 @@
 import json
 import math
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -254,3 +255,25 @@ def test_known_answer_cell_matches_expected() -> None:
     assert stall.per_min == expected["video_stalls_per_min"]
     assert stall.displayable_fps == expected["video_displayable_fps"]
     assert metrics.percentile(np.array(rtt_samples), 50) == expected["rtt_p50_ms"]
+
+
+@pytest.mark.parametrize(
+    ("events", "trips"),
+    [
+        ([("engaged", -3)], 1),  # engaged in the warm-up and never released
+        ([("engaged", -3), ("rearmed", 2), ("engaged", 4)], 2),
+        ([("engaged", -3), ("rearmed", -1)], 0),
+        ([("rearmed", -4), ("engaged", 1)], 1),
+        ([("engaged", 0)], 1),
+    ],
+)
+def test_a_failsafe_already_engaged_when_measuring_starts_is_a_trip(tmp_path, events, trips):
+    cell = tmp_path / "cell"
+    shutil.copytree(CELL_KNOWN, cell)
+    warm_ns = json.loads((cell / "condition.json").read_text())["t_warm_ns"]
+    records = [
+        {"event": f"failsafe_{name}", "t_ns": warm_ns + round(at * 1e8)} for name, at in events
+    ]
+    path = cell / "rover" / "estop_events.jsonl"
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    assert metrics.summarize_cell(cell).failsafe_trips == trips

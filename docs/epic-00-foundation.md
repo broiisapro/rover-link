@@ -39,3 +39,7 @@ Create every shared file and freeze every contract before parallel work starts, 
 - The Zenoh session-event log patterns used by the entrypoint are provisional and are re-checked in Epic 06.
 - The tuned profile's Zenoh files are still stock copies; Epic 06 tunes them.
 - Probe result on the development machine (Apple M5, Docker Desktop, kernel 6.12.76-linuxkit): **netem available**. A 100 ms egress delay raised ping RTT from about 0.5 ms to about 104 ms; Gilbert–Elliott loss and normal-distribution jitter were accepted.
+
+## Later note (24 December 2026): where CI runs
+
+The self-hosted macOS runners are gone. `host-tests`, `ros-build-test` and `integration-smoke` now run on GitHub's `ubuntu-24.04-arm` machines for every pull request that is ready for review, for every push to `main`, and by hand. They run side by side, and a fourth job, `required`, passes only when all three did. `runs/` is kept in the repository because Docker on Linux creates a missing mount source as root, and the harness could then not write into it.

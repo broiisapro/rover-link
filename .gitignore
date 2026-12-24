@@ -3,9 +3,11 @@
 .env
 runs/*
 !runs/.gitkeep
+schedules/
 .DS_Store
 results/*
 !results/published/
+!results/published-*/
 __pycache__/
 *.py[cod]
 .venv/
