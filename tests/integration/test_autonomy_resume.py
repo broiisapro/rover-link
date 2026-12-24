@@ -19,22 +19,23 @@ pytestmark = pytest.mark.docker
 ARMED = "0"
 
 
-def _stream(stack, side: str, name: str) -> list[dict]:
+def stream(stack, side: str, name: str) -> list[dict]:
     path = stack.run_dir / side / name
     text = path.read_text(encoding="utf-8") if path.is_file() else ""
     return [json.loads(line) for line in text.splitlines(keepends=True) if line.endswith("\n")]
 
 
-def _wait_for_mode(stack, mode: str, timeout_s: float) -> dict:
+def wait_for_mode(stack, mode: str, timeout_s: float) -> dict:
     deadline = time.monotonic() + timeout_s
     seen: list[dict] = []
     while time.monotonic() < deadline:
-        seen = _stream(stack, "rover", "mode_events.jsonl")
+        seen = stream(stack, "rover", "mode_events.jsonl")
         if seen and seen[-1]["mode"] == mode:
             return seen[-1]
         time.sleep(0.2)
     log = stack.run_dir / "rover" / "mode_manager.log"
-    raise AssertionError(f"no {mode} within {timeout_s} s: {seen}\n{log.read_text()[-2000:]}")
+    said = log.read_text()[-2000:] if log.is_file() else ""
+    raise AssertionError(f"no {mode} within {timeout_s} s: {seen}\n{said}")
 
 
 def _moving(state: dict[str, str]) -> bool:
@@ -55,7 +56,7 @@ def test_no_teleop_after_autonomy_without_ack(stack) -> None:
     wait_until_armed(stack)
     run = "ros2 run rover_autonomy mode_manager_node > $RL_RUN_DIR/rover/mode_manager.log 2>&1"
     assert stack.compose("exec", "-d", "rover", "sh", "-c", run).returncode == 0
-    _wait_for_mode(stack, "TELEOP", timeout_s=30.0)
+    wait_for_mode(stack, "TELEOP", timeout_s=30.0)
     _wait_until_moving(stack)
     time.sleep(5.0)  # some good driving, for a breadcrumb
 
@@ -63,7 +64,7 @@ def test_no_teleop_after_autonomy_without_ack(stack) -> None:
     for side, dev in devices.items():
         cut = stack.exec(side, "tc", "qdisc", "add", "dev", dev, "root", "netem", "loss", "100%")
         assert cut.returncode == 0, cut.stderr
-    held = _wait_for_mode(stack, "AUTONOMY_HOLD", timeout_s=20.0)
+    held = wait_for_mode(stack, "AUTONOMY_HOLD", timeout_s=20.0)
     assert held["reason"] == "return failed: navigation is not installed"
     for side, dev in devices.items():
         assert stack.exec(side, "tc", "qdisc", "del", "dev", dev, "root").returncode == 0
@@ -78,7 +79,7 @@ def test_no_teleop_after_autonomy_without_ack(stack) -> None:
         assert not _moving(state), state
     fresh = [
         record
-        for record in _stream(stack, "rover", "teleop_rx.jsonl")
+        for record in stream(stack, "rover", "teleop_rx.jsonl")
         if record["t_recv_ns"] > watch_ns and not record["stale"]
     ]
     assert len(fresh) > 60, "hardly any command arrived, so this proves nothing"
@@ -96,13 +97,13 @@ def test_no_teleop_after_autonomy_without_ack(stack) -> None:
     )
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
     assert "RESUMED: the operator has control" in resumed.stdout
-    assert _wait_for_mode(stack, "TELEOP", timeout_s=5.0)["reason"] == "resumed by me"
+    assert wait_for_mode(stack, "TELEOP", timeout_s=5.0)["reason"] == "resumed by me"
     _wait_until_moving(stack)
 
-    modes = [event["mode"] for event in _stream(stack, "rover", "mode_events.jsonl")]
+    modes = [event["mode"] for event in stream(stack, "rover", "mode_events.jsonl")]
     assert modes == ["TELEOP", "LINK_DEGRADED", "AUTONOMY_RETURN", "AUTONOMY_HOLD", "TELEOP"]
     for name in ("mode_events.jsonl", "breadcrumbs.jsonl"):
-        records = _stream(stack, "rover", name)
+        records = stream(stack, "rover", name)
         assert records, name
         for record in records:
             schemas.OPTIONAL_STREAMS[name].model_validate(record)
