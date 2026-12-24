@@ -190,3 +190,29 @@ topics:
     sub: [base, rover]
     radio: radio24
     wait_ready: false
+
+  # Sent once, when the operator takes control back. Its class is latched, but
+  # this topic is not (see the overrides in the tuned qos_profiles.yaml).
+  - name: /rl/autonomy/resume
+    type: rover_link_msgs/msg/ResumeTeleop
+    class: estop
+    pub: base
+    pub_node: rover_teleop/resume_node
+    sub: [rover]
+    wait_ready: false
+
+  - name: /rl/autonomy/mode
+    type: rover_link_msgs/msg/LinkMode
+    class: telemetry
+    pub: rover
+    pub_node: rover_autonomy/mode_manager_node
+    sub: [rover, base]
+    wait_ready: false
+
+  - name: /rl/autonomy/breadcrumbs
+    type: rover_link_msgs/msg/Breadcrumb
+    class: telemetry
+    pub: rover
+    pub_node: rover_autonomy/mode_manager_node
+    sub: [base]
+    wait_ready: false
