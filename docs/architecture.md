@@ -47,6 +47,20 @@ These are defined but nothing publishes them yet.
 - `configs/topics.yaml` has two optional fields. `radio` (`radio900` or `radio24`) pins a topic to one radio on a two-radio profile, whatever its class says; single-radio profiles ignore it. `wait_ready: false` marks a topic a healthy stack may stay silent on, so `ready.sh` does not wait for it; every topic in this table has it, and so does `/rl/video/keyframe_request`.
 - `schemas.py` lists the logs every cell has in `STREAMS`, and those a cell has only when the feature that writes them ran in `OPTIONAL_STREAMS`: `radio_health.jsonl` and `video_mode.jsonl`. `video_tx` and `video_rx` records may carry `stream` (`full`, the default, or `thumbnail`) and error-correction counts; `condition.json` may carry `variant`, `params_override`, `networks` and `events`.
 
+### Topics for handing over to autonomy
+
+Defined like the topics above, with nothing publishing them yet and `wait_ready: false`.
+
+| Topic | Message | Class | From → to |
+|---|---|---|---|
+| `/rl/autonomy/resume` | `ResumeTeleop`: the operator takes control back | estop | base → rover |
+| `/rl/autonomy/mode` | `LinkMode`: `TELEOP`, `LINK_DEGRADED`, `AUTONOMY_HOLD` or `AUTONOMY_RETURN`, why, and where the rover is heading | telemetry | rover → rover, base |
+| `/rl/autonomy/breadcrumbs` | `Breadcrumb`: a place where the link was good | telemetry | rover → base |
+
+- `/rl/autonomy/resume` is reliable like the rest of its class but not latched. A latched resume would reach a node that starts or reconnects later and hand control back without a new decision.
+- The telemetry class is best effort and keeps only the newest message, so a single `LinkMode` can be lost. Its publisher has to repeat the current mode.
+- Their logs are `mode_events.jsonl` and `breadcrumbs.jsonl`, both in `OPTIONAL_STREAMS`.
+
 ## Zenoh configuration facts (verified at kickoff against the rmw_zenoh 0.2.11 default configs)
 
 - Per-key overrides live under `qos.publication[]` with `key_exprs: [...]` and `config: {congestion_control, priority, express, reliability, allowed_destination}`. They apply to publications made by the session that loads the config, so they belong in the **session** config used by the nodes.
