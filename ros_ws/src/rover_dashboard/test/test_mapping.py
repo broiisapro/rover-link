@@ -19,7 +19,16 @@ from rover_dashboard.mapping import (
     EntityMapper,
     thumbnail_array,
 )
-from rover_link_msgs.msg import LinkQuality, RoverState, VideoFrame, VideoStats
+from rover_link_msgs.msg import (
+    Breadcrumb,
+    LinkMode,
+    LinkQuality,
+    RadioHealth,
+    RoverState,
+    VideoFrame,
+    VideoMode,
+    VideoStats,
+)
 
 T0 = 1_700_000_000_000_000_000
 
@@ -234,3 +243,24 @@ def test_worker_logs_submitted_messages_and_ticks_class_rates() -> None:
     assert "/rover/trajectory" in recorder.paths()
     assert "/classes/rx_hz/telemetry" in recorder.paths()
     assert logger.errors == 0
+
+
+def test_new_states_map_from_the_real_messages() -> None:
+    """The other tests for these use stand-ins; this one notices a renamed field."""
+    recorder = FakeRecorder()
+    mapper = EntityMapper(recorder)
+
+    radio = RadioHealth(radio="radio24", up=True, loss_pct=5.0, rtt_ms=11.0)
+    mapper.handle("/rl/link/radio_health", "link", radio, T0)
+    mapper.handle("/rl/video/mode", "link", VideoMode(mode="thumbnail", reason="outage"), T0)
+    mode = LinkMode(mode="AUTONOMY_RETURN", target_x=4.0, target_y=-1.0)
+    mapper.handle("/rl/autonomy/mode", "telemetry", mode, T0)
+    mapper.handle("/rl/autonomy/breadcrumbs", "telemetry", Breadcrumb(x=4.0, y=-1.0), T0)
+
+    assert recorder.scalar("/link/radio/radio24/up") == 1.0
+    assert recorder.text("/video/mode") == "thumbnail: outage"
+    assert recorder.text("/rover/mode") == "AUTONOMY_RETURN"
+    goal = recorder.entity("/rover/nav_goal")
+    assert goal.positions.as_arrow_array().to_pylist() == [[4.0, -1.0]]
+    crumbs = recorder.entity("/rover/breadcrumbs")
+    assert crumbs.positions.as_arrow_array().to_pylist() == [[4.0, -1.0]]
