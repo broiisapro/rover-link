@@ -52,13 +52,13 @@ def wait_until_armed(stack, timeout_s: float = 90.0) -> None:
     raise AssertionError(f"the rover never armed: {state}")
 
 
-def _interface(stack, side: str) -> str:
+def interface(stack, side: str) -> str:
     result = stack.exec(
         side, "sh", "-c", f"ip -o route get $(getent hosts {PEER[side]} | cut -d' ' -f1)"
     )
-    interface = parse_interface(result.stdout)
-    assert interface, f"{side}: no interface in {result.stdout!r} {result.stderr!r}"
-    return interface
+    name = parse_interface(result.stdout)
+    assert name, f"{side}: no interface in {result.stdout!r} {result.stderr!r}"
+    return name
 
 
 def _block_tcp(stack, side: str, dev: str) -> None:
@@ -121,7 +121,7 @@ def _operator_sets(stack, engaged: bool) -> int:
 
 def test_estop_arrives_by_heartbeat_when_the_command_cannot(stack) -> None:
     wait_until_armed(stack)
-    devices = {side: _interface(stack, side) for side in PEER}
+    devices = {side: interface(stack, side) for side in PEER}
 
     try:
         for side, dev in devices.items():
