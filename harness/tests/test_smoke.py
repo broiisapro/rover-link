@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import subprocess
@@ -56,8 +57,59 @@ def test_required_job_waits_for_every_other_job() -> None:
 
     # A job missing from `needs` could fail without blocking a merge.
     assert set(required["needs"]) == set(jobs)
-    # Without always() a failed job would skip `required` instead of failing it.
-    assert "always()" in required["if"]
+    # Skipped counts as passed on GitHub. So it has to run after a failed job, and
+    # on a draft, where every other job is skipped.
+    assert required["if"] == "always()"
+
+
+@pytest.mark.parametrize(
+    ("results", "passes"),
+    [
+        (["success", "success"], True),
+        (["success", "failure"], False),
+        (["success", "cancelled"], False),
+        (["success", "skipped"], False),
+        ([], False),
+    ],
+)
+def test_required_job_passes_only_when_every_job_did(results: list[str], passes: bool) -> None:
+    """Runs the step's own script on made-up results."""
+    (step,) = _ci_workflow()["jobs"]["required"]["steps"]
+    needs = {f"job{number}": {"result": result} for number, result in enumerate(results)}
+    env = {**os.environ, "NEEDS": json.dumps(needs)}
+    ran = subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True)
+    assert (ran.returncode == 0) is passes
+
+
+@pytest.mark.parametrize(
+    ("code", "says", "expected"),
+    [
+        (0, "netem: available", "available=true"),
+        (2, "netem: unavailable", "available=false"),
+        # What a missing command and an unknown subcommand look like.
+        (2, "", None),
+        (1, "", None),
+        (0, "", None),
+        (0, "netem: unavailable", None),
+        (2, "netem: available", None),
+    ],
+)
+def test_a_broken_netem_probe_fails_the_job(
+    tmp_path: Path, code: int, says: str, expected: str | None
+) -> None:
+    fake = tmp_path / "uv"
+    fake.write_text(f"#!/bin/sh\necho '{says}'\nexit {code}\n", encoding="utf-8")
+    fake.chmod(0o755)
+    output = tmp_path / "output"
+    output.touch()
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "GITHUB_OUTPUT": str(output),
+    }
+    ran = subprocess.run([CI_WORKFLOW.parents[1] / "probe-netem.sh"], env=env, capture_output=True)
+    assert (ran.returncode == 0) is (expected is not None)
+    assert output.read_text(encoding="utf-8").strip() == (expected or "")
 
 
 STACK_JOBS = ("ros-build-test", "integration-smoke")
@@ -83,9 +135,19 @@ def _decide(tmp_path: Path, changed: list[str], event: str = "pull_request") -> 
 
     (step,) = [s for s in _ci_workflow()["jobs"]["changes"]["steps"] if s.get("id") == "decide"]
     output = tmp_path / "output"
-    env = {**os.environ, "EVENT": event, "GITHUB_OUTPUT": str(output)}
+    summary = tmp_path / "summary"
+    summary.touch()
+    env = {
+        **os.environ,
+        "EVENT": event,
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }
     subprocess.run(["bash", "-e", "-c", step["run"]], cwd=repo, env=env, check=True)
-    return output.read_text(encoding="utf-8").strip()
+    decision = output.read_text(encoding="utf-8").strip()
+    # A run that tested nothing has to say so.
+    assert ("was not tested" in summary.read_text(encoding="utf-8")) is (decision == "stack=false")
+    return decision
 
 
 @pytest.mark.parametrize(
@@ -122,13 +184,26 @@ def test_main_and_manual_runs_never_skip(tmp_path: Path, event: str) -> None:
     assert _decide(tmp_path, ["docs/architecture.md"], event) == "stack=true"
 
 
-def test_skipping_happens_in_steps_so_every_job_reports() -> None:
+def test_stack_steps_are_skipped_only_on_a_clear_no() -> None:
+    """The conditions word for word: a slip in one could skip every test, still green."""
     jobs = _ci_workflow()["jobs"]
+    assert jobs["changes"]["outputs"] == {"stack": "${{ steps.decide.outputs.stack }}"}
+    stack = "needs.changes.outputs.stack != 'false'"
+    special = {
+        "load sch_netem and probe again": "steps.probe.outputs.available == 'false'",
+        "integration tests": f"{stack} && steps.netem.outputs.available != 'false'",
+        "integration tests that do not need netem": "steps.netem.outputs.available == 'false'",
+        "smoke gate": f"{stack} && steps.netem.outputs.available != 'false'",
+        "keep the measurements of a failed gate": ("failure() && steps.gate.outcome == 'failure'"),
+        "summary": f"always() && {stack}",
+    }
     for name in STACK_JOBS:
         assert jobs[name]["needs"] == "changes"
         assert "needs.changes" not in jobs[name]["if"], f"{name} would be skipped as a whole"
         for step in jobs[name]["steps"]:
-            assert "if" in step, f"{name}: {step.get('name', step.get('uses'))} always runs"
+            assert step["if"] == special.get(step.get("name"), stack), step
+    ids = {step["id"] for step in jobs["integration-smoke"]["steps"] if "id" in step}
+    assert {"probe", "modprobe", "netem"} <= ids
 
 
 def test_runners_without_netem_skip_every_test_that_impairs_the_link() -> None:
