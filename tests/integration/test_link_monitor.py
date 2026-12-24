@@ -44,8 +44,12 @@ EXPECTED_QUALITY_HZ = 2.0
 # reports at all for tens of seconds under host load; 40 kbit/s and below
 # black the reports out.
 TIER_STEP_CAP_KBIT = 70
+TIER_START_DEADLINE_S = 30.0
 TIER_CAP_DEADLINE_S = 70.0
 TIER_RECOVERY_DEADLINE_S = 40.0
+# How much longer than a deadline the test keeps polling. The verdict comes
+# from logged timestamps, so this only bounds the wait for a missing event.
+POLL_SLACK_S = 60.0
 
 
 def _read_quality(run_dir: Path, side: str) -> list[dict]:
@@ -388,26 +392,116 @@ def _read_jsonl(path: Path) -> list[dict]:
     return records
 
 
-def _latest_telemetry_tier(run_dir: Path, not_before_ns: int = 0) -> float | None:
-    records = [
-        record
-        for record in _read_jsonl(run_dir / "rover" / "telemetry_tx.jsonl")
-        if record.get("t_sent_ns", 0) > not_before_ns
-    ]
-    if not records:
-        return None
-    return float(records[-1]["tier_hz"])
+def _poll(read, timeout_s: float, interval_s: float = 1.0):
+    """Return the first non-None ``read()``, or None after ``timeout_s``.
+
+    One read always happens after the timeout, so a test process that was not
+    scheduled for a while still sees everything that was logged meanwhile.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        expired = time.monotonic() >= deadline
+        value = read()
+        if value is not None or expired:
+            return value
+        time.sleep(interval_s)
+
+
+def _exec_stamped(stack, side: str, *cmd: str) -> subprocess.CompletedProcess:
+    """Run ``cmd`` in a container and print that container's clock right after it.
+
+    The logs are stamped with the containers' wall clock. The host's clock can
+    differ from it (Docker runs in a virtual machine on macOS) and is read
+    only after ``docker exec`` returns, which takes seconds on a busy machine.
+    Both containers share one kernel, so a stamp from either side can be
+    compared with the logs of both.
+    """
+    return stack.exec(side, "sh", "-c", '"$@" && date +%s%N', "sh", *cmd, timeout=60.0)
+
+
+def _stamp_ns(result: subprocess.CompletedProcess) -> int:
+    assert result.returncode == 0, f"{result.args}: {result.stderr}"
+    return int(result.stdout)
+
+
+def _first_tier(records: list[dict], after_ns: int, matches) -> dict | None:
+    """The first telemetry sample sent after ``after_ns`` whose tier matches."""
+    for record in records:
+        if record["t_sent_ns"] > after_ns and matches(float(record["tier_hz"])):
+            return record
+    return None
+
+
+def _check_tier_reaction(
+    records: list[dict], after_ns: int, start_ns: int, matches, limit_s: float, failure: str
+) -> None:
+    """Require a matching sample after ``after_ns``, at most ``limit_s`` past ``start_ns``.
+
+    The tier is logged only with a telemetry sample, so the logged time trails
+    the real change by up to one sample period (0.5 s at 2 Hz). That delay
+    counts against the limit.
+    """
+    end = "the telemetry log is empty"
+    if records:
+        end = (
+            f"the log ends at {records[-1]['tier_hz']} Hz, "
+            f"{(records[-1]['t_sent_ns'] - start_ns) / 1e9:.1f} s in"
+        )
+    found = _first_tier(records, after_ns, matches)
+    assert found is not None, f"{failure} within {limit_s:.0f} s: never seen; {end}"
+    took_s = (found["t_sent_ns"] - start_ns) / 1e9
+    assert took_s <= limit_s, f"{failure} within {limit_s:.0f} s: took {took_s:.1f} s; {end}"
+
+
+def _check_tier_step_down(records: list[dict], first_capped_ns: int, capped_ns: int) -> None:
+    """The tier was 10 Hz when the cap arrived and fell below it in time.
+
+    A slow test process can leave seconds between capping the two sides, so a
+    step counts from the first side on, while the deadline runs from the
+    second, when the whole cap is in place.
+    """
+    before = [record for record in records if record["t_sent_ns"] <= first_capped_ns]
+    assert before and before[-1]["tier_hz"] == 10.0, (
+        f"telemetry was not at 10 Hz when the cap was applied: {before[-1:]}"
+    )
+    _check_tier_reaction(
+        records,
+        first_capped_ns,
+        capped_ns,
+        lambda tier_hz: tier_hz < 10.0,
+        TIER_CAP_DEADLINE_S,
+        f"telemetry tier did not step down at a {TIER_STEP_CAP_KBIT} kbit/s cap",
+    )
+
+
+def _check_tier_recovery(records: list[dict], cleared_ns: int) -> None:
+    _check_tier_reaction(
+        records,
+        cleared_ns,
+        cleared_ns,
+        lambda tier_hz: tier_hz == 10.0,
+        TIER_RECOVERY_DEADLINE_S,
+        "telemetry tier did not return to 10 Hz after the cap was removed",
+    )
 
 
 @pytest.mark.docker
 def test_telemetry_tier_steps_down_and_recovers_under_low_cap(stack):
     """A low cap starves telemetry, steps the tier down, and recovery restores it.
 
-    The cap is above the blackout point on purpose: the tier step has to come
-    from the governor starving the telemetry allocation while receiver reports
-    still arrive, not from a link where every report is lost, and the test
-    checks both halves. The applied qdisc is removed in ``finally`` so the
-    science-pacing test's clean-link assumption survives a failure here.
+    The cap is above the blackout point on purpose: the tier step is meant to
+    come from the governor starving the telemetry allocation while receiver
+    reports still arrive, not from a link where every report is lost.
+
+    Deadlines are judged on the timestamps in ``telemetry_tx.jsonl``, so a slow
+    test process cannot fail them. A busy machine can still fail this test by
+    changing the system itself: the governor may tick late, and it reads any
+    50 % rise of the RTT as a queue, including one caused by late scheduling of
+    the probes, which can hold the capacity down after the cap is gone. Those are
+    real late reactions and stay failures.
+
+    The applied qdisc is removed in ``finally`` so the science-pacing test's
+    clean-link assumption survives a failure here.
     """
     _wait_for_ready(stack)
     peers = {"rover": "base", "base": "rover"}
@@ -415,42 +509,36 @@ def test_telemetry_tier_steps_down_and_recovers_under_low_cap(stack):
         side: _iface(stack, side, _peer_ip(stack, side, peer)) for side, peer in peers.items()
     }
 
-    deadline = time.monotonic() + 30.0
-    while time.monotonic() < deadline and _latest_telemetry_tier(stack.run_dir) != 10.0:
-        time.sleep(1.0)
-    assert _latest_telemetry_tier(stack.run_dir) == 10.0, "telemetry did not start at 10 Hz"
+    def telemetry() -> list[dict]:
+        return _read_jsonl(stack.run_dir / "rover" / "telemetry_tx.jsonl")
 
+    started_ns = _stamp_ns(_exec_stamped(stack, "rover", "true"))
+    _poll(
+        lambda: _first_tier(telemetry(), started_ns, lambda tier_hz: tier_hz == 10.0),
+        TIER_START_DEADLINE_S + POLL_SLACK_S,
+    )
+    _check_tier_reaction(
+        telemetry(),
+        started_ns,
+        started_ns,
+        lambda tier_hz: tier_hz == 10.0,
+        TIER_START_DEADLINE_S,
+        "telemetry did not start at 10 Hz",
+    )
+
+    netem = ("netem", "rate", f"{TIER_STEP_CAP_KBIT}kbit", "limit", "30")
     try:
-        for side, iface in ifaces.items():
-            applied = stack.exec(
-                side,
-                "tc",
-                "qdisc",
-                "replace",
-                "dev",
-                iface,
-                "root",
-                "netem",
-                "rate",
-                f"{TIER_STEP_CAP_KBIT}kbit",
-                "limit",
-                "30",
-                timeout=30.0,
+        capped = [
+            _stamp_ns(
+                _exec_stamped(stack, side, "tc", "qdisc", "replace", "dev", iface, "root", *netem)
             )
-            assert applied.returncode == 0, f"{side}: {applied.stderr}"
-        capped_ns = time.time_ns()
-
-        tier: float | None = None
-        deadline = time.monotonic() + TIER_CAP_DEADLINE_S
-        while time.monotonic() < deadline:
-            tier = _latest_telemetry_tier(stack.run_dir, capped_ns)
-            if tier is not None and tier < 10.0:
-                break
-            time.sleep(1.0)
-        assert tier is not None and tier < 10.0, (
-            f"telemetry tier stayed at {tier} Hz for {TIER_CAP_DEADLINE_S:.0f} s at a "
-            f"{TIER_STEP_CAP_KBIT} kbit/s cap"
+            for side, iface in ifaces.items()
+        ]
+        _poll(
+            lambda: _first_tier(telemetry(), min(capped), lambda tier_hz: tier_hz < 10.0),
+            TIER_CAP_DEADLINE_S + POLL_SLACK_S,
         )
+        _check_tier_step_down(telemetry(), min(capped), max(capped))
 
         # The cap choice above is what keeps this a live-link check: 70 kbit/s
         # was the lowest cap measured to starve telemetry while still carrying
@@ -459,18 +547,14 @@ def test_telemetry_tier_steps_down_and_recovers_under_low_cap(stack):
         # reliably grant, so the liveness evidence stays in the measurement
         # recorded with the cap rather than in a flaky assertion here.
     finally:
-        for side, iface in ifaces.items():
-            stack.exec(side, "tc", "qdisc", "del", "dev", iface, "root", timeout=30.0)
+        removed = [
+            _exec_stamped(stack, side, "tc", "qdisc", "del", "dev", iface, "root")
+            for side, iface in ifaces.items()
+        ]
 
-    cleared_ns = time.time_ns()
-    recovered: float | None = None
-    deadline = time.monotonic() + TIER_RECOVERY_DEADLINE_S
-    while time.monotonic() < deadline:
-        recovered = _latest_telemetry_tier(stack.run_dir, cleared_ns)
-        if recovered == 10.0:
-            break
-        time.sleep(1.0)
-    assert recovered == 10.0, (
-        f"telemetry tier stayed at {recovered} Hz for {TIER_RECOVERY_DEADLINE_S:.0f} s "
-        "after the cap was removed"
+    cleared_ns = max(_stamp_ns(result) for result in removed)
+    _poll(
+        lambda: _first_tier(telemetry(), cleared_ns, lambda tier_hz: tier_hz == 10.0),
+        TIER_RECOVERY_DEADLINE_S + POLL_SLACK_S,
     )
+    _check_tier_recovery(telemetry(), cleared_ns)
