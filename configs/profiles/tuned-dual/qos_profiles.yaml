@@ -1,5 +1,5 @@
-# Two radios: like `tuned`, except for the two priorities below. The priority
-# also decides the radio, see endpoints.yaml.
+# Two radios: like `tuned`, except for science, video and the radio24 probe. The
+# priority also decides the radio, see endpoints.yaml.
 classes:
   estop:
     reliability: reliable
@@ -28,14 +28,16 @@ classes:
     zenoh_priority: data_high
     congestion_control: drop
 
+  # Must not block. The router waits for a blocked message, and everything else
+  # waits with it: with radio24 dead, the e-stop on radio900 stopped as well.
   science:
     reliability: reliable
     history: keep_last
     depth: 10
     durability: volatile
     deadline_ms: null
-    zenoh_priority: data
-    congestion_control: block
+    zenoh_priority: data_low
+    congestion_control: drop
 
   # Small pictures sent while the full stream cannot get through. Only the
   # newest matters, and they go ahead of full video.

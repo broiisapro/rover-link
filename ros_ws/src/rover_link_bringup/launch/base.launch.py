@@ -1,7 +1,7 @@
 """Base-side nodes for Rover Link.
 
-NODES is the source of truth for this side's node list, so later workstreams
-only change node bodies, not this file.
+NODES is the source of truth for this side's node list, so later work
+only changes node bodies, not this file.
 """
 
 from launch import LaunchDescription

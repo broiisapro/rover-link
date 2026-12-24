@@ -1,0 +1,17 @@
+# The Rover Link image plus Nav2, for driving on without an operator. Kept apart
+# from the main image because Nav2's bringup package also installs a simulator.
+# Build it with `make image-nav`.
+ARG BASE_IMAGE=rover-link:dev
+FROM ${BASE_IMAGE}
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ros-jazzy-navigation2 \
+      ros-jazzy-nav2-bringup \
+      ros-jazzy-nav2-loopback-sim \
+ && rm -rf /var/lib/apt/lists/*
+
+# The base image recorded its packages before these were added.
+RUN dpkg -l > /opt/rl/dpkg.txt

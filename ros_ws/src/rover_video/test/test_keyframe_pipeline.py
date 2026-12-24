@@ -1,4 +1,4 @@
-"""End-to-end keyframe recovery through the production encoder (decision K48).
+"""End-to-end keyframe recovery through the production encoder.
 
 Access units are dropped to create a frame-sequence gap. With a request the
 encoder forces a keyframe and displayable frames resume within three frame

@@ -25,7 +25,9 @@ SCRIPT = ROOT / "scripts" / "quiet-session.sh"
 
 UPTIME = r"""
 { read -r load; IFS= read -r -d '' rest; } < "$FAKE/loads"
-[ -z "$rest" ] || printf '%s' "$rest" > "$FAKE/loads"
+# Whole or not at all: the watcher is killed at any moment, also in the middle of this.
+new="$FAKE/loads.$$"
+[ -z "$rest" ] || { printf '%s' "$rest" > "$new" && mv -f "$new" "$FAKE/loads"; }
 if [ -e "$FAKE/linux" ]; then
   echo " 10:00:00 up 1 day,  2 users,  load average: $load, 9.00, 9.00"
 else
@@ -35,6 +37,11 @@ fi
 
 DOCKER = r"""
 echo "docker $*" >> "$FAKE/calls"
+case "$*" in
+  *" down "*)
+    if [ -e "$FAKE/slow-down" ]; then touch "$FAKE/holding"; sleep 0.5; fi
+    [ ! -e "$FAKE/fail-down" ] || exit 1 ;;
+esac
 project=${4##*=}
 case "$*" in
   "info --format"*) echo "29.6.1 10 16747835392" ;;
@@ -365,6 +372,61 @@ def test_stop_and_resume(session, sent, code):
     assert len(session.calls("measured")) == len(set(session.calls("measured"))) == 6
     assert len(session.calls("make image")) == 1
     assert session.history()[1]["cells"] == "1"
+
+
+def test_a_signal_before_the_project_is_known_touches_no_stack(session):
+    """With an empty project name, compose takes the folder's: somebody else's stack."""
+    session.planned({"name": "a", "command": "true", "minutes": 1})
+    assert session.run().returncode == 0
+    slow = 'touch "$FAKE/holding"; sleep 0.5; exec /usr/bin/cksum "$@"'
+    (session.tmp / "bin/cksum").write_text(f"#!/bin/bash\n{slow}\n")
+    (session.tmp / "bin/cksum").chmod(0o755)
+    (session.fake / "calls").write_text("")
+    process = start_and_hold(session, "--resume")
+    process.send_signal(signal.SIGINT)
+    output = process.communicate(timeout=20)[0]
+    assert process.returncode != 0, output
+    assert [call for call in session.calls("docker") if " down" in call] == []
+
+
+def test_a_command_that_ended_is_not_repeated_after_a_stop(session):
+    # Stopped while the stack comes down: the command has its result already.
+    command = 'echo ran >> "$FAKE/calls"; touch "$FAKE/slow-down"; false'
+    session.planned({"name": "check", "command": command, "minutes": 1}, sweep_block("one"))
+    process = start_and_hold(session)
+    process.send_signal(signal.SIGTERM)
+    output = process.communicate(timeout=20)[0]
+    assert process.returncode == 143, output
+    (session.fake / "slow-down").unlink()
+    result = session.run("--resume")
+    assert result.returncode == 1, result.stdout
+    assert session.calls("ran") == ["ran"]
+    assert session.results() == [("check", "failed"), ("one", "ok")]
+    assert (session.out / "results/check/block.json").exists()
+
+
+def test_a_stack_that_stays_is_a_failure(session):
+    session.planned({"name": "a", "command": 'touch "$FAKE/fail-down"', "minutes": 1})
+    result = session.run()
+    assert result.returncode == 1, result.stdout
+    assert session.results() == [("a", "ok")]
+    assert "- a: its stack could not be brought down" in session.summary()
+    assert "every block ran to its end" not in session.summary()
+    # Nothing is left once it is gone.
+    (session.fake / "fail-down").unlink()
+    assert session.run("--resume").returncode == 0
+    assert "could not be brought down" not in session.summary()
+
+
+def test_every_session_has_an_image_of_its_own(session):
+    # With one name for all, a second session's build takes the first one's image away.
+    session.planned({"name": "a", "command": "true", "minutes": 1})
+    assert session.run().returncode == 0
+    session.out, session.work = session.tmp / "out2", session.tmp / "work2"
+    assert session.run().returncode == 0
+    names = [call.split()[2] for call in session.calls("make image")]
+    assert len(set(names)) == 2
+    assert all(name.startswith("RL_IMAGE=rover-link:quiet-") for name in names)
 
 
 def test_a_session_started_in_the_background_interrupts_its_sweep(session):

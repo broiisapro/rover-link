@@ -9,6 +9,10 @@ FROM --platform=linux/arm64 ros:jazzy-ros-base-noble@sha256:ec00a06df4f573a86e43
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # --- apt packages ----------------------------------------------------------
+# The two Zenoh packages are pinned: the baseline profile is a copy of their
+# stock configs, and results from different versions cannot be compared. The
+# ROS repository keeps only its newest version, so this step fails once a newer
+# one is out. docs/architecture.md says what to do then.
 COPY docker/apt-packages.txt /opt/rl/apt-packages.txt
 RUN apt-get update \
  && xargs -a /opt/rl/apt-packages.txt apt-get install -y --no-install-recommends \
@@ -22,8 +26,8 @@ COPY --from=ghcr.io/astral-sh/uv:0.11.26@sha256:3d868e555f8f1dbc324afa005066cd11
 COPY docker/requirements-ros.txt /opt/rl/requirements-ros.txt
 RUN uv pip install --system --break-system-packages -r /opt/rl/requirements-ros.txt
 
-# Record installed versions for the run metadata (apt versions drift with ROS
-# syncs, so they are recorded rather than pinned).
+# Record installed versions for the run metadata (all apt versions but the two
+# Zenoh ones drift with ROS syncs, so they are recorded rather than pinned).
 RUN dpkg -l > /opt/rl/dpkg.txt && uv pip list --system > /opt/rl/pip.txt
 
 # --- ROS workspace ---------------------------------------------------------
@@ -40,8 +44,11 @@ COPY docker/test-ros.sh /opt/rl/test-ros.sh
 COPY docker/entrypoint.sh /opt/rl/entrypoint.sh
 COPY docker/ready.py /opt/rl/ready.py
 COPY docker/ready.sh /opt/rl/ready.sh
+COPY docker/trace_player /opt/rl/trace_player
+COPY docker/rl-trace-player.sh /usr/local/bin/rl-trace-player
 
-RUN chmod +x /opt/rl/env.sh /usr/local/bin/ros2 /opt/rl/test-ros.sh /opt/rl/entrypoint.sh /opt/rl/ready.py /opt/rl/ready.sh
+RUN chmod +x /opt/rl/env.sh /usr/local/bin/ros2 /opt/rl/test-ros.sh /opt/rl/entrypoint.sh /opt/rl/ready.py /opt/rl/ready.sh \
+    /usr/local/bin/rl-trace-player
 
 ENV RMW_IMPLEMENTATION=rmw_zenoh_cpp \
     RL_CONFIG_DIR=/opt/rl/configs

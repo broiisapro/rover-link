@@ -86,8 +86,8 @@ def test_unavailable_path(tmp_path, capsys):
     code = probe.main(run=runner, repo_root=tmp_path, attempts=1)
 
     lines = capsys.readouterr().out.splitlines()
-    assert code == 0
-    assert lines[0] == "netem: unavailable -> backend=relay"
+    assert code == probe.UNAVAILABLE == 2  # 1 means the probe itself could not run
+    assert lines[0] == "netem: unavailable"
     assert lines[1] == "detail: RTNETLINK answers: Operation not permitted"
 
 

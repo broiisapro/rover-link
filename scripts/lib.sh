@@ -331,6 +331,8 @@ image_id() { docker image inspect "$1" --format '{{.Id}}' 2>/dev/null; }
 
 compose_down() { # only ever this session's own project
   local file log="${SESSION_LOG:-/dev/null}" left args
+  # Compose would take the name of the folder instead, which is somebody else's.
+  if [ -z "$PROJECT" ]; then return 0; fi
   if [ ! -f "$CLONE/docker/compose.yaml" ]; then return 0; fi
   args=(compose -p "$PROJECT" --project-directory "$CLONE" -f "$CLONE/docker/compose.yaml")
   for file in $OVERLAYS; do args+=(-f "$CLONE/$file"); done
