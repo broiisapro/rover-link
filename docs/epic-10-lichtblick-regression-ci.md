@@ -57,7 +57,7 @@ These numbers describe the machines and are no results of this project. Results 
 
 ## Deviations from the plan
 
-- The dashboard has the panels of the recorded view with two differences. Message rates are listed for each topic instead of plotted for each class, and the pose arrow is not drawn.
+- The dashboard has the panels of the recorded view with these differences. Message rates are listed for each topic instead of plotted for each class. The pose arrow is not drawn. The received rate is everything the base receives, not only video. With error correction on, the encoder's target stays empty, because the panel reads it from `/rl/video/frames`.
 - The weekly comparison does not run for pull requests. It takes about 30 minutes and is not needed for a merge, so it kept machines from the checks that are. Start it by hand for a change that could move the results: `gh workflow run regression.yml --ref <branch>`.
 
 ## Known limitations and deferred items
