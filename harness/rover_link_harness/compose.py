@@ -30,7 +30,11 @@ from pathlib import Path
 from subprocess import CompletedProcess
 
 SIDES: tuple[str, ...] = ("rover", "base")
-PROFILES: tuple[str, ...] = ("baseline", "tuned")
+PROFILES: tuple[str, ...] = ("baseline", "tuned", "tuned-dual")
+# Overlays a profile cannot run without: tuned-dual needs both radio networks.
+PROFILE_COMPOSE_FILES: dict[str, tuple[str, ...]] = {
+    "tuned-dual": ("docker/compose.dual.yaml",),
+}
 DEFAULT_RUN_DIR = "/runs/dev"
 ROUTER_WAIT_S = 30.0
 ROUTER_PORT_RE = re.compile(r":7447\b")
@@ -84,11 +88,20 @@ class Compose:
         for path in self.compose_files:
             if not path.is_file():
                 raise ComposeError(f"compose file not found: {path}")
+        # Set by up(), so one instance can run stacks on different profiles.
+        self.profile_files: list[Path] = []
 
     def files(self) -> list[Path]:
-        """The compose files of this stack, base first, each of them once."""
+        """The compose files of this stack, base first, each of them once.
+
+        The profile's own overlay comes before the requested ones, so those
+        can build on it. If it was also requested, the requested order wins.
+        """
+        requested = {path.resolve() for path in self.compose_files}
+        implied = [path for path in self.profile_files if path.resolve() not in requested]
         unique: dict[Path, Path] = {}
-        for path in (self.repo_root / "docker" / "compose.yaml", *self.compose_files):
+        base = self.repo_root / "docker" / "compose.yaml"
+        for path in (base, *implied, *self.compose_files):
             unique.setdefault(path.resolve(), path)
         return list(unique.values())
 
@@ -160,6 +173,13 @@ class Compose:
         """Start both containers and wait until both sides report ready."""
         if profile not in PROFILES:
             raise ComposeError(f"unknown profile: {profile!r}")
+        profile_files = [self.repo_root / file for file in PROFILE_COMPOSE_FILES.get(profile, ())]
+        for path in profile_files:
+            if not path.is_file():
+                raise ComposeError(
+                    f"compose file not found: {path} (needed by profile {profile!r})"
+                )
+        self.profile_files = profile_files
         run_dir = run_dir or self.env.get("RL_RUN_DIR") or DEFAULT_RUN_DIR
         self._require_docker()
         self.run_compose(

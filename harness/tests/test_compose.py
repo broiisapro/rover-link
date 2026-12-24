@@ -315,3 +315,59 @@ def test_main_passes_compose_files(repo_root):
         action="up", run=runner, repo_root=repo_root, compose_files=["docker/nav.yaml"]
     )
     assert all(_compose_files(c)[1:] == [str(overlay)] for c in runner.compose_calls())
+
+
+def test_dual_profile_layers_the_dual_overlay(repo_root):
+    dual = _overlay(repo_root, "compose.dual.yaml")
+    runner = FakeRunner()
+    compose = Compose(run=runner, repo_root=repo_root)
+    compose.up(profile="tuned-dual")
+    compose.down()
+    assert runner.calls[1][1]["RL_PROFILE"] == "tuned-dual"
+    assert all(_compose_files(c)[1:] == [str(dual)] for c in runner.compose_calls())
+
+
+def test_dual_overlay_comes_before_the_files_that_build_on_it(repo_root):
+    dual = _overlay(repo_root, "compose.dual.yaml")
+    nav = _overlay(repo_root, "nav.yaml")
+    runner = FakeRunner()
+    compose = Compose(run=runner, repo_root=repo_root, compose_files=["docker/nav.yaml"])
+    compose.up(profile="tuned-dual")
+    assert _compose_files(runner.compose_calls()[0])[1:] == [str(dual), str(nav)]
+
+
+def test_explicit_dual_overlay_is_layered_once_where_it_was_given(repo_root):
+    dual = _overlay(repo_root, "compose.dual.yaml")
+    nav = _overlay(repo_root, "nav.yaml")
+    runner = FakeRunner()
+    compose = Compose(
+        run=runner,
+        repo_root=repo_root,
+        compose_files=["docker/nav.yaml", "docker/compose.dual.yaml"],
+    )
+    compose.up(profile="tuned-dual")
+    assert _compose_files(runner.compose_calls()[0])[1:] == [str(nav), str(dual)]
+
+
+def test_dual_overlay_ends_with_the_dual_profile(repo_root):
+    """A sweep reuses one Compose for cells on different profiles."""
+    _overlay(repo_root, "compose.dual.yaml")
+    runner = FakeRunner()
+    compose = Compose(run=runner, repo_root=repo_root)
+    compose.up(profile="tuned-dual")
+    compose.down()
+    runner.calls.clear()
+    compose.up(profile="tuned")
+    compose.down()
+    assert all(_compose_files(c)[1:] == [] for c in runner.compose_calls())
+
+
+def test_dual_profile_without_its_overlay_fails_before_any_command(repo_root):
+    runner = FakeRunner()
+    with pytest.raises(ComposeError) as excinfo:
+        Compose(run=runner, repo_root=repo_root).up(profile="tuned-dual")
+    missing = repo_root / "docker" / "compose.dual.yaml"
+    assert str(excinfo.value) == (
+        f"compose file not found: {missing} (needed by profile 'tuned-dual')"
+    )
+    assert runner.calls == []
