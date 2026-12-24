@@ -278,9 +278,6 @@ def test_a_part_without_tests_fails(tmp_path: Path) -> None:
         _part(tmp_path, 999, 999)
 
 
-ROOT = Path(__file__).resolve().parents[2]
-
-
 def _bridge() -> dict:
     return yaml.safe_load((ROOT / "docker/compose.foxglove.yaml").read_text())["services"]
 
