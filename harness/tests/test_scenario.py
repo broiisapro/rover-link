@@ -64,6 +64,8 @@ class FakeRover:
         # The first resume works this long after its command gave up on it.
         self.unheard_resume_after_s: float | None = None
         self.recorder_ends_s = math.inf
+        self.driver_stops_s = math.inf  # sends nothing any more, counted from the restored link
+        self.commands_are_stale = False
         self.edit: Callable[[str, dict], object] = lambda mode, state: None
         self.record_s: float | None = None
         self.loads: list[float | None] = [1.5, 3.5]  # at the start and at the end
@@ -137,6 +139,17 @@ class FakeRover:
             if self.edit(mode, state) is not True:
                 states.append(state)
         return states
+
+    def commands(self) -> list[dict]:
+        """What reached the rover: twenty a second, and nothing during the blackout."""
+        received = []
+        for i in range(int((self.clock_s - self.drive_s) * 20) + 1):
+            t = self.drive_s + i / 20
+            if self.cut_s is not None and t >= self.cut_s:
+                if self.restored_s is None or not 0 <= t - self.restored_s < self.driver_stops_s:
+                    continue
+            received.append({"t_recv_ns": self._ns(t), "stale": self.commands_are_stale})
+        return received
 
     def rover_state(self) -> dict[str, str]:
         self.clock_s += 1.0  # asking takes about that long
@@ -424,6 +437,10 @@ def test_the_operator_may_drive_off_even_if_the_answer_got_lost(rover, play, lat
         ({"refused_times": 99}, "within 90 s: NOT RESUMED: the link"),
         ({"resumed_by": "somebody"}, "resumed by somebody"),
         ({"after_resume": None}, "no TELEOP"),
+        # Standing still is only worth something while somebody asks the rover to drive.
+        ({"driver_stops_s": 0.0}, "only 0 commands of the operator arrived in AUTONOMY_HOLD"),
+        ({"driver_stops_s": 0.4}, "only 8 commands of the operator arrived in AUTONOMY_HOLD"),
+        ({"commands_are_stale": True}, "only 0 commands of the operator arrived"),
     ],
 )
 def test_every_way_to_fail_has_its_reason(rover, play, change, reason):
@@ -581,6 +598,15 @@ def test_the_rover_records_its_own_state(stack):
     (state,) = io.states()
     assert state["t_sent_ns"] == 1700000000000000000
     assert [state[name] for name in ("x", "y", "yaw", "v", "w")] == [80.5, 0.0, 0.1, 2.0, 0.0]
+
+
+def test_the_commands_that_arrived_come_from_the_receivers_log(stack):
+    io, _, run_dir = stack
+    assert io.commands() == []
+    (run_dir / "rover").mkdir(parents=True)
+    line = '{"seq": 1, "t_sent_ns": 5, "t_recv_ns": 7, "stale": false}\n'
+    (run_dir / "rover" / "teleop_rx.jsonl").write_text(line + '{"seq": 2, "t_se')
+    assert io.commands() == [{"seq": 1, "t_sent_ns": 5, "t_recv_ns": 7, "stale": False}]
 
 
 def test_the_columns_are_those_of_the_message():

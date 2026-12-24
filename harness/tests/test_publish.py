@@ -16,7 +16,7 @@ import pandas as pd
 import pytest
 from rover_link_harness import analysis, publish
 from rover_link_harness.report import render_resume_line
-from rover_link_harness.sweep import load_matrix
+from rover_link_harness.sweep import Variant, load_matrix
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 GENERATOR = FIXTURES / "quick_sweep" / "make_quick_sweep.py"
@@ -69,13 +69,19 @@ def matrix_rows(matrix, *, reps: int = 3, contended: int = 0) -> list[dict]:
                         "profile": profile,
                         "rep": rep,
                         "contended": index < contended,
+                        "readback_ok": True,
+                        "bag_ok": True,
                     }
                 )
     return rows
 
 
 def full_meta(matrix, *, reps: int = 3) -> dict:
-    return {"reps": reps, "condition_count": len(matrix.conditions)}
+    return {
+        "reps": reps,
+        "condition_count": len(matrix.conditions),
+        "run_count": len(matrix.conditions) * len(matrix.profiles) * reps,
+    }
 
 
 def test_check_publication_accepts_a_complete_three_rep_matrix() -> None:
@@ -97,6 +103,38 @@ def test_check_publication_refuses_contended_rows() -> None:
     assert "2 contended cells" in problems[0]
 
 
+@pytest.mark.parametrize(
+    ("column", "says"),
+    [
+        ("readback_ok", "1 cells whose link was not impaired as asked: c00_clean_d50/baseline#1"),
+        ("bag_ok", "1 cells without a complete recording: c00_clean_d50/baseline#1"),
+    ],
+)
+def test_check_publication_refuses_a_cell_that_was_not_measured_properly(column, says) -> None:
+    matrix = load_matrix(QUICK_MATRIX)
+    rows = matrix_rows(matrix)
+    rows[0][column] = "False"  # as csv.DictReader gives it
+
+    problems = publish.check_publication(rows, full_meta(matrix), matrix)
+
+    assert problems == [says]
+
+
+@pytest.mark.parametrize(
+    ("key", "values", "says"),
+    [
+        ("git_shas", ["aaa", "bbb"], "measured from 2 commits: aaa, bbb"),
+        ("backends", ["netem", "other"], "measured with 2 backends: netem, other"),
+    ],
+)
+def test_check_publication_refuses_a_mixed_set(key, values, says) -> None:
+    matrix = load_matrix(QUICK_MATRIX)
+    meta = full_meta(matrix)
+
+    assert publish.check_publication(matrix_rows(matrix), meta | {key: values[:1]}, matrix) == []
+    assert publish.check_publication(matrix_rows(matrix), meta | {key: values}, matrix) == [says]
+
+
 def test_check_publication_refuses_a_missing_cell() -> None:
     matrix = load_matrix(QUICK_MATRIX)
     rows = [row for row in matrix_rows(matrix) if row["condition_id"] != "c02_l10_d100_r2000"]
@@ -109,7 +147,7 @@ def test_check_publication_refuses_a_missing_cell() -> None:
 def test_check_publication_refuses_a_cell_outside_the_matrix() -> None:
     matrix = load_matrix(QUICK_MATRIX)
     rows = matrix_rows(matrix) + [
-        {"condition_id": "extra", "profile": "tuned", "rep": 1, "contended": False}
+        matrix_rows(matrix)[0] | {"condition_id": "extra", "profile": "tuned"}
     ]
 
     problems = publish.check_publication(rows, full_meta(matrix), matrix)
@@ -144,6 +182,99 @@ def test_check_publication_refuses_a_condition_count_mismatch() -> None:
     )
 
     assert any("conditions" in problem for problem in problems)
+
+
+def test_check_publication_refuses_a_run_count_that_is_not_the_number_of_rows() -> None:
+    matrix = load_matrix(QUICK_MATRIX)
+    meta = full_meta(matrix) | {"run_count": 12}
+
+    problems = publish.check_publication(matrix_rows(matrix), meta, matrix)
+
+    assert problems == ["meta.json says 12 runs, summary.csv has 36 rows"]
+
+
+@pytest.mark.parametrize("key", ["run_count", "condition_count", "reps"])
+def test_check_publication_refuses_a_meta_file_without_a_count(key: str) -> None:
+    matrix = load_matrix(QUICK_MATRIX)
+    meta = full_meta(matrix)
+    del meta[key]
+
+    problems = publish.check_publication(matrix_rows(matrix), meta, matrix)
+
+    assert problems == [f"meta.json has no {key}"]
+
+
+def variant_rows(matrix, *, reps: int = 3, contended: bool = False) -> list[dict]:
+    """Rows of a variant of the tuned profile that ran on one matrix condition."""
+    return [
+        {
+            "condition_id": matrix.conditions[0].id,
+            "profile": "tuned:no_fec",
+            "rep": rep,
+            "contended": contended,
+            "readback_ok": True,
+            "bag_ok": True,
+        }
+        for rep in range(1, reps + 1)
+    ]
+
+
+def with_variant(matrix):
+    """The matrix cut to one condition, with the variant of ``variant_rows`` planned."""
+    variant = Variant(
+        name="no_fec", profile="tuned", params={"encoder_node": {"fec_enabled": False}}
+    )
+    return matrix.model_copy(update={"conditions": matrix.conditions[:1], "variants": [variant]})
+
+
+def test_check_publication_accepts_the_variants_of_the_matrix() -> None:
+    matrix = with_variant(load_matrix(QUICK_MATRIX))
+    rows = matrix_rows(matrix) + variant_rows(matrix)
+
+    problems = publish.check_publication(rows, full_meta(matrix) | {"run_count": len(rows)}, matrix)
+
+    assert problems == []
+
+
+def test_check_publication_refuses_a_variant_that_is_missing_or_not_planned() -> None:
+    plain = load_matrix(QUICK_MATRIX)
+    planned = with_variant(plain)
+    rows = matrix_rows(planned)
+    meta = full_meta(planned) | {"run_count": len(rows)}
+    assert publish.check_publication(rows, meta, planned) == [
+        "1 matrix cells are missing: c00_clean_d50/tuned:no_fec"
+    ]
+
+    rows = matrix_rows(plain) + variant_rows(plain)
+    meta = full_meta(plain) | {"run_count": len(rows)}
+    assert publish.check_publication(rows, meta, plain) == [
+        "1 cells are not in the matrix: c00_clean_d50/tuned:no_fec"
+    ]
+
+
+def test_check_publication_holds_variants_to_the_same_rules() -> None:
+    matrix = with_variant(load_matrix(QUICK_MATRIX))
+    rows = matrix_rows(matrix) + variant_rows(matrix, reps=2, contended=True)
+
+    problems = publish.check_publication(rows, full_meta(matrix) | {"run_count": len(rows)}, matrix)
+
+    assert len(problems) == 2
+    assert "2 contended cells" in problems[0]
+    assert "c00_clean_d50/tuned:no_fec=2" in problems[1]
+
+
+def test_a_variant_does_not_stand_in_for_a_missing_tuned_cell() -> None:
+    matrix = with_variant(load_matrix(QUICK_MATRIX))
+    first = matrix.conditions[0].id
+    rows = [
+        row
+        for row in matrix_rows(matrix)
+        if (row["condition_id"], row["profile"]) != (first, "tuned")
+    ] + variant_rows(matrix)
+
+    problems = publish.check_publication(rows, full_meta(matrix), matrix)
+
+    assert problems == [f"1 matrix cells are missing: {first}/tuned"]
 
 
 def test_allow_partial_skips_every_check() -> None:
@@ -256,6 +387,15 @@ def test_render_block_reports_the_median_over_repetitions(tmp_path: Path) -> Non
     assert "Median over 3 repetitions per cell" in block
 
 
+def test_render_block_needs_the_repetitions_from_meta(sweep_tree: Path, tmp_path: Path) -> None:
+    copy = tmp_path / "published"
+    copy.mkdir()
+    (copy / "summary.csv").write_bytes((sweep_tree / "summary.csv").read_bytes())
+
+    with pytest.raises(publish.PublishError, match="meta.json has no reps"):
+        publish.render_block(copy, gates_path=GATES)
+
+
 def test_gate_conditions_follow_the_gates_file() -> None:
     assert publish.gate_conditions(GATES) == [
         "c00_clean_d50",
@@ -364,6 +504,27 @@ def test_cli_check_fails_on_a_stale_block(sweep_tree: Path, tmp_path: Path) -> N
 
     assert code == 1
     assert "old numbers" in readme.read_text()
+
+
+def test_cli_check_fails_after_the_published_numbers_change(
+    sweep_tree: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "published"
+    publish.publish(
+        sweep_tree, out, matrix_path=QUICK_MATRIX, allow_partial=True, repo_root=REPO_ROOT
+    )
+    readme = tmp_path / "README.md"
+    readme.write_text(f"{publish.BEGIN_MARKER}\nTBD\n{publish.END_MARKER}\n")
+    check = ["readme", str(out), str(readme), "--gates", str(GATES), "--check"]
+    publish.readme(out, readme, gates_path=GATES)
+    assert publish.main(check) == 0
+
+    frame = pd.read_csv(out / "summary.csv")
+    frame["telemetry_delivery"] = 0.5
+    frame.to_csv(out / "summary.csv", index=False)
+
+    assert publish.main(check) == 1
+    assert "README BLOCK: stale" in capsys.readouterr().err
 
 
 def test_cli_reports_a_clear_error_for_a_missing_directory(tmp_path: Path) -> None:

@@ -1,4 +1,4 @@
-"""Breadcrumbs: places where the link was good, for driving back to (FR-3.3).
+"""Breadcrumbs: places where the link was good, for driving back to.
 
 A crumb is dropped every 2 m while the received signal is above -85 dBm and
 probe loss is below 10 %. Both limits are strict, and a value that isn't a

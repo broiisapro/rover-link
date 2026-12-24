@@ -1,24 +1,75 @@
 /**:
   ros__parameters:
+    # h264 or h265. H.265 cannot keep up with 15 frames a second on rich content
+    # in the containers used here; intra_refresh needs h264.
+    codec: h264
     # Pre-command startup bitrate. The governor publishes the authoritative
-    # target within its first tick (2000 kbit/s on baseline, the conservative
-    # 500 kbit/s start on tuned, then its measured budget), so this value only
+    # target within its first tick (2000 kbit/s on baseline, a careful 155 kbit/s
+    # on tuned, then what it measures), so this value only
     # covers the few hundred milliseconds before that command arrives. 500
     # keeps the tuned stream from opening at the old 2000 kbit/s default and
-    # filling the netem queue before the first receiver report exists (K51).
+    # filling the netem queue before the first receiver report exists.
     bitrate_kbps: 500
     # Keyframe interval in frames. 0 means the profile default: 15 frames
     # (1 s at 15 fps) on baseline and 10 frames (0.67 s) on tuned (issue #120).
     # A positive value overrides both.
     key_int_max: 0
-    # Adaptive frame duplication (decision K53): while the current target is
-    # at or below this many kbit/s, each access unit is published twice, 33 ms
-    # apart. 0 disables it, and the node never duplicates on the baseline
-    # profile. Measured 2026-10-27 (tuned, quick matrix, 3 reps): at 400 it
+    # Make a keyframe when the base asks for one after a loss, at most one every
+    # 200 ms. Off, a lost frame freezes the picture until the next regular one.
+    force_keyframes: true
+    # Shorter keyframe interval at a low bitrate: while the current target is at
+    # or below low_rate_kbps, a keyframe is produced at least every
+    # low_rate_key_int frames, so a lost frame freezes the picture for less
+    # time. The normal interval returns once the target is more than 10 % above
+    # low_rate_kbps. More keyframes leave fewer bits for each picture. Applies
+    # to both profiles; either value at 0 turns it off, and it has no effect
+    # unless low_rate_key_int is below the keyframe interval above.
+    low_rate_key_int: 0
+    low_rate_kbps: 0
+    # Experimental, h264 only: refresh the picture gradually instead of sending
+    # keyframes. A band of intra blocks crosses the picture once per keyframe
+    # interval, so there are no large frames after the first one, except where
+    # low_res_kbps changes the picture size. After a lost frame nothing is
+    # displayable until a cycle that started later is complete. That takes one to
+    # two intervals, and up to about three when the decoder holds pictures back.
+    # Asking for a keyframe does not shorten that at intervals below 40 frames.
+    # low_rate_key_int is ignored while this is on; with h265 the node warns and
+    # runs without it.
+    intra_refresh: false
+    # Smaller picture at a low bitrate: while the current target is at or below
+    # low_res_kbps, the picture is scaled down to this size. That gives each
+    # pixel more bits and makes keyframes smaller. The other frames stay as large
+    # as before, because the encoder fills the target at any size, so they are
+    # not lost less often. The full size returns once the target is more than
+    # 10 % above low_res_kbps. Each change of size starts with a keyframe. A very
+    # small picture may not fill the target, and the governor raises that only
+    # while most of it arrives: 160x120 stops near 250 kbit/s and can stay there
+    # for good. Applies to both profiles; 0 turns it off. With fec_enabled this
+    # and low_rate_kbps are compared with the picture's share of the target, which
+    # can be half of it, not with the whole target.
+    low_res_kbps: 0
+    low_res_width: 320
+    low_res_height: 240
+    # Error correction: send every frame in pieces of about one packet, plus up
+    # to half as many parity pieces, so the base can rebuild a frame that lost
+    # up to that many. Their share follows the measured loss. The bitrate target
+    # covers the parity, so the picture itself gets less of it. Applies to both
+    # profiles. Not yet compared on a quiet machine.
+    # Warning: only with a governor that reads packet_loss_pct in the receiver
+    # report, like the one in this repository. Any other one sees no loss while
+    # parity repairs it, and raises the bitrate until science data is lost.
+    fec_enabled: false
+    # Adaptive frame duplication: while the current target is at or below this
+    # many kbit/s, each access unit is published twice, 33 ms apart, or less when
+    # the next frame is ready sooner. 0 disables it, and the node never
+    # duplicates on the baseline profile. Measured 2026-10-27 (tuned, quick matrix, 3 reps): at 400 it
     # lowered c01 stall 70.0 -> 57.9 % and c03 67.8 -> 42.3 %, but raised c04
     # (the 800 kbit/s gate cell) 29.0 -> 40.0 % and dropped c04 science
-    # delivery to 0.39; at 200 c04 still rose to 35.5 %. The 10-packet netem
-    # queue at the 800 kbit/s cap cannot absorb a second copy without pushing
-    # out the reliable class, so the tuned profile keeps it off (K53's keep
-    # rule) until the budget path is revisited.
+    # delivery to 0.39 (c03 science fell to 0.045); at 200 c04 still rose to
+    # 35.5 %. A second copy has to lower the c04 stall without costing science
+    # delivery to be worth sending, so it stays off.
+    # These figures need measuring again. The emulated queue counted packets
+    # that were only waiting out their delay, and so dropped small ones that the
+    # link had room for, which punishes a second copy most. The recording also
+    # pulled the dashboard's pictures from base to rover over the same link.
     duplicate_max_kbps: 0

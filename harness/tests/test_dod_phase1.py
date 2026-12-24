@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 import pytest
-from test_quiet_session import DOCKER, UPTIME, install_fakes, make_repo
+from test_quiet_session import DOCKER, HANG_S, UPTIME, install_fakes, make_repo
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "dod" / "phase1.sh"
@@ -107,7 +107,7 @@ class Check:
 
     def run(self, *options: str) -> subprocess.CompletedProcess:
         return subprocess.run(
-            [*self.command, *options], env=self.env, capture_output=True, text=True, timeout=60
+            [*self.command, *options], env=self.env, capture_output=True, text=True, timeout=HANG_S
         )
 
     def calls(self, start: str) -> list[str]:
@@ -265,12 +265,15 @@ def test_stopping_brings_the_stack_down(check):
     process = subprocess.Popen(
         check.command, env=check.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     )
-    deadline = time.monotonic() + 30
-    while not (check.fake / "holding").exists():
-        assert process.poll() is None and time.monotonic() < deadline
-        time.sleep(0.01)
-    process.send_signal(signal.SIGTERM)
-    output = process.communicate(timeout=20)[0]
+    try:
+        deadline = time.monotonic() + HANG_S
+        while not (check.fake / "holding").exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.01)
+        process.send_signal(signal.SIGTERM)
+        output = process.communicate(timeout=HANG_S)[0]
+    finally:
+        process.kill()  # nothing stays behind when this fails
     assert process.returncode == 143, output
     assert os.listdir(check.fake / "stacks") == ["rover-link"]
     assert "STOPPED at step 11" in check.result()

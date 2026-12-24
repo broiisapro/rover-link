@@ -45,6 +45,8 @@ mkdir -p "$run_dir/$side"
 router_log="$run_dir/$side/zenohd.log"
 events_file="$run_dir/$side/zenoh_events.jsonl"
 restart_flag="$(mktemp -u)"
+router_links="$(mktemp)"
+live_config="$(mktemp --suffix=.json5)"
 
 # Router overrides: the endpoints from endpoints.yaml plus scouting disabled.
 # The rover router connects to nothing; the base router connects to the rover.
@@ -62,11 +64,70 @@ parts = [
     "scouting/gossip/enabled=false",
     f"listen/endpoints={json.dumps(list(data[f'{side}_router_listen']))}",
 ]
-if side == "base":
-    parts.append(f"connect/endpoints={json.dumps(list(data['base_router_connect']))}")
+connect = list(data["base_router_connect"])
+# The override is split at every ';', so router_links writes such a list.
+if side == "base" and not any(";" in endpoint for endpoint in connect):
+    parts.append(f"connect/endpoints={json.dumps(connect)}")
 print(";".join(parts))
 PY
 )"
+
+# Several links to one router need two things that a fixed list cannot give.
+#
+# Zenoh reopens a lost link only if the link's own address is, letter for
+# letter, in its list: numbers instead of names, `rel=` spelled out, no '#'.
+# Otherwise a radio that comes back is never used again.
+#
+# It also opens the links one after the other and waits for each, so a radio
+# that is down would block the ones behind it. The radios that answer come
+# first. Opening them all at once is no way out: the first routing messages can
+# then be lost over UDP, and nothing gets through at all.
+cat >"$router_links" <<'PY'
+import json
+import re
+import socket
+import sys
+import time
+
+import yaml
+
+config, endpoints, side, out, wait_s = sys.argv[1:6]
+with open(endpoints, encoding="utf-8") as handle:
+    links = list(yaml.safe_load(handle)["base_router_connect"])
+with open(config, encoding="utf-8") as handle:
+    text = handle.read()
+
+if side == "base" and any(";" in link for link in links):
+    parts = [re.fullmatch(r"(\w+)/([^:/]+):(\d+)(\?[^#]*)", link).groups() for link in links]
+    hosts = {(host, int(port)): None for _, host, port, _ in parts}
+    answered = []
+    deadline = time.monotonic() + float(wait_s)
+    while not answered and time.monotonic() < deadline:
+        for host, port in hosts:
+            try:
+                hosts[host, port] = socket.gethostbyname(host)
+                socket.create_connection((hosts[host, port], port), timeout=1).close()
+                answered.append((host, port))
+            except OSError:
+                pass
+        time.sleep(0.2)
+    for host, port in hosts:
+        if (host, port) not in answered:
+            print(f"entrypoint: {host} does not answer; its links come last", flush=True)
+    parts.sort(key=lambda part: (part[1], int(part[2])) not in answered)
+    # Without an address the name has to do. The link then opens later, but is
+    # not reopened once it is lost.
+    links = [
+        f"{protocol}/{hosts[host, int(port)] or host}:{port}{options}"
+        for protocol, host, port, options in parts
+    ]
+    empty = re.compile(r'^    endpoints: \[\n\s*// "<proto>/<address>"\n    \],', re.MULTILINE)
+    text, count = empty.subn(lambda _: f"    endpoints: {json.dumps(links)},", text)
+    if count != 1:
+        sys.exit(f"entrypoint: no place for the connect endpoints in {config}")
+with open(out, "w", encoding="utf-8") as handle:
+    handle.write(text)
+PY
 
 # The router runs in its own session so signals reach the whole ros2-run
 # process group. RUST_LOG at zenoh_transport=debug is what makes the router
@@ -74,11 +135,12 @@ PY
 # exits it is started again only if the scraper asked for that.
 : >"$router_log"
 RUST_LOG="${RUST_LOG:-zenoh_transport=debug,zenoh=info}" \
-ZENOH_ROUTER_CONFIG_URI="$router_config" \
+ZENOH_ROUTER_CONFIG_URI="$live_config" \
 ZENOH_CONFIG_OVERRIDE="$router_override" \
 setsid bash -c '
   while true; do
     rm -f "$1"
+    python3 "$2" "$3" "$4" "$5" "$ZENOH_ROUTER_CONFIG_URI" 5 || exit
     code=0
     ros2 run rmw_zenoh_cpp rmw_zenohd || code=$?
     if [ ! -e "$1" ]; then
@@ -86,10 +148,10 @@ setsid bash -c '
       exit "$code"
     fi
   done
-' router "$restart_flag" 3>&1 >>"$router_log" 2>&1 &
+' router "$restart_flag" "$router_links" "$router_config" "$endpoints_config" "$side" 3>&1 >>"$router_log" 2>&1 &
 router_pid=$!
 
-for _ in $(seq 1 50); do
+for _ in $(seq 1 75); do
   if ss -tln 2>/dev/null | awk '{print $4}' | grep -qE '[:.]7447$'; then
     break
   fi
@@ -100,13 +162,12 @@ for _ in $(seq 1 50); do
   sleep 0.2
 done
 if ! ss -tln 2>/dev/null | awk '{print $4}' | grep -qE '[:.]7447$'; then
-  echo "entrypoint: zenoh router did not listen on 7447 within 10 s; see $router_log" >&2
+  echo "entrypoint: zenoh router did not listen on 7447 within 15 s; see $router_log" >&2
   kill -TERM -- "-$router_pid" 2>/dev/null || true
   exit 1
 fi
 
-# Session-event scraper. Provisional patterns for rmw_zenoh 0.2.11 (Zenoh
-# 1.8.0) at zenoh_transport=debug:
+# Session-event scraper. Patterns for rmw_zenoh 0.2.13 (Zenoh 1.10.1) at zenoh_transport=debug:
 #   open:  "New transport opened between <self> and <remote> - whatami: <kind>"
 #   close: "Closing transport with peer: <remote>"
 # Only router-to-router transports are radio-link events; local client

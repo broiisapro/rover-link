@@ -35,7 +35,7 @@ def wait_until_armed(stack, timeout_s: float = 90.0) -> None:
     """Wait for the router, for readiness and for a rover that may drive.
 
     A ROS command that starts before the router never connects to it. The state
-    decides at the end, not the events: a clean start logs none.
+    decides at the end, not the events.
     """
     deadline = time.monotonic() + timeout_s
     while ":7447" not in stack.exec("rover", "ss", "-tln", timeout=30.0).stdout:

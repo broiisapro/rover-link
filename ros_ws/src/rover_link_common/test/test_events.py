@@ -1,4 +1,4 @@
-"""Wall-clock timestamps and the PRD section 9 stream schemas."""
+"""Wall-clock timestamps and the event stream schemas."""
 
 import inspect
 import json

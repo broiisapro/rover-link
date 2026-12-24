@@ -9,9 +9,14 @@ Two module entry points, run with ``python -m rover_link_harness.publish``
 ``publish`` copies ``summary.csv``, ``report.md``, ``meta.json``, the three
 plots and (when the sweep ran the bypass check) ``bypass.json`` into the
 published directory. Before copying it refuses a set that could not back the
-resume line: any row marked ``contended``, a sweep that does not cover the
+resume line: any row marked ``contended``, any whose impairment was not read
+back as asked or whose recording is incomplete, a set from more than one commit
+or backend, a sweep that does not cover the
 whole matrix in ``configs/sweeps/full.yaml`` (same conditions, profiles and
-repetitions for every cell), or fewer than ``MIN_REPS`` repetitions per cell.
+repetitions for every cell), fewer than ``MIN_REPS`` repetitions per cell, or
+run counts in ``meta.json`` that are missing or disagree with ``summary.csv``.
+Variants listed in the matrix (``tuned:<name>``) follow the same rules, but the
+resume line and both tables show only the profiles themselves.
 ``--allow-partial`` publishes anyway; it exists for tests and for a clearly
 labelled work-in-progress set.
 
@@ -40,13 +45,15 @@ import yaml
 from rover_link_harness import plots
 from rover_link_harness.compose import find_repo_root
 from rover_link_harness.report import (
+    COUNT_KEYS,
     REPORT_FILE,
+    meta_count,
     read_bypass,
     read_meta,
     read_summary,
     render_resume_line,
 )
-from rover_link_harness.sweep import Matrix, load_matrix
+from rover_link_harness.sweep import Matrix, expand_cells, load_matrix
 
 SUMMARY_FILE = "summary.csv"
 META_FILE = "meta.json"
@@ -107,17 +114,25 @@ def check_publication(
         return []
 
     problems: list[str] = []
-    contended = [_label(row) for row in rows if _is_true(row.get("contended"))]
-    if contended:
-        problems.append(
-            f"{len(contended)} contended cells (load average over 8 while they ran): "
-            + ", ".join(contended[:5])
-            + (" ..." if len(contended) > 5 else "")
-        )
+    for column, spoiled, what in (
+        ("contended", True, "contended cells (load average over 8 while they ran)"),
+        ("readback_ok", False, "cells whose link was not impaired as asked"),
+        ("bag_ok", False, "cells without a complete recording"),
+    ):
+        cells = [_label(row) for row in rows if _is_true(row.get(column)) is spoiled]
+        if cells:
+            problems.append(
+                f"{len(cells)} {what}: " + ", ".join(cells[:5]) + (" ..." if len(cells) > 5 else "")
+            )
+    for key, mixed in (
+        ("git_shas", "measured from {} commits"),
+        ("backends", "measured with {} backends"),
+    ):
+        values = meta.get(key) or []
+        if len(values) > 1:
+            problems.append(f"{mixed.format(len(values))}: {', '.join(values)}")
 
-    expected = {
-        (condition.id, profile) for condition in matrix.conditions for profile in matrix.profiles
-    }
+    expected = {(cell.condition_id, cell.profile_label()) for cell in expand_cells(matrix)}
     counts = Counter((str(row.get("condition_id")), str(row.get("profile"))) for row in rows)
     missing = sorted(expected - set(counts))
     extra = sorted(set(counts) - expected)
@@ -134,6 +149,11 @@ def check_publication(
             + (" ..." if len(extra) > 5 else "")
         )
 
+    problems += [f"meta.json has no {key}" for key in COUNT_KEYS if meta.get(key) is None]
+    if meta.get("run_count") is not None and int(meta["run_count"]) != len(rows):
+        problems.append(
+            f"meta.json says {meta['run_count']} runs, summary.csv has {len(rows)} rows"
+        )
     reps = int(meta.get("reps") or 0)
     uneven = sorted(cell for cell, count in counts.items() if count != reps)
     if reps and uneven:
@@ -323,12 +343,15 @@ def render_block(
     directory = Path(published_dir)
     rows = read_summary(directory)
     bypass = read_bypass(directory)
-    meta = read_meta(directory) or {}
+    meta = read_meta(directory)
     try:
         resume = render_resume_line(rows, bypass)
     except ValueError as exc:
         raise PublishError(f"cannot render the resume line from {directory}: {exc}") from exc
-    reps = int(meta.get("reps") or 1)
+    try:
+        reps = meta_count(meta, "reps")
+    except ValueError as exc:
+        raise PublishError(f"cannot render the results block from {directory}: {exc}") from exc
     caption = (
         f"Median over {reps} repetition{'s' if reps != 1 else ''} per cell. "
         "Every row is emulated (see How it's measured)."

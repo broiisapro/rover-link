@@ -1,4 +1,4 @@
-"""Receiver-driven keyframe requests (decision K48).
+"""Receiver-driven keyframe requests.
 
 A lost access unit makes every following frame non-displayable until the next
 keyframe (FR-1.11), and the encoder only emits a keyframe every
@@ -14,6 +14,12 @@ first displayable frame. It also makes the request topic observable from a
 healthy stack, which the readiness contract wants from every topic a side
 subscribes to.
 
+With intra refresh the encoder answers a request with a refresh cycle instead
+of a keyframe. The receiver then asks until a cycle has started and stays quiet
+while no further frame is lost. x264 lets a running cycle finish before it
+starts a requested one, so repeated requests cannot keep a cycle from
+completing, whichever of them the rate limit lets through.
+
 Both halves are pure state machines so the request cadence and the encoder
 rate limit are unit-testable without a ROS graph or a GStreamer pipeline.
 Times are wall-clock nanoseconds (``time.time_ns()``); both containers share
@@ -23,6 +29,8 @@ the VM kernel clock, so the request's ``t_sent_ns`` is comparable on the rover.
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+from rover_video.clock import elapsed
 
 # Receiver repeat period while waiting for a keyframe, and the smallest
 # spacing the encoder accepts between forced keyframes.
@@ -74,7 +82,10 @@ class KeyframeRequester:
         return self._last_seq
 
     def on_frame(self, frame_seq: int, keyframe: bool, t_ns: int) -> KeyframeRequest | None:
-        """Feed one received frame; return a request if one is due."""
+        """Feed one received frame; return a request if one is due.
+
+        ``keyframe`` is also true for the start of a refresh cycle.
+        """
         seq = int(frame_seq)
         if self._last_seq is None:
             # First frame of the stream: ask for a keyframe to anchor it.
@@ -105,7 +116,9 @@ class KeyframeRequester:
         """Repeat the pending request on the interval, or return None."""
         if not self._waiting:
             return None
-        if self._last_request_ns is not None and t_ns - self._last_request_ns < self._interval_ns:
+        if self._last_request_ns is not None and not elapsed(
+            t_ns, self._last_request_ns, self._interval_ns
+        ):
             return None
         return self._request(int(t_ns), RETRY_REASON)
 
@@ -138,7 +151,7 @@ class ForceKeyframeLimiter:
     def allow(self, t_ns: int) -> bool:
         """Record and allow a forced keyframe at ``t_ns``, or reject it."""
         now = int(t_ns)
-        if self._last_ns is not None and now - self._last_ns < self._min_interval_ns:
+        if self._last_ns is not None and not elapsed(now, self._last_ns, self._min_interval_ns):
             self.rejected_count += 1
             return False
         self._last_ns = now

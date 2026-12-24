@@ -27,11 +27,28 @@ def _publish(stack, rate_hz: int, topic: str, kind: str, message: str) -> None:
 
 
 def _announce(stack, mode: str | None) -> None:
-    """Replace the stand-in mode manager; None leaves the rover without one."""
+    """Replace the stand-in mode manager; None leaves the rover without one.
+
+    Returns once the rover has heard the new mode. The stand-in takes a second or
+    more to start, and one that is replaced before that never says anything.
+    """
     stack.exec("rover", "pkill", "-f", "topic pub .*autonomy/mode")
     if mode is not None:
         message = f"{{mode: {mode}}}"
         _publish(stack, 5, "/rl/autonomy/mode", "rover_link_msgs/msg/LinkMode", message)
+        _wait_until_heard(stack, mode)
+
+
+def _wait_until_heard(stack, mode: str, timeout_s: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    heard: list[str] = []
+    while time.monotonic() < deadline:
+        log = stack.compose("logs", "--no-color", "rover").stdout
+        heard = re.findall(r"mode: \S+ -> (\S+)", log)
+        if heard[-1:] == [mode]:
+            return
+        time.sleep(0.2)
+    raise AssertionError(f"the rover never heard {mode}, only {heard}")
 
 
 def _operator_stop(stack, engaged: bool) -> None:
@@ -70,7 +87,15 @@ def test_one_driver_at_a_time(stack) -> None:
 
     _operator_stop(stack, True)
     _wait_for(stack, 0.0, OPERATOR)
+    # Lifting the stop doesn't send the rover off again: the return is over.
     _operator_stop(stack, False)
+    _wait_for(stack, 0.0, ARMED)
+    speeds = [float(rover_state(stack)["v"]) for _ in range(4)]
+    assert speeds == [0.0] * 4
+
+    # Only a new one drives.
+    _announce(stack, "AUTONOMY_HOLD")
+    _announce(stack, "AUTONOMY_RETURN")
     _wait_for(stack, NAV_SPEED, ARMED)
 
     # The base is gone, commands and heartbeats with it: Nav2 drives on.

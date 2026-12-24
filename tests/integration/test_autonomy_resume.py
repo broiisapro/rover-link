@@ -52,10 +52,30 @@ def _wait_until_moving(stack, timeout_s: float = 20.0) -> None:
     raise AssertionError(f"the rover stands still: {state}")
 
 
+def _start_mode_manager(stack) -> None:
+    run = "ros2 run rover_autonomy mode_manager_node >> $RL_RUN_DIR/rover/mode_manager.log 2>&1"
+    assert stack.compose("exec", "-d", "rover", "sh", "-c", run).returncode == 0
+
+
+def _resume(stack) -> None:
+    resumed = stack.exec(
+        "base",
+        "ros2",
+        "run",
+        "rover_teleop",
+        "resume_node",
+        "--ros-args",
+        "-p",
+        "operator_name:=me",
+    )
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert "RESUMED: the operator has control" in resumed.stdout
+    assert wait_for_mode(stack, "TELEOP", timeout_s=5.0)["reason"] == "resumed by me"
+
+
 def test_no_teleop_after_autonomy_without_ack(stack) -> None:
     wait_until_armed(stack)
-    run = "ros2 run rover_autonomy mode_manager_node > $RL_RUN_DIR/rover/mode_manager.log 2>&1"
-    assert stack.compose("exec", "-d", "rover", "sh", "-c", run).returncode == 0
+    _start_mode_manager(stack)
     wait_for_mode(stack, "TELEOP", timeout_s=30.0)
     _wait_until_moving(stack)
     time.sleep(5.0)  # some good driving, for a breadcrumb
@@ -85,19 +105,7 @@ def test_no_teleop_after_autonomy_without_ack(stack) -> None:
     assert len(fresh) > 60, "hardly any command arrived, so this proves nothing"
     assert state["estop_state"] == ARMED, state
 
-    resumed = stack.exec(
-        "base",
-        "ros2",
-        "run",
-        "rover_teleop",
-        "resume_node",
-        "--ros-args",
-        "-p",
-        "operator_name:=me",
-    )
-    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
-    assert "RESUMED: the operator has control" in resumed.stdout
-    assert wait_for_mode(stack, "TELEOP", timeout_s=5.0)["reason"] == "resumed by me"
+    _resume(stack)
     _wait_until_moving(stack)
 
     modes = [event["mode"] for event in stream(stack, "rover", "mode_events.jsonl")]
@@ -107,3 +115,24 @@ def test_no_teleop_after_autonomy_without_ack(stack) -> None:
         assert records, name
         for record in records:
             schemas.OPTIONAL_STREAMS[name].model_validate(record)
+
+
+def test_a_restarted_mode_manager_waits_for_the_operator(stack) -> None:
+    """The link is fine and the driver sends, but nobody knows what happened before."""
+    wait_until_armed(stack)
+    _wait_until_moving(stack)
+
+    node = "lib/rover_autonomy/mode_manager_node"
+    assert stack.exec("rover", "pkill", "-KILL", "-f", node).returncode == 0
+    _start_mode_manager(stack)
+    assert wait_for_mode(stack, "AUTONOMY_HOLD", timeout_s=30.0)["reason"] == "restarted"
+
+    time.sleep(1.0)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        state = rover_state(stack)
+        assert not _moving(state), state
+        assert state["estop_state"] == ARMED, state
+
+    _resume(stack)
+    _wait_until_moving(stack)

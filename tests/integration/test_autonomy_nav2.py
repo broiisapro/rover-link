@@ -27,6 +27,8 @@ pytestmark = pytest.mark.nav
 REPO_ROOT = Path(__file__).resolve().parents[2]
 #: Nav2's goal tolerance, plus what the rover rolls on before it is told to stop.
 CLOSE_M = 0.6
+#: RoverState, in the order of its message file.
+STATE_FIELDS = ("seq", "t_sent_ns", "x", "y", "yaw", "v", "w", "battery_pct", "estop_state")
 
 
 class NavStack:
@@ -89,20 +91,63 @@ def position(stack: NavStack) -> tuple[float, float]:
     return float(state["x"]), float(state["y"])
 
 
-def _wait_until_away_from_the_last_breadcrumb(stack: NavStack, timeout_s: float = 90.0) -> None:
+def follow_the_state(stack: NavStack) -> Path:
+    """Have the rover write its state to a file, ten times a second.
+
+    Asking for it takes a second or more each time, and what the blackout waits
+    for lasts less than that.
+    """
+    path = stack.run_dir / "rover" / "state.csv"
+    echo = "PYTHONUNBUFFERED=1 ros2 topic echo --csv /rl/rover/state"
+    started = stack.compose(
+        "exec", "-d", "rover", "sh", "-c", f"{echo} > $RL_RUN_DIR/rover/{path.name}"
+    )
+    assert started.returncode == 0, started.stderr
+    return path
+
+
+def recorded_states(path: Path) -> list[dict[str, float]]:
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True) if path.is_file() else []
+    rows = [line.split(",") for line in lines if line.endswith("\n")]
+    return [
+        dict(zip(STATE_FIELDS, map(float, row), strict=True))
+        for row in rows
+        if len(row) == len(STATE_FIELDS)
+    ]
+
+
+def _prepare_the_cut(stack: NavStack, devices: dict[str, str]) -> Path:
+    """Both sides cut the link as soon as the returned file exists.
+
+    A command sent at that moment would come a second or more too late.
+    """
+    signal = stack.run_dir / "cut"
+    for side, dev in devices.items():
+        wait = f"while [ ! -e $RL_RUN_DIR/{signal.name} ]; do sleep 0.05; done"
+        cut = f"tc qdisc add dev {dev} root netem loss 100%"
+        waiting = stack.compose("exec", "-d", side, "sh", "-c", f"{wait}; {cut}")
+        assert waiting.returncode == 0, waiting.stderr
+    return signal
+
+
+def _wait_until_away_from_the_last_breadcrumb(
+    stack: NavStack, states: Path, timeout_s: float = 90.0
+) -> None:
     """Return while the rover drives straight and has something to drive back.
 
-    Breadcrumbs are 2 m apart. At 1 m it cannot pass the next one before it stops.
+    Breadcrumbs are 2 m apart, and the rover drives on until the link is cut.
     """
     deadline = time.monotonic() + timeout_s
+    state = None
     while time.monotonic() < deadline:
-        state = rover_state(stack)
+        state = (recorded_states(states) or [None])[-1]
         crumbs = stream(stack, "rover", "breadcrumbs.jsonl")
-        if crumbs and float(state["v"]) >= 0.45:
-            here = float(state["x"]), float(state["y"])
-            if 1.0 <= math.dist(here, (crumbs[-1]["x"], crumbs[-1]["y"])) <= 1.3:
+        if state and crumbs and state["v"] >= 0.45:
+            last = crumbs[-1]["x"], crumbs[-1]["y"]
+            if 1.0 <= math.dist((state["x"], state["y"]), last) <= 1.3:
                 return
-    raise AssertionError("the rover was never on a straight between two breadcrumbs")
+        time.sleep(0.05)
+    raise AssertionError(f"never on a straight between two breadcrumbs, last at {state}")
 
 
 def _pose(x: float, y: float) -> str:
@@ -126,16 +171,15 @@ def test_nav2_is_ready(nav_stack: NavStack) -> None:
 def test_the_rover_drives_back_after_a_blackout(nav_stack: NavStack) -> None:
     wait_for_mode(nav_stack, "TELEOP", timeout_s=30.0)
     devices = {side: interface(nav_stack, side) for side in ("base", "rover")}
-    _wait_until_away_from_the_last_breadcrumb(nav_stack)
-    for side, dev in devices.items():
-        cut = nav_stack.exec(
-            side, "tc", "qdisc", "add", "dev", dev, "root", "netem", "loss", "100%"
-        )
-        assert cut.returncode == 0, cut.stderr
-    wait_for_mode(nav_stack, "LINK_DEGRADED", timeout_s=20.0)
-    stopped_at = position(nav_stack)
+    states = follow_the_state(nav_stack)
+    signal = _prepare_the_cut(nav_stack, devices)
+    _wait_until_away_from_the_last_breadcrumb(nav_stack, states)
+    signal.touch()
     held = wait_for_mode(nav_stack, "AUTONOMY_HOLD", timeout_s=40.0)
     returned_to = position(nav_stack)
+    for side in devices:
+        shown = nav_stack.exec(side, "tc", "qdisc", "show").stdout
+        assert "loss 100%" in shown, f"{side} was never cut: {shown}"
     for side, dev in devices.items():
         assert nav_stack.exec(side, "tc", "qdisc", "del", "dev", dev, "root").returncode == 0
 
@@ -148,6 +192,10 @@ def test_the_rover_drives_back_after_a_blackout(nav_stack: NavStack) -> None:
         "AUTONOMY_HOLD",
     ]
     target = events[2]["target_x"], events[2]["target_y"]
+    before = [
+        state for state in recorded_states(states) if state["t_sent_ns"] <= events[2]["t_ns"]
+    ][-1]
+    stopped_at = before["x"], before["y"]
     assert math.dist(stopped_at, target) > CLOSE_M, "nothing to drive back, so this proves nothing"
     assert math.dist(returned_to, target) <= CLOSE_M
 
