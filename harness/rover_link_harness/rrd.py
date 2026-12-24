@@ -1,4 +1,4 @@
-"""Rerun recording checks (FR-1.21).
+"""Rerun recording checks.
 
 ``REQUIRED_ENTITIES`` is the contract between the dashboard node and the
 released recording: ``rover-link rrd-check <file>`` opens the file with the

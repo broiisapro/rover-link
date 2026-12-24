@@ -30,9 +30,9 @@ docker compose --project-directory . -f docker/compose.yaml exec rover ros2 para
 ```
 
 - Sections are keyed by node name as the launch files give it: `encoder_node`, `governor_node`, `heartbeat_node`, `link_monitor_rover`, `link_monitor_base` and so on. Both containers load the same file, and each node takes only its own section.
-- Unset or empty means no change. If the variable is set and the file is missing or sets nothing, the launch fails and the containers stop, so a run cannot be recorded with the defaults by mistake.
+- Unset or empty means no change. If the variable is set and the file is missing, has an empty section or names a node that does not exist, the launch fails and the containers stop, so a run cannot be recorded with the defaults by mistake.
 - `side` is refused: the launch files fix it for each link monitor.
-- ROS ignores a section whose node doesn't exist and a setting its node doesn't declare. Check a new name once with `ros2 param get`, as above.
+- ROS ignores a setting its node doesn't declare. Check a new one once with `ros2 param get`, as above.
 
 ## Traffic classes
 
@@ -50,6 +50,8 @@ docker compose --project-directory . -f docker/compose.yaml exec rover ros2 para
 Baseline: every class except `video_thumb` (the same in every profile) reliable, keep_last 10, no priority overrides, stock rmw_zenoh router/session configs except the connect endpoint (TCP only), fixed 2000 kbit/s video, no budget, no ABR.
 
 One source of truth: `configs/profiles/<profile>/qos_profiles.yaml`. The ROS fields feed `rover_link_common.qos.profile_for(cls, profile)`, the only place a `QoSProfile` is constructed. The Zenoh fields are rendered into `zenoh_session.json5` `qos/publication` entries by `make configs`.
+
+The e-stop state travels twice. `/rl/estop/cmd` is reliable, so on the tuned profile it uses the TCP link, and at high loss that link can stall for many seconds. Heartbeats use UDP and keep arriving meanwhile, so the 500 ms watchdog does not engage either. `Heartbeat` therefore has a field for the same state, `estop_engaged`. The reliable topic stays: it reaches a rover that connects late, and it carries the clear. Until the base sets the field and the rover acts on it, only the reliable topic stops the rover.
 
 ### Topics for two radios, thumbnails and error correction
 
