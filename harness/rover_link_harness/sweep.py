@@ -81,6 +81,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from rover_link_harness.compose import SIDES, Compose, ComposeError, Run, run_command
+from rover_link_harness.failover import EVENTS_FILE, INTERFACE_BYTES, sampler_command
 from rover_link_harness.impair.base import ImpairBackend, ImpairError
 from rover_link_harness.impair.dual import RADIOS, DualNetemBackend
 from rover_link_harness.impair.netem import NetemBackend
@@ -119,7 +120,6 @@ LOAD_RE = re.compile(r"load averages?:\s*([\d.]+)")
 Profile = Literal["baseline", "tuned", "tuned-dual"]
 DUAL_PROFILE = "tuned-dual"
 CONTROL_RADIO: Radio = "radio900"
-EVENTS_FILE = "network_events.jsonl"
 MAX_EVENT_DELAY_S = 1.0
 BLACKOUT = ConditionParams(loss_pct=100, loss_model="bernoulli", delay_ms=0, jitter_ms=0)
 
@@ -614,6 +614,22 @@ def wait_for_bags(compose: Compose, clock: RealClock, timeout_s: float = 10.0) -
             raise ComposeError(f"bag recording did not start on {side}")
 
 
+def start_byte_counters(
+    compose: Compose, backend: DualNetemBackend, cell_dir: str, seconds: float
+) -> None:
+    """Record how much each radio sends, once a second, until the cell is over."""
+    for side in SIDES:
+        interfaces = {
+            radio: name for (at, radio), name in backend.interfaces().items() if at == side
+        }
+        out = f"{cell_dir}/{INTERFACE_BYTES.format(side=side)}"
+        command = sampler_command(out, interfaces, seconds=seconds)
+        result = compose.compose_output("exec", "-d", "-T", side, *command)
+        if result.returncode != 0:
+            reason = " ".join((result.stderr or result.stdout).split())
+            raise ComposeError(f"could not start the byte counters on {side}: {reason}")
+
+
 def stop_bags(compose: Compose, clock: RealClock, timeout_s: float = BAG_STOP_TIMEOUT_S) -> None:
     for side in SIDES:
         compose.exec_in(side, ["pkill", "-INT", "-f", "ros2 bag record"])
@@ -772,6 +788,9 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
         t_start_ns = ctx.clock.now_ns()
         t_warm_ns = t_start_ns + int(ctx.warmup_s * 1e9)
         t_end_ns = t_warm_ns + int(ctx.duration_s * 1e9)
+        if cell.networks is not None:
+            seconds = ctx.warmup_s + ctx.duration_s
+            start_byte_counters(ctx.compose, backend, run_dir_container, seconds)
 
         ctx.clock.sleep(ctx.warmup_s)
         if cell.events:
@@ -784,6 +803,11 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
 
         stop_bags(ctx.compose, ctx.clock)
         bags_started = False
+        if cell.networks is not None:
+            for side in SIDES:
+                counters = run_dir_host / INTERFACE_BYTES.format(side=side)
+                if not counters.is_file() or not counters.stat().st_size:
+                    raise ComposeError(f"the byte counters on {side} recorded nothing")
         backend.clear()
         applied = False
         finished = True

@@ -217,11 +217,18 @@ def test_a_condition_that_makes_no_sense_is_refused(tmp_path, change, message):
 # -------------------------------------------------------------------- cells
 
 
-def without_overlays(runner, seen=None):
-    """The fake stack only knows commands on the base compose file."""
+def without_overlays(runner, seen=None, repo=None):
+    """The fake stack only knows commands on the base compose file.
+
+    With ``repo`` it also runs the byte counters, which write one sample.
+    """
 
     def run(cmd, env=None):
         cmd = list(cmd)
+        if "python3" in cmd and repo:
+            assert cmd[-2:] == [f"{r}={i}" for r, i in INTERFACES[cmd[-10]].items()], cmd
+            (repo / cmd[-6].removeprefix("/")).write_text('{"t_ns": 1}\n')
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[:2] == ["docker", "compose"]:
             overlays = []
             while cmd[6] == "-f":
@@ -246,6 +253,11 @@ class RecordingBackend:
         tc = FakeTc()
         return DualNetemBackend(tc, INTERFACES.__getitem__).apply(networks)
 
+    def interfaces(self):
+        return {
+            (side, radio): name for side in INTERFACES for radio, name in INTERFACES[side].items()
+        }
+
     def change(self, radio, params):
         self.log.append((self.clock.now_ns(), radio, params))
         self.clock.sleep(self.seconds)
@@ -260,7 +272,7 @@ def run(tmp_path):
         factory = ContextFactory(tmp_path)
         (factory.repo / "docker" / "compose.dual.yaml").write_text("services: {}\n")
         ctx = factory.context()
-        ctx.compose.run = without_overlays(factory.runner)
+        ctx.compose.run = without_overlays(factory.runner, repo=factory.repo)
         backend = RecordingBackend(factory.clock, seconds)
         ctx.dual_backend_factory = lambda: backend
         cells = expand_cells(load_matrix(write(tmp_path, change)))
@@ -348,6 +360,20 @@ def test_the_summary_checks_the_readback_of_every_radio(run):
     del data["readback"]["rover"]["radio900"]
     path.write_text(json.dumps(data))
     assert summarize_cell(folder).readback_ok is False
+
+
+def test_a_cell_without_byte_counters_fails(run, capsys):
+    ctx, cells, _ = run()
+    inner = ctx.compose.run
+
+    def silent(cmd, env=None):
+        if "python3" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return inner(cmd, env)
+
+    ctx.compose.run = silent
+    assert run_cells(ctx, cells) == 0
+    assert "byte counters on rover recorded nothing" in capsys.readouterr().err
 
 
 # ------------------------------------------------------- overlays and commands

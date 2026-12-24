@@ -255,6 +255,9 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
     science_rx = _read_jsonl(cell_dir / "base" / "science_rx.jsonl")
     video_rx = _read_jsonl(cell_dir / "base" / "video_rx.jsonl")
     video_tx = _read_jsonl(cell_dir / "rover" / "video_tx.jsonl")
+    # Thumbnails have frame numbers of their own, and stalls are about full video.
+    video_rx = [record for record in video_rx if record.get("stream", "full") == "full"]
+    video_tx = [record for record in video_tx if record.get("stream", "full") == "full"]
     bitrate = _read_jsonl(cell_dir / "rover" / "bitrate.jsonl")
     link_quality = _read_jsonl(cell_dir / "rover" / "link_quality.jsonl")
     estop_events = _read_jsonl(cell_dir / "rover" / "estop_events.jsonl")

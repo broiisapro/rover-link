@@ -1,0 +1,274 @@
+"""What an outage of one radio does to video and teleop (``summary_phase2.csv``)."""
+
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+import pandas as pd
+import pytest
+from rover_link_harness import analysis
+from rover_link_harness.failover import (
+    FAILOVER_COLUMNS,
+    INTERFACE_BYTES,
+    sampler_command,
+    summarize_failover,
+)
+from rover_link_harness.metrics import summarize_cell
+from rover_link_harness.schemas import ConditionJson, ConditionParams, NetworkEvent
+from rover_link_harness.sweep import EVENTS_FILE
+
+S = 1_000_000_000
+MS = 1_000_000
+WARM = 1_000 * S  # measuring starts here; every time below is seconds after it
+FPS = 15
+
+
+def at(seconds: float) -> int:
+    return WARM + round(seconds * S)
+
+
+class Cell:
+    """A made-up 40 s cell: radio24 is out from 10 s to 25 s.
+
+    Thumbnails show from 11.2 s and full video again from 26.5 s. Teleop takes
+    40 ms, and 44 ms during the outage.
+    """
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        link = ConditionParams(loss_pct=0, loss_model="bernoulli", delay_ms=5, jitter_ms=0)
+        self.condition = ConditionJson(
+            condition_id="outage",
+            profile="tuned-dual",
+            rep=1,
+            params=link,
+            readback={"rover": {}, "base": {}},
+            t_start_ns=WARM - 5 * S,
+            t_warm_ns=WARM,
+            t_end_ns=at(40),
+            backend="netem",
+            git_sha="x",
+            image_id="x",
+            seed=42,
+            networks={"radio900": link, "radio24": link},
+            events=[
+                NetworkEvent(t_s=10, network="radio24", action="blackout"),
+                NetworkEvent(t_s=25, network="radio24", action="restore"),
+            ],
+        )
+        self.events = [self.event(10, "blackout"), self.event(25, "restore")]
+        self.full = [i / FPS for i in range(40 * FPS) if i / FPS < 10 or i / FPS >= 26.5]
+        self.thumbs = [11.2 + i / 5 for i in range(74)]  # until 25.8 s
+        self.teleop = [(i, i / 20, 0.044 if 10 <= i / 20 < 25 else 0.040) for i in range(40 * 20)]
+        self.copies: list[tuple[int, float, float]] = []
+        # Bytes the rover sent per second: science and video over radio24.
+        self.rate = {"radio900": 12_000, "radio24": 260_000}
+        self.telemetry_bytes, self.science_bytes = 10_000, 10_000
+
+    def event(self, t: float, action: str, took: float = 0.3) -> dict:
+        return {
+            "t_s": t,
+            "network": "radio24",
+            "action": action,
+            "t_begin_ns": at(t),
+            "t_done_ns": at(t + took),
+        }
+
+    def write(self) -> Path:
+        def jsonl(name, records):
+            path = self.folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+        def frame(seq, t, stream):
+            return {
+                "frame_seq": seq,
+                "t_recv_ns": at(t),
+                "t_decoded_ns": at(t),
+                "decode_ok": True,
+                "displayable": True,
+                "keyframe": False,
+                "stream": stream,
+            }
+
+        frames = [frame(i, t, "full") for i, t in enumerate(self.full)]
+        frames += [frame(i, t, "thumbnail") for i, t in enumerate(self.thumbs)]
+        jsonl("base/video_rx.jsonl", sorted(frames, key=lambda f: f["t_recv_ns"]))
+        jsonl("base/teleop_tx.jsonl", [{"seq": n, "t_sent_ns": at(t)} for n, t, _ in self.teleop])
+        jsonl(
+            "rover/teleop_rx.jsonl",
+            [
+                {"seq": n, "t_sent_ns": at(t), "t_recv_ns": at(t + d), "stale": False}
+                for n, t, d in [*self.teleop, *self.copies]
+            ],
+        )
+        for name, size in (("telemetry", self.telemetry_bytes), ("science", self.science_bytes)):
+            sent = [{"seq": t, "t_sent_ns": at(t + 0.5), "bytes": size} for t in range(40)]
+            if name == "telemetry":
+                sent = [record | {"tier_hz": 20.0} for record in sent]
+            jsonl(f"rover/{name}_tx.jsonl", sent)
+        samples = [
+            {"t_ns": at(t), **{radio: 5_000 + t * rate for radio, rate in self.rate.items()}}
+            for t in range(-5, 43)
+        ]
+        jsonl(INTERFACE_BYTES.format(side="rover"), samples)
+        jsonl(EVENTS_FILE, self.events)
+        (self.folder / "condition.json").write_text(self.condition.model_dump_json())
+        return self.folder
+
+    def row(self):
+        return summarize_failover(self.write())
+
+
+@pytest.fixture
+def cell(tmp_path):
+    folder = tmp_path / "outage" / "tuned-dual" / "rep01"
+    folder.mkdir(parents=True)
+    return Cell(folder)
+
+
+def test_times_run_from_the_outage_to_the_first_picture(cell):
+    row = cell.row()
+    assert row.failover_ms == pytest.approx(1200)
+    assert row.recovery_ms == pytest.approx(1500, abs=1000 / FPS)
+    assert (row.condition_id, row.profile, row.rep) == ("outage", "tuned-dual", 1)
+
+
+def test_times_run_from_when_it_happened_not_from_the_plan(cell):
+    cell.events = [cell.event(10.4, "blackout"), cell.event(25.6, "restore")]
+    row = cell.row()
+    assert row.failover_ms == pytest.approx(800)
+    assert row.recovery_ms == pytest.approx(900, abs=1000 / FPS)
+
+
+def test_a_picture_that_cannot_be_shown_does_not_count(cell):
+    folder = cell.write()
+    path = folder / "base" / "video_rx.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    for record in records:
+        if record["stream"] == "thumbnail" and record["t_recv_ns"] < at(12):
+            record["displayable"] = False
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    assert summarize_failover(folder).failover_ms == pytest.approx(2000)
+
+
+def test_no_picture_in_time_is_no_number(cell):
+    """NaN, which every gate fails: not the time to a picture after the outage."""
+    cell.thumbs = [25.5]
+    assert math.isnan(cell.row().failover_ms)
+    cell.full = [t for t in cell.full if t < 10]
+    assert math.isnan(cell.row().recovery_ms)
+
+
+def test_teleop_is_compared_with_the_time_before_the_outage(cell):
+    row = cell.row()
+    assert row.teleop_p95_before_ms == pytest.approx(40)
+    assert row.teleop_p95_outage_ms == pytest.approx(44)
+    assert row.teleop_p95_ratio == pytest.approx(1.1)
+    assert row.teleop_delivery_outage == 1.0
+
+
+def test_failover_no_duplicate_delivery(cell):
+    """A command that arrives over both radios during the switch is one command."""
+    lost = {n for n, t, _ in cell.teleop if 10 <= t < 25 and n % 2}
+    kept = [entry for entry in cell.teleop if entry[0] not in lost]
+    cell.copies = [(n, t, d + 0.5) for n, t, d in kept if 10 <= t < 25]
+    folder = cell.write()
+    path = folder / "rover" / "teleop_rx.jsonl"
+    lines = [line for line in path.read_text().splitlines() if json.loads(line)["seq"] not in lost]
+    path.write_text("\n".join(lines) + "\n")
+
+    row = summarize_failover(folder)
+
+    # Counting copies would give 100 % delivered, and a p95 of the late copies.
+    assert row.teleop_delivery_outage == pytest.approx(0.5, abs=0.01)
+    assert row.teleop_p95_outage_ms == pytest.approx(44)
+
+
+def test_almost_no_teleop_in_the_outage_is_no_number(cell):
+    folder = cell.write()
+    path = folder / "rover" / "teleop_rx.jsonl"
+    lines = path.read_text().splitlines()
+    kept = [line for line in lines if not at(10) <= json.loads(line)["t_sent_ns"] < at(25)]
+    path.write_text("\n".join(kept) + "\n")
+    row = summarize_failover(folder)
+    assert math.isnan(row.teleop_p95_outage_ms) and math.isnan(row.teleop_p95_ratio)
+    assert row.teleop_delivery_outage == 0
+
+
+def test_video_share_comes_from_the_counters_while_both_radios_work(cell):
+    # Per second: 260,000 - 10,000 science = 250,000 on radio24, 12,000 - 10,000
+    # telemetry = 2,000 that could be video on radio900.
+    assert cell.row().video_radio24_pct == pytest.approx(100 * 250 / 252, abs=0.1)
+    cell.rate = {"radio900": 135_000, "radio24": 135_000}
+    assert cell.row().video_radio24_pct == pytest.approx(50, abs=0.1)
+    cell.rate = {"radio900": 9_000, "radio24": 260_000}
+    assert cell.row().video_radio24_pct == 100  # less than telemetry alone: nothing left over
+
+
+def test_no_counters_is_no_share(cell):
+    folder = cell.write()
+    (folder / INTERFACE_BYTES.format(side="rover")).unlink()
+    assert math.isnan(summarize_failover(folder).video_radio24_pct)
+
+
+@pytest.mark.parametrize("events", [[], [("radio900", "blackout")]])
+def test_a_cell_without_an_outage_of_the_video_radio(cell, events):
+    cell.events = [cell.event(10, action) | {"network": radio} for radio, action in events]
+    row = cell.row()
+    assert math.isnan(row.failover_ms) and math.isnan(row.recovery_ms)
+    assert math.isnan(row.teleop_p95_ratio)
+    # The time before the first change still shows where the video goes.
+    assert row.video_radio24_pct > 99
+
+
+def test_stalls_are_about_full_video_only(cell):
+    """Both streams count their frames from 0: one must not hide the other."""
+    row = summarize_cell(cell.write())
+    without = [t for t in cell.full]
+    gap_s = 26.5 - max(t for t in without if t < 10)
+    assert row.video_stall_pct == pytest.approx(100 * (gap_s - 1 / FPS) / 40, abs=0.3)
+    assert row.video_displayable_fps == pytest.approx(len(cell.full) / 40)
+
+
+def test_analyze_writes_the_second_table_only_for_two_radios(cell):
+    folder = cell.write()
+    (folder / "done.marker").write_text("done\n")
+    root = folder.parents[2]
+    analysis.analyze(root)
+    table = pd.read_csv(root / "summary_phase2.csv")
+    assert list(table.columns) == list(FAILOVER_COLUMNS)
+    assert len(table) == 1 and table["failover_ms"][0] == pytest.approx(1200)
+    assert "failover_ms" not in pd.read_csv(root / "summary.csv").columns
+
+    data = json.loads((folder / "condition.json").read_text())
+    data |= {"networks": None, "events": None, "profile": "tuned"}
+    (folder / "condition.json").write_text(json.dumps(data))
+    analysis.analyze(root)
+    # An old table must not stay beside new results.
+    assert not (root / "summary_phase2.csv").exists()
+
+
+def test_the_sampler_writes_the_counters_and_ends(tmp_path):
+    for name, value in (("ethA", 111), ("ethB", 222)):
+        folder = tmp_path / "net" / name / "statistics"
+        folder.mkdir(parents=True)
+        (folder / "tx_bytes").write_text(f"{value}\n")
+    out = tmp_path / "out.jsonl"
+    command = sampler_command(
+        str(out),
+        {"radio900": "ethA", "radio24": "ethB"},
+        seconds=0.25,
+        every_s=0.1,
+        root=str(tmp_path / "net"),
+    )
+    assert command[0] == "python3"
+    subprocess.run([sys.executable, *command[1:]], check=True, timeout=10)
+    samples = [json.loads(line) for line in out.read_text().splitlines()]
+    assert 2 <= len(samples) <= 4
+    assert {(s["radio900"], s["radio24"]) for s in samples} == {(111, 222)}
+    assert samples == sorted(samples, key=lambda s: s["t_ns"])
