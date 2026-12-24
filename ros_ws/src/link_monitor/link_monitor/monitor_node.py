@@ -1,4 +1,4 @@
-"""Link monitor node: probes, echoes, window stats, rx bytes and RSSI (FR-1.13).
+"""Link monitor node: probes, echoes, window stats, rx bytes and RSSI.
 
 One instance runs per side. It sends probes at 10 Hz, echoes the peer's probes
 unchanged, measures RTTs from the returning echoes, counts the serialized

@@ -1,4 +1,4 @@
-"""Adaptive bitrate controller behaviour (FR-1.12)."""
+"""Adaptive bitrate controller behaviour."""
 
 import os
 from pathlib import Path
@@ -116,7 +116,7 @@ def test_slow_start_ends_on_the_first_congestion_signal():
     assert controller.step(_report(), _link(), 2500.0, 0.0) == 900
     # A frame-loss step ends the slow start and cuts.
     assert controller.step(_report(loss_pct=40.0), _link(), 2500.0, 1.0) == 765
-    # After the cut the FR-1.12 gate applies: no evidence, no increase.
+    # After the cut the steady rule applies: no evidence, no increase.
     assert controller.step(_report(), _link(), 2500.0, 5.0) is None
 
 

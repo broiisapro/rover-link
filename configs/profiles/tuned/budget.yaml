@@ -1,4 +1,4 @@
-# Tuned profile: the bandwidth budget is active (FR-1.9).
+# Tuned profile: the bandwidth budget is active.
 #
 # Reserves are sized from serialized message rates plus transport headroom:
 #   estop     heartbeat 20 B at 10 Hz (about 5.6 kbit/s on the wire)   -> 10

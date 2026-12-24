@@ -1,4 +1,4 @@
-"""Bandwidth allocator and token-bucket limiter (FR-1.9)."""
+"""Bandwidth allocator and token-bucket limiter."""
 
 import pytest
 import yaml
@@ -106,8 +106,8 @@ def test_never_cuts_estop_teleop():
     assert allocation[TopicClass.SCIENCE] == 0.0
     assert allocation[TopicClass.VIDEO] == 0.0
 
-    # Even when capacity cannot cover estop plus teleop, neither is cut to
-    # zero; estop keeps its full reserve and teleop gets what is left.
+    # When capacity cannot cover estop plus teleop, estop keeps its full
+    # reserve and teleop gets what is left.
     starved = allocate(15.0, cfg)
     assert starved[TopicClass.ESTOP] == 10.0
     assert starved[TopicClass.TELEOP] == 5.0
@@ -115,6 +115,11 @@ def test_never_cuts_estop_teleop():
         starved[cls] == 0.0
         for cls in (TopicClass.LINK, TopicClass.TELEMETRY, TopicClass.SCIENCE, TopicClass.VIDEO)
     )
+
+    # Estop goes first: what covers only its reserve leaves teleop nothing.
+    lowest = allocate(10.0, cfg)
+    assert lowest[TopicClass.ESTOP] == 10.0
+    assert lowest[TopicClass.TELEOP] == 0.0
 
 
 def test_token_bucket_rate():

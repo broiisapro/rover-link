@@ -197,6 +197,31 @@ def test_a_queue_built_on_a_slow_link_is_gone_soon_after_it(slow_kbps):
     assert link.waiting_kbit() < 3 * SAMPLE_KBIT
 
 
+def test_the_reserve_is_released_when_the_last_sample_came_late():
+    floor = ScienceFloor(RESERVE_KBPS)
+    for second in range(20):
+        now = float(second)
+        floor.note_sample(SAMPLE_BYTES, now - 1.5, now)
+        floor.note_arrivals(400.0, now)
+        assert floor.update(100.0, now, rate_kbps=RESERVE_KBPS).waiting
+    for second in range(20, 85):
+        now = float(second)
+        floor.note_arrivals(115.0, now)
+        hold = floor.update(100.0, now, rate_kbps=RESERVE_KBPS)
+    assert not hold.waiting
+
+
+def test_one_late_sample_on_a_good_link_costs_nothing():
+    """A busy computer can hold up one sample. A full router holds up each one."""
+    floor = ScienceFloor(RESERVE_KBPS)
+    for second in range(40):
+        now = float(second)
+        floor.note_sample(SAMPLE_BYTES, now - (1.2 if second == 20 else 0.0), now)
+        floor.note_arrivals(100.0 + SAMPLE_KBIT + 14.0, now)
+        hold = floor.update(100.0, now, rate_kbps=RESERVE_KBPS)
+        assert hold.floor_kbps == RESERVE_KBPS
+
+
 def test_small_pictures_are_not_taken_for_science():
     """The base counts them too; as science they would hide that samples queue up."""
     runs = []

@@ -1,4 +1,4 @@
-"""Health of one radio on a two-radio profile (FR-2.3).
+"""Health of one radio on a two-radio profile.
 
 The rover sends a probe over each radio ten times a second, and the base answers
 over the same radio. ``RadioProbe`` is pure and clock-injected: it turns the

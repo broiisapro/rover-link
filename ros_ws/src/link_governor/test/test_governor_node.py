@@ -93,38 +93,69 @@ def test_the_science_floor_listens_only_when_it_is_on(ros):
     hold = node.runner.core.science.update(100.0, now_s, rate_kbps=275.0)
     assert hold.waiting
     assert hold.floor_kbps == 275.0
-    # One that took five seconds to get here waited behind a full router.
-    ros.heard[governor_node.SCIENCE_TOPIC][0](
-        SimpleNamespace(payload=bytes(32768), t_sent_ns=stamp - 5_000_000_000)
-    )
+    # Two that took five seconds to get here waited behind a full router.
+    for _ in range(2):
+        ros.heard[governor_node.SCIENCE_TOPIC][0](
+            SimpleNamespace(payload=bytes(32768), t_sent_ns=stamp - 5_000_000_000)
+        )
     hold = node.runner.core.science.update(100.0, now_s + 1.0, rate_kbps=275.0)
     assert hold.floor_kbps < 100.0
 
 
-def test_two_radios_publish_and_log_every_change_of_the_video_mode(ros, monkeypatch, tmp_path):
-    monkeypatch.setenv("RL_PROFILE", "tuned-dual")
-    monkeypatch.setenv("RL_RUN_DIR", str(tmp_path))
-    monkeypatch.setenv("RL_SIDE", "rover")
-    clock = SimpleNamespace(ns=1_000_000_000_000)
-    monkeypatch.setattr(governor_node, "now_ns", lambda: clock.ns)
-    node = governor_node.GovernorNode()
-    health = ros.heard[governor_node.RADIO_HEALTH_TOPIC][0]
+class Dual:
+    """The node on two radios, with the link monitor's reports and two clocks."""
 
-    def modes():
-        return [msg.mode for msg in ros.published if hasattr(msg, "mode")]
+    def __init__(self, ros, monkeypatch, tmp_path) -> None:
+        monkeypatch.setenv("RL_PROFILE", "tuned-dual")
+        monkeypatch.setenv("RL_RUN_DIR", str(tmp_path))
+        monkeypatch.setenv("RL_SIDE", "rover")
+        self.wall_ns = 1_000_000_000_000
+        self.steady_s = 50.0
+        self.answered_ns = 0
+        monkeypatch.setattr(governor_node, "now_ns", lambda: self.wall_ns)
+        monkeypatch.setattr(governor_node.time, "monotonic", lambda: self.steady_s)
+        self.ros = ros
+        self.node = governor_node.GovernorNode()
 
-    def report(up, seconds):
+    def modes(self) -> list[str]:
+        return [msg.mode for msg in self.ros.published if hasattr(msg, "mode")]
+
+    def wait(self, seconds: float) -> None:
+        self.wall_ns += round(seconds * 1e9)
+        self.steady_s += seconds
+
+    def report(self, up: bool, seconds: float) -> None:
         for _ in range(round(seconds / 0.2)):
-            clock.ns += 200_000_000
-            health(SimpleNamespace(radio="radio24", up=up, rtt_ms=20.0))
+            self.wait(0.2)
+            if up:
+                self.answered_ns = self.wall_ns - 50_000_000
+            self.ros.heard[governor_node.RADIO_HEALTH_TOPIC][0](
+                SimpleNamespace(
+                    radio="radio24",
+                    up=up,
+                    rtt_ms=20.0,
+                    t_ns=self.wall_ns,
+                    last_reply_ns=self.answered_ns,
+                )
+            )
 
-    report(True, 1.0)
-    assert modes() == ["full"]
-    report(False, 1.0)
-    assert modes() == ["full", "thumbnail"]
-    node._publish_mode(clock.ns)  # the repeat, which is not a change
-    report(True, 2.0)
-    assert modes() == ["full", "thumbnail", "thumbnail", "full"]
+
+@pytest.fixture
+def dual(ros, monkeypatch, tmp_path):
+    made = Dual(ros, monkeypatch, tmp_path)
+    yield made
+    made.node.close_log()
+
+
+def test_two_radios_publish_and_log_every_change_of_the_video_mode(dual, tmp_path):
+    node = dual.node
+    dual.report(True, 1.0)
+    assert dual.modes() == ["full"]
+    dual.report(False, 1.0)
+    assert dual.modes() == ["full", "thumbnail"]
+    node._mode_tick()  # the repeat, which is not a change
+    dual.report(True, 2.0)
+    assert dual.modes() == ["full", "thumbnail", "thumbnail", "full"]
     node.close_log()
     lines = (tmp_path / "rover" / "video_mode.jsonl").read_text().splitlines()
     rows = [json.loads(line) for line in lines]
@@ -134,6 +165,43 @@ def test_two_radios_publish_and_log_every_change_of_the_video_mode(ros, monkeypa
         ("full", "radio24 up"),
     ]
     assert all(set(row) == {"t_ns", "mode", "reason"} for row in rows)
+
+
+def test_a_restart_during_an_outage_never_asks_for_full_video(dual):
+    """The encoder still sends small pictures. One message would end that."""
+    dual.answered_ns = dual.wall_ns - 3_000_000_000
+    assert dual.modes() == []
+    dual.node._mode_tick()
+    dual.report(False, 1.0)
+    dual.node._mode_tick()
+    assert set(dual.modes()) == {"thumbnail"}
+
+
+def test_the_mode_is_published_without_a_link_monitor_too(dual):
+    """The stack counts as ready only once every topic has had a message."""
+    for _ in range(5):
+        dual.wait(1.0)
+        dual.node._mode_tick()
+    assert set(dual.modes()) == {"full"}
+
+
+def test_reports_that_stop_end_full_video(dual, tmp_path):
+    dual.report(True, 2.0)
+    for _ in range(5):
+        dual.wait(1.0)
+        dual.node._mode_tick()
+    assert dual.modes()[-1] == "thumbnail"
+    rows = (tmp_path / "rover" / "video_mode.jsonl").read_text().splitlines()
+    assert [json.loads(row)["reason"] for row in rows] == ["start", "no health reports"]
+
+
+def test_a_clock_set_back_does_not_hold_the_small_pictures(dual):
+    dual.report(True, 2.0)
+    dual.report(False, 1.0)
+    dual.report(True, 0.4)
+    dual.wall_ns -= 600_000_000_000
+    dual.report(True, 2.0)
+    assert dual.modes()[-1] == "full"
 
 
 def test_one_radio_has_no_video_mode(ros):
