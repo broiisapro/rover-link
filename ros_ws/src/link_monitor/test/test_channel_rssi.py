@@ -1,4 +1,4 @@
-"""RSSI from the channel model along the rover's own simulated path (FR-4.5)."""
+"""RSSI from the channel model along the rover's own simulated path."""
 
 import inspect
 import math

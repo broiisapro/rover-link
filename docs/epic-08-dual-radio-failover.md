@@ -90,8 +90,10 @@ The sweep cuts `radio24` for 5 s, once on clean radios and once with normal loss
 | F1 | `failover_ms`: outage to the first small picture | at most 2000, in every repetition |
 | F2 | `recovery_ms`: end of the outage to the first full picture | at most 3000, in every repetition |
 | F3 | `teleop_p95_ratio`: driving delay during the outage against before | at most 1.2, median |
+| F3 | `teleop_delivery_outage`: driving commands that arrived during the outage | at least 0.95, median |
+| F3 | `failsafe_trips`: times the rover stopped by itself | 0, in every repetition |
 | F4 | `video_radio24_pct`: video that used `radio24` while both worked | at least 95, median |
-| F5, F6 | conditions read back, recordings complete | all |
+| F5, F6, F7 | conditions read back, recordings complete, machine quiet | all |
 
 `test_failover.py` checks the same switch with looser limits (2.5 s and 3.5 s), with `radio900` held to its 250 kbit/s. It shows that failover works; the sweep measures how well.
 

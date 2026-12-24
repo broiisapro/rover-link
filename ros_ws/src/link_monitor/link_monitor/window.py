@@ -1,4 +1,4 @@
-"""Sliding-window link statistics (FR-1.13).
+"""Sliding-window link statistics.
 
 The window is pure and clock-injected: every method takes the wall-clock
 nanosecond timestamp of the sample, and ``stats(now_ns)`` prunes anything

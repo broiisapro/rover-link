@@ -1,7 +1,6 @@
 """Bandwidth budget: the profile loader, the allocator and the token bucket.
 
-The rules the allocator and the bucket satisfy (FR-1.9) are in their
-docstrings.
+The rules that the allocator and the bucket follow are in their docstrings.
 """
 
 from __future__ import annotations
@@ -189,7 +188,7 @@ _RESERVE_PRIORITY = (
 
 
 def allocate(capacity_kbps: float, cfg: BudgetConfig) -> dict[TopicClass, float]:
-    """Split a measured capacity among the classes (FR-1.9).
+    """Split a measured capacity among the classes.
 
     Satisfies the class reserves in priority order (estop, teleop, link,
     telemetry, video_thumb, science), caps each class at its max_kbps, and gives
@@ -253,7 +252,7 @@ def _split(
 
 
 class ClassRateLimiter:
-    """Token bucket gating one class's offered rate (FR-1.9)."""
+    """Token bucket gating one class's offered rate."""
 
     def __init__(
         self,

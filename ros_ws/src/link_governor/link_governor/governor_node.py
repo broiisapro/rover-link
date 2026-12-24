@@ -1,4 +1,4 @@
-"""Rover-side bandwidth governor node (FR-1.9, FR-1.12).
+"""Rover-side bandwidth governor node.
 
 Every second the governor folds the latest receiver report and link-quality
 sample into a capacity estimate, allocates the budget, drives the ABR and

@@ -1,4 +1,4 @@
-"""Bandwidth allocator and token-bucket limiter (FR-1.9)."""
+"""Bandwidth allocator and token-bucket limiter."""
 
 import pytest
 import yaml

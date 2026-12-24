@@ -1,4 +1,4 @@
-"""Adaptive bitrate controller (FR-1.12).
+"""Adaptive bitrate controller.
 
 The controller is pure and AIMD-shaped: it sees only receiver reports and
 link-quality samples, never the impairment settings. It multiplies the
@@ -81,7 +81,7 @@ class AbrController:
         # Slow start (issue #142): the conservative start is below every
         # plausible capacity, so the first probe does not need receiver
         # evidence. It ends on the first congestion signal, after which the
-        # FR-1.12 AIMD rules take over. Without it a source that legitimately
+        # steady AIMD rules take over. Without it a source that legitimately
         # undershoots its target by more than 10 % can never pass the
         # "receiver kept up" gate and the target sits at the floor forever.
         self._slow_start = slow_start

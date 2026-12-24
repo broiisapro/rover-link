@@ -1,4 +1,4 @@
-"""Sliding-window link statistics (FR-1.13)."""
+"""Sliding-window link statistics."""
 
 import math
 

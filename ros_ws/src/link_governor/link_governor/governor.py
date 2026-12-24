@@ -1,4 +1,4 @@
-"""Governor decision pipeline and its side-effect runner (FR-1.9, FR-1.12).
+"""Governor decision pipeline and its side-effect runner.
 
 ``GovernorCore`` is pure: receiver report + link quality -> capacity estimate,
 budget allocation, bitrate command, telemetry tier and science rate.

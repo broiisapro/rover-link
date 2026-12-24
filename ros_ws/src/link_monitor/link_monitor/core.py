@@ -1,4 +1,4 @@
-"""Side-agnostic bookkeeping for the link monitor node (FR-1.13).
+"""Side-agnostic bookkeeping for the link monitor node.
 
 Everything here is plain Python: the ROS node in ``monitor_node.py`` wraps it
 with publishers, subscriptions and timers, which keeps the probe, echo, loss

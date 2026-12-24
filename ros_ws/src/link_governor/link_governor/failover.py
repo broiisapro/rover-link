@@ -1,4 +1,4 @@
-"""When to send small pictures instead of full video (FR-2.3).
+"""When to send small pictures instead of full video.
 
 On a profile with two radios, full video and science use the fast one. When
 that radio goes down, video continues as small pictures over the other radio,

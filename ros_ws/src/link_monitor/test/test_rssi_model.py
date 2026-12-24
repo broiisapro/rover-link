@@ -1,4 +1,4 @@
-"""The simulated RSSI model (FR-1.13)."""
+"""The simulated RSSI model."""
 
 import pytest
 from link_monitor import rssi_model
