@@ -120,7 +120,7 @@ def test_missing_teleop_resume_fails():
     assert not result.passed
 
 
-def test_result_schema_is_exactly_k28():
+def test_result_has_exactly_the_fields_the_gate_reads():
     tx, rx, events = _streams()
     payload = _evaluate(tx, rx, events).to_json()
     assert set(payload) == {
