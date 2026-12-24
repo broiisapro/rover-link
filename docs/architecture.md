@@ -30,9 +30,9 @@ docker compose --project-directory . -f docker/compose.yaml exec rover ros2 para
 ```
 
 - Sections are keyed by node name as the launch files give it: `encoder_node`, `governor_node`, `heartbeat_node`, `link_monitor_rover`, `link_monitor_base` and so on. Both containers load the same file, and each node takes only its own section.
-- Unset or empty means no change. If the variable is set and the file is missing or sets nothing, the launch fails and the containers stop, so a run cannot be recorded with the defaults by mistake.
+- Unset or empty means no change. If the variable is set and the file is missing, has an empty section or names a node that does not exist, the launch fails and the containers stop, so a run cannot be recorded with the defaults by mistake.
 - `side` is refused: the launch files fix it for each link monitor.
-- ROS ignores a section whose node doesn't exist and a setting its node doesn't declare. Check a new name once with `ros2 param get`, as above.
+- ROS ignores a setting its node doesn't declare. Check a new one once with `ros2 param get`, as above.
 
 ## Traffic classes
 
