@@ -165,6 +165,9 @@ def test_loss_is_applied(stack):
         f"loss 20 %/side: {stats.loss_pct:.1f} % over {stats.sent} round trips "
         f"(expected 36 %, band {LOSS_LOW_PCT:.0f}-{LOSS_HIGH_PCT:.0f} %)"
     )
+    # Shown when the test fails: which side dropped too much or too little?
+    for side in ("rover", "base"):
+        print(f"{side}: {_exec(stack, side, 'tc', '-s', 'qdisc', 'show', timeout=30.0).stdout}")
     assert stats.sent == LOSS_SAMPLES, stats
     assert LOSS_LOW_PCT <= stats.loss_pct <= LOSS_HIGH_PCT, stats
 
