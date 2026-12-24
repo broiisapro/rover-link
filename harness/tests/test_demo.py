@@ -1,4 +1,4 @@
-"""The scripted demo storyline (FR-1.21).
+"""The scripted demo storyline.
 
 A fake runner records every call, so the tests cover the phase order, the
 scaled durations, the recording mode resolution and the cleanup on failure
