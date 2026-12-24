@@ -1,237 +1,48 @@
 name: CI
-
-# Runs for every pull request to main, for every push to main, and by hand.
-# Drafts are not checked until they are marked ready for review; until then
-# `required` fails on them.
-#
-# Every job uses GitHub's ARM machines, because the image is built for
-# linux/arm64 only. Merging waits for one job, `required`, which passes only
-# when every other job has passed.
-#
-# A pull request that changes only documents skips the image and the stack. The
-# two jobs still run and report, but their steps are skipped, because a merge
-# waits for them by name. Steps are skipped only on a clear "false", so a mistake
-# in this file runs too much and not too little. Anything else, and every run on main, tests it all.
-#
-# The image is built from scratch in both jobs. A cache of its layers was timed:
-# 20 s faster when nothing in the image changed, 10 s slower when ROS code did.
-#
-# The integration tests shape the radio link with the kernel's `netem`. When
-# the runner's kernel does not have it, even after loading the module, only the
-# tests that do not need it run, and the job summary says so. There is no other
-# way to impair the link.
-
+# Throwaway branch, never merged: runs the two phase 2 sweeps once for real.
 on:
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main]
   workflow_dispatch:
-
-# A new push to a pull request cancels the run it replaces. Runs on main each
-# get their own group, so every commit there keeps its result.
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
-
 jobs:
-  changes:
-    name: changes
-    if: github.event.pull_request.draft != true
+  sweep:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: failover, overlay: "--compose docker/compose.dual.yaml"}
+          - {name: fec, overlay: ""}
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 5
-    outputs:
-      stack: ${{ steps.decide.outputs.stack }}
-    steps:
-      # GitHub checks out the pull request merged into main, so the difference
-      # to the first parent is exactly what the pull request changes.
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 2
-      - name: decide whether the stack has to be tested
-        id: decide
-        env:
-          EVENT: ${{ github.event_name }}
-        run: |
-          stack=true
-          if [ "$EVENT" = pull_request ]; then
-            files=$(git diff --name-only --no-renames HEAD^1 HEAD)
-            printf '%s\n' "$files"
-            if [ -n "$files" ] && ! grep -qvE '^(docs/.*|[^/]*\.md|LICENSE)$' <<< "$files"; then
-              stack=false
-              echo "Only documents changed, so the image was not built and the stack was not tested." >> "$GITHUB_STEP_SUMMARY"
-            fi
-          fi
-          echo "stack=$stack" >> "$GITHUB_OUTPUT"
-
-  host-tests:
-    name: host-tests
-    if: github.event.pull_request.draft != true
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
-        with:
-          version: "0.13.1"
-      - name: sync
-        run: uv sync --frozen
-      - name: lint
-        run: make lint
-      - name: test
-        run: make test-host
-
-  ros-build-test:
-    name: ros-build-test
-    needs: changes
-    if: github.event.pull_request.draft != true
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
-    env:
-      RL_IMAGE: rover-link:ci
-    steps:
-      - uses: actions/checkout@v7
-        if: needs.changes.outputs.stack != 'false'
-      - name: build image
-        if: needs.changes.outputs.stack != 'false'
-        run: make image
-      - name: test the ROS packages
-        if: needs.changes.outputs.stack != 'false'
-        run: docker run --rm --platform linux/arm64 "$RL_IMAGE" /opt/rl/test-ros.sh
-
-  integration-smoke:
-    name: integration-smoke
-    needs: changes
-    if: github.event.pull_request.draft != true
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       RL_IMAGE: rover-link:ci
       COMPOSE_PROJECT_NAME: rl-ci
     steps:
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.stack != 'false'
       - uses: astral-sh/setup-uv@v7
-        if: needs.changes.outputs.stack != 'false'
         with:
           version: "0.13.1"
-      - name: sync
-        if: needs.changes.outputs.stack != 'false'
-        run: uv sync --frozen
-      - name: build image
-        if: needs.changes.outputs.stack != 'false'
-        run: make image
-      - name: probe netem
-        id: probe
-        if: needs.changes.outputs.stack != 'false'
-        run: .github/probe-netem.sh
-      - name: load sch_netem and probe again
-        id: modprobe
-        if: steps.probe.outputs.available == 'false'
-        run: |
-          sudo modprobe sch_netem || true
-          .github/probe-netem.sh
-      - name: decide which tests can run
-        id: netem
-        if: needs.changes.outputs.stack != 'false'
+      - run: uv sync --frozen
+      - run: make image
+      - run: .github/probe-netem.sh || (sudo modprobe sch_netem; .github/probe-netem.sh)
         env:
-          AT_START: ${{ steps.probe.outputs.available }}
-          AFTER_MODPROBE: ${{ steps.modprobe.outputs.available }}
+          GITHUB_OUTPUT: /dev/null
+      - run: sudo modprobe sch_netem || true
+      - name: sweep
+        run: uv run rover-link sweep configs/sweeps/${{ matrix.name }}.yaml --out results/${{ matrix.name }} --reps 3 ${{ matrix.overlay }}
+      - name: results
+        if: always()
         run: |
-          if [ "$AT_START" = true ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-            echo "how=available without loading a module" >> "$GITHUB_OUTPUT"
-          elif [ "$AFTER_MODPROBE" = true ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-            echo "how=available after modprobe sch_netem" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "how=not available, even after modprobe sch_netem" >> "$GITHUB_OUTPUT"
-            echo "::warning::netem is not available on this runner; only the integration tests that do not need it run"
-          fi
-      - name: integration tests
-        id: all_tests
-        if: needs.changes.outputs.stack != 'false' && steps.netem.outputs.available != 'false'
-        run: make test-integration
-      - name: integration tests that do not need netem
-        id: some_tests
-        if: steps.netem.outputs.available == 'false'
-        run: |
-          # Every file that shapes the link says so in one of these words.
-          mapfile -t shaping < <(grep -lE 'netem|"apply"|import bypass|bypass-check' \
-            tests/integration/test_*.py)
-          printf 'left out: %s\n' "${shaping[@]}"
-          uv run pytest tests/integration -m docker -q "${shaping[@]/#/--ignore=}"
-      - name: smoke gate
-        id: gate
-        if: needs.changes.outputs.stack != 'false' && steps.netem.outputs.available != 'false'
-        run: |
-          set -o pipefail
-          uv run rover-link bypass-check --out results/ci_smoke/bypass.json
-          # Video on the capped link varies most between runs, so it is always
-          # measured three times and the gate takes the median.
-          for cell in c00_clean_d50:1 c03_l20_d100_r2000:1 \
-              c04_l5_d100_r800:1 c04_l5_d100_r800:2 c04_l5_d100_r800:3; do
-            uv run rover-link run-condition configs/sweeps/quick.yaml \
-              --condition "${cell%:*}" --rep "${cell#*:}" --profile tuned --out results/ci_smoke
-          done
-          uv run rover-link analyze results/ci_smoke
-          uv run rover-link gate results/ci_smoke --gates configs/gates/ci_smoke.yaml \
-            | tee gate.txt
-      # The router logs too: without them a stack that did not start, or lost its
-      # link, cannot be explained afterwards.
-      - name: keep the logs of a failed run
-        if: failure()
-        uses: actions/upload-artifact@v4
+          uv run rover-link analyze results/${{ matrix.name }}
+          cat results/${{ matrix.name }}/summary*.csv
+          uv run rover-link gate results/${{ matrix.name }} --gates configs/gates/phase2_${{ matrix.name }}.yaml || true
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: failed-run
+          name: ${{ matrix.name }}
           path: |
-            results/ci_smoke
-            runs/**/*.jsonl
-            runs/**/*.log
+            results
+            !results/**/*.mcap
           if-no-files-found: ignore
           retention-days: 14
-      # Written last, so that it says what happened and not what was planned.
-      - name: summary
-        if: always() && needs.changes.outputs.stack != 'false'
-        env:
-          NETEM: ${{ steps.netem.outputs.how || 'not known, the job failed earlier' }}
-          ALL_TESTS: ${{ steps.all_tests.outcome }}
-          SOME_TESTS: ${{ steps.some_tests.outcome }}
-          GATE: ${{ steps.gate.outcome }}
-        run: |
-          {
-            echo "netem: $NETEM"
-            echo
-            echo "| Part | Result |"
-            echo "|---|---|"
-            echo "| All integration tests | $ALL_TESTS |"
-            echo "| Only the tests that do not need netem | $SOME_TESTS |"
-            echo "| Bypass check, the measured cells and their gates | $GATE |"
-            if [ -f gate.txt ]; then
-              echo
-              echo '```'
-              cat gate.txt
-              echo '```'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  required:
-    name: required
-    needs: [changes, host-tests, ros-build-test, integration-smoke]
-    # On a draft too. The other jobs are skipped there, so this one fails. If it
-    # were skipped as well, GitHub would count it as passed.
-    if: always()
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 5
-    steps:
-      - name: every job passed
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: |
-          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
-          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS" > /dev/null
