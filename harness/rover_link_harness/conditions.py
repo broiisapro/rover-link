@@ -1,4 +1,4 @@
-"""Apply and clear impairment conditions on the running stack (FR-1.16).
+"""Apply and clear impairment conditions on the running stack.
 
 ``apply`` builds a :class:`ConditionParams` from the CLI options, applies it
 through the netem backend on **both** radio egress paths (per-direction

@@ -13,6 +13,27 @@ Rover Link is a ROS 2 Jazzy communications layer for a planetary-style rover on 
 - Config files are bind-mounted read-only from `configs/`; run outputs are bind-mounted read-write from `runs/`.
 - Compose is always invoked from the repo root as `docker compose --project-directory . -f docker/compose.yaml <cmd>`, so the root `.env` sets `COMPOSE_PROJECT_NAME` and relative paths resolve against the repo root. Each checkout uses its own project name, so several stacks can run side by side.
 
+## Settings for one run
+
+Every node reads its own `config/params.yaml`. To change settings for one run without editing those files, put a ROS 2 parameters file in the run folder and set `RL_PARAMS_OVERRIDE` to its path inside the containers. Both launch files load it after each node's own file, so what it sets wins and every other setting keeps its value.
+
+```yaml
+# runs/key7/params_override.yaml
+encoder_node:
+  ros__parameters:
+    key_int_max: 7
+```
+
+```bash
+RL_RUN_DIR=/runs/key7 RL_PARAMS_OVERRIDE=/runs/key7/params_override.yaml uv run rover-link up
+docker compose --project-directory . -f docker/compose.yaml exec rover ros2 param get /encoder_node key_int_max
+```
+
+- Sections are keyed by node name as the launch files give it: `encoder_node`, `governor_node`, `heartbeat_node`, `link_monitor_rover`, `link_monitor_base` and so on. Both containers load the same file, and each node takes only its own section.
+- Unset or empty means no change. If the variable is set and the file is missing or sets nothing, the launch fails and the containers stop, so a run cannot be recorded with the defaults by mistake.
+- `side` is refused: the launch files fix it for each link monitor.
+- ROS ignores a section whose node doesn't exist and a setting its node doesn't declare. Check a new name once with `ros2 param get`, as above.
+
 ## Traffic classes
 
 | Class | Topics | Tuned ROS QoS | Zenoh priority | Congestion control | Link (tuned) |

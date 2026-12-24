@@ -1,4 +1,4 @@
-"""Plot generation for analyzed sweep results (FR-1.19).
+"""Plot generation for analyzed sweep results.
 
 Baseline and tuned share one axes per figure with fixed colours, the median is
 marked and the min-max range over reps is drawn as an error bar. Output is
@@ -17,6 +17,7 @@ A row contributes to a figure only when its condition columns match exactly.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ from rover_link_harness.schemas import SummaryRow  # noqa: E402
 
 PROFILE_COLORS = {"baseline": "#d62728", "tuned": "#1f77b4"}
 PROFILE_MARKERS = {"baseline": "s", "tuned": "o"}
+VARIANT_COLORS = ("#2ca02c", "#9467bd", "#ff7f0e", "#17becf", "#8c564b", "#e377c2")
 
 LOSS_CONTEXT = {"delay_ms": 100, "rate_kbit": 2000}
 RATE_CONTEXT = {"delay_ms": 100, "loss_pct": 5.0}
@@ -104,6 +106,16 @@ def series_points(
     return by_profile
 
 
+def profile_colors(profiles: Iterable[str]) -> dict[str, str]:
+    """Fixed colours for the profiles; variants share a palette in name order."""
+    names = sorted(set(profiles))
+    variants = [name for name in names if name not in PROFILE_COLORS]
+    colors = {name: PROFILE_COLORS[name] for name in names if name in PROFILE_COLORS}
+    for index, name in enumerate(variants):
+        colors[name] = VARIANT_COLORS[index % len(VARIANT_COLORS)]
+    return colors
+
+
 def _draw(
     ax,
     rows: list[dict[str, Any]],
@@ -116,9 +128,11 @@ def _draw(
     xticks: list[float] | None = None,
     xticklabels: list[str] | None = None,
 ) -> None:
-    for profile, points in series_points(rows, x_of, y_column).items():
-        color = PROFILE_COLORS.get(profile, "#7f7f7f")
-        marker = PROFILE_MARKERS.get(profile, "o")
+    series = series_points(rows, x_of, y_column)
+    colors = profile_colors(series)
+    for profile, points in series.items():
+        color = colors[profile]
+        marker = PROFILE_MARKERS.get(profile, "^")
         error = [
             [median - low for median, low in zip(points["median"], points["low"], strict=False)],
             [high - median for median, high in zip(points["median"], points["high"], strict=False)],
@@ -204,7 +218,7 @@ def plot_video_stall_vs_rate(rows: list[SummaryRow] | list[dict], path: Path) ->
 
 
 def write_plots(rows: list[SummaryRow] | list[dict], directory: Path) -> list[Path]:
-    """Write the three FR-1.19 figures under ``directory/plots``."""
+    """Write the three comparison figures under ``directory/plots``."""
     plots_dir = directory / PLOTS_DIR
     plots_dir.mkdir(parents=True, exist_ok=True)
     return [
