@@ -198,6 +198,7 @@ def main() -> None:
             watchdog.on_heartbeat(t_recv_ns)
             if estop_gate.heartbeat(bool(message.estop_engaged), message.t_sent_ns):
                 watchdog.on_estop(t_recv_ns, engaged=True)
+                drive.on_stop()
             log_estop_events()
 
         def on_estop(message: EStop) -> None:
@@ -206,6 +207,8 @@ def main() -> None:
             if not estop_gate.accept(engaged, message.t_sent_ns, initial=initial):
                 return
             watchdog.on_estop(events.now_ns(), engaged)
+            if engaged:
+                drive.on_stop()
             log_estop_events()
 
         def on_set_parameters(params: list) -> SetParametersResult:

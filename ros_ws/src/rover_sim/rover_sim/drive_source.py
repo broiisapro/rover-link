@@ -77,12 +77,17 @@ class DriveSource:
         self._nav = (linear_x, angular_z) if is_possible(linear_x, angular_z) else None
         self._nav_ns = now_ns
 
+    def on_stop(self) -> None:
+        """The operator stopped the rover. It may be over before the next step."""
+        if self._mode == RETURN:
+            self._return_stopped = True
+
     def velocity(
         self, now_ns: int, estop_state: int, teleop: tuple[float, float]
     ) -> tuple[float, float]:
         """The (linear, angular) velocity to apply now."""
         if estop_state == OPERATOR:
-            self._return_stopped = self._mode == RETURN
+            self.on_stop()  # also when the return was announced during the stop
             return STILL
         if self._mode == TELEOP:
             return teleop if estop_state == ARMED else STILL

@@ -156,6 +156,25 @@ def test_a_short_stop_ends_a_return_instead_of_pausing_it() -> None:
     assert source.velocity(6 * S, LINK_LOSS, STILL) == NAV_CMD
 
 
+def test_a_stop_lifted_before_the_next_step_ends_a_return_too() -> None:
+    """A stalled connection can deliver both together, so no step sees the stop."""
+    source = DriveSource()
+    source.on_mode(0, RETURN)
+    source.on_nav(0, *NAV_CMD)
+    source.on_stop()
+
+    assert source.velocity(10 * MS, ARMED, STILL) == STILL
+
+
+def test_a_stop_lifted_before_the_return_does_not_block_it() -> None:
+    source = DriveSource()
+    source.on_stop()
+    source.on_mode(1 * S, RETURN)
+    source.on_nav(1 * S, *NAV_CMD)
+
+    assert source.velocity(1 * S, LINK_LOSS, STILL) == NAV_CMD
+
+
 def test_a_stop_before_the_return_does_not_block_it() -> None:
     source = DriveSource()
     source.velocity(0, OPERATOR, STILL)
