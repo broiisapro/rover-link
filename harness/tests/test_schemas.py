@@ -331,7 +331,6 @@ ONE_RADIO = {"radio24": SAMPLES[ConditionJson]["params"]}
         ({"networks": ONE_RADIO}, "radio900 and radio24"),
         ({"readback": {"rover": [], "base": []}}, "readback of rover"),
         ({"readback": {"base": {"radio900": [], "radio5": []}}}, "readback of base"),
-        ({"readback": {"base": {"radio900": []}}}, "readback of base"),
     ],
 )
 def test_half_described_two_radio_conditions_are_rejected(changes: dict, reason: str) -> None:

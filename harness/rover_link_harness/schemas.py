@@ -243,8 +243,9 @@ class ConditionJson(BaseModel):
         if set(self.networks) != {"radio900", "radio24"}:
             raise ValueError("networks must describe radio900 and radio24")
         for side, radios in self.readback.items():
-            if not isinstance(radios, dict) or set(radios) != set(self.networks):
-                raise ValueError(f"readback of {side} must have one entry for each radio")
+            # A radio may be missing: the analysis marks such a cell as not checked.
+            if not isinstance(radios, dict) or not set(radios) <= set(self.networks):
+                raise ValueError(f"readback of {side} must be keyed by radio")
         return self
 
 
