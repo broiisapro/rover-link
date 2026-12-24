@@ -185,11 +185,8 @@ def test_rendered_block_is_valid_json():
     quoted = re.sub(r"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*):", r'\1"\2":', quoted)
     quoted = re.sub(r",(\s*[}\]])", r"\1", quoted)
     parsed = json.loads(quoted)
-<<<<<<< HEAD
     # One entry per class and one per overridden topic.
     assert len(parsed["publication"]) == len(qos["classes"]) + len(qos["overrides"])
-=======
-    assert len(parsed["publication"]) == 7
 
 
 def test_tuned_base_router_connects_tcp_before_udp():
@@ -202,4 +199,3 @@ def test_tuned_base_router_connects_tcp_before_udp():
     endpoints = (REPO_ROOT / "configs/profiles/tuned/endpoints.yaml").read_text(encoding="utf-8")
     links = yaml.safe_load(endpoints)["base_router_connect"]
     assert [link.split("/")[0] for link in links] == ["tcp", "udp"]
->>>>>>> fix/base-waits-for-peer-name
