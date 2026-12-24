@@ -72,9 +72,13 @@ def test_the_extra_launch_file_runs_and_stops_with_the_rover():
             assert time.monotonic() < deadline, f"{nodes}\n{rover_log(stack)}"
             time.sleep(1)
 
-        stack.run_compose("stop", "rover")
+        stack.run_compose("stop")
         log = rover_log(stack)
         assert "[map_saver_server-1]: process has finished cleanly" in log, log
-        state = stack.compose_output("ps", "-a", "--format", "{{.ExitCode}}", "rover")
-        # 137 would mean that Docker had to kill the container.
-        assert state.stdout.strip() == "0", f"{state.stdout}\n{log}"
+        exit_codes = {
+            side: stack.compose_output("ps", "-a", "--format", "{{.ExitCode}}", side).stdout.strip()
+            for side in ("rover", "base")
+        }
+        # The base has no second launch file, so it shows what a normal stop
+        # returns. 137 would mean that Docker had to kill the container.
+        assert exit_codes["rover"] == exit_codes["base"] != "137", f"{exit_codes}\n{log}"
