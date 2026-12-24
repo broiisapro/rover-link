@@ -759,6 +759,7 @@
         /// Configure TCP write buffer size (bytes)
         // so_sndbuf: 123456,
       },
+      tcp: { so_sndbuf: 32768 },
       // // Configure optional TCP link specific parameters
       // tcp: {
       //   /// Optional configuration for TCP system buffers sizes for TCP links
