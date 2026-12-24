@@ -95,3 +95,11 @@ def test_heartbeats_without_commands_do_not_keep_the_rover_moving() -> None:
     # No re-arm: the next command moves the rover in the same step.
     _offer(filt, now_ms=4000, sent_ms=4000)
     assert drive.velocity(4000 * MS, watchdog.state, filt.velocity(4000 * MS)) == (0.5, 0.1)
+
+
+def test_a_command_does_not_come_back_when_the_clock_is_set_back() -> None:
+    filt = CommandFilter()
+    _offer(filt, now_ms=20_000, sent_ms=20_000)
+    assert filt.velocity(20_600 * MS) == STILL
+
+    assert filt.velocity(20_100 * MS - 10_000 * MS) == STILL

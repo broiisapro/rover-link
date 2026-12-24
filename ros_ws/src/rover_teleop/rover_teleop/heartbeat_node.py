@@ -32,9 +32,9 @@ from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import EStop, Heartbeat
 
 DEFAULT_HZ = 10.0
-#: The rover stops after 500 ms of silence. Below 5 Hz two lost heartbeats would
-#: be enough for that; above 50 Hz they would compete with what they protect.
-MIN_HZ = 5.0
+#: The rover stops after 500 ms of silence. At 5 Hz two lost heartbeats in a row
+#: are enough for that; above 50 Hz they would compete with what they protect.
+MIN_HZ = 6.0
 MAX_HZ = 50.0
 #: Far enough from the original that one short loss doesn't take both.
 BURST_GAP_S = 0.005

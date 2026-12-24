@@ -58,6 +58,7 @@ class CommandFilter:
 
     def velocity(self, now_ns: int) -> tuple[float, float]:
         """The (linear, angular) velocity asked for now; zero once it expired."""
-        if self.timeout_ns > 0 and now_ns - self.since_ns > self.timeout_ns:
+        # A negative age means the clock was set back: the real age is unknown.
+        if self.timeout_ns > 0 and not 0 <= now_ns - self.since_ns <= self.timeout_ns:
             return (0.0, 0.0)
         return (self.linear_x, self.angular_z)
