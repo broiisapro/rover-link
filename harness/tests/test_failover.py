@@ -65,9 +65,9 @@ class Cell:
         self.thumbs = [11.2 + i / 5 for i in range(74)]  # until 25.8 s
         self.teleop = [(i, i / 20, 0.044 if 10 <= i / 20 < 25 else 0.040) for i in range(40 * 20)]
         self.copies: list[tuple[int, float, float]] = []
-        # Bytes the rover sent per second: science and video over radio24.
-        self.rate = {"radio900": 12_000, "radio24": 260_000}
-        self.telemetry_bytes, self.science_bytes = 10_000, 10_000
+        # Video bytes per second, and the part of them that goes over radio900.
+        self.video = [20_000 + 10_000 * (t * 7 % 5) for t in range(-5, 43)]
+        self.leak = 0.0
 
     def event(self, t: float, action: str, took: float = 0.3) -> dict:
         return {
@@ -106,15 +106,27 @@ class Cell:
                 for n, t, d in [*self.teleop, *self.copies]
             ],
         )
-        for name, size in (("telemetry", self.telemetry_bytes), ("science", self.science_bytes)):
-            sent = [{"seq": t, "t_sent_ns": at(t + 0.5), "bytes": size} for t in range(40)]
-            if name == "telemetry":
-                sent = [record | {"tier_hz": 20.0} for record in sent]
-            jsonl(f"rover/{name}_tx.jsonl", sent)
-        samples = [
-            {"t_ns": at(t), **{radio: 5_000 + t * rate for radio, rate in self.rate.items()}}
-            for t in range(-5, 43)
-        ]
+        # The counters start anywhere, and both radios carry more than video:
+        # about 7.7 kB/s of small messages, and a science sample a second.
+        sent = {"radio900": 5_000.0, "radio24": 900_000.0}
+        samples, frames = [], []
+        for n, size in enumerate(self.video):
+            samples.append({"t_ns": at(n - 5), **{radio: int(b) for radio, b in sent.items()}})
+            sent["radio900"] += 7_700 + 150 * (n % 4 - 1.5) + self.leak * size
+            sent["radio24"] += 34_000 + (1 - self.leak) * size
+            frames += [
+                {
+                    "frame_seq": len(frames) + i,
+                    "t_capture_ns": at(n - 5 + i / FPS),
+                    "t_sent_ns": at(n - 5 + (i + 0.5) / FPS),
+                    "bytes": size // FPS,
+                    "keyframe": False,
+                    "bitrate_kbps": 300,
+                    "codec": "h264",
+                }
+                for i in range(FPS)
+            ]
+        jsonl("rover/video_tx.jsonl", frames)
         jsonl(INTERFACE_BYTES.format(side="rover"), samples)
         jsonl(EVENTS_FILE, self.events)
         (self.folder / "condition.json").write_text(self.condition.model_dump_json())
@@ -200,14 +212,20 @@ def test_almost_no_teleop_in_the_outage_is_no_number(cell):
     assert row.teleop_delivery_outage == 0
 
 
-def test_video_share_comes_from_the_counters_while_both_radios_work(cell):
-    # Per second: 260,000 - 10,000 science = 250,000 on radio24, 12,000 - 10,000
-    # telemetry = 2,000 that could be video on radio900.
-    assert cell.row().video_radio24_pct == pytest.approx(100 * 250 / 252, abs=0.1)
-    cell.rate = {"radio900": 135_000, "radio24": 135_000}
-    assert cell.row().video_radio24_pct == pytest.approx(50, abs=0.1)
-    cell.rate = {"radio900": 9_000, "radio24": 260_000}
-    assert cell.row().video_radio24_pct == 100  # less than telemetry alone: nothing left over
+@pytest.mark.parametrize("leak", [0, 0.03, 0.1, 0.5, 1])
+def test_video_share_comes_from_the_counters_while_both_radios_work(cell, leak):
+    """Probes and headers on radio900 are not video, however little video there is."""
+    cell.leak = leak
+    assert cell.row().video_radio24_pct == pytest.approx(100 * (1 - leak), abs=0.5)
+    cell.video = [size // 3 for size in cell.video]  # 7 to 20 kB/s
+    assert cell.row().video_radio24_pct == pytest.approx(100 * (1 - leak), abs=3)
+
+
+def test_a_share_that_cannot_be_told_is_no_share(cell):
+    cell.video = [cell.video[0]] * len(cell.video)  # nothing to tell video from the rest by
+    assert math.isnan(cell.row().video_radio24_pct)
+    cell.video = [1_000 + 10 * (t % 3) for t in range(len(cell.video))]  # drowned in the rest
+    assert math.isnan(cell.row().video_radio24_pct)
 
 
 def test_no_counters_is_no_share(cell):

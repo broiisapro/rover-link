@@ -14,10 +14,12 @@ two tables share ``condition_id``, ``profile`` and ``rep``.
   second divided by the first. As everywhere, a command counts once however often
   it arrives, by its first arrival, and below 5 % delivery there is no latency.
 - ``video_radio24_pct``: how much of the video left the rover over ``radio24``
-  before anything was changed. The interface counters give all bytes per radio.
-  Science is taken off ``radio24`` and telemetry off ``radio900``, by the sizes in
-  their logs, and what is left counts as video. Probes and packet headers on
-  ``radio900`` are therefore counted as video too, so the real share is higher.
+  before anything was changed. The interface counters give all bytes of a radio,
+  and ``radio900`` always sends some 8 kB/s of probes, telemetry and headers, so
+  a plain share would be too low whenever there is little video. Instead: how many
+  more bytes did ``radio900`` send in the seconds with more video? None means that
+  all video used ``radio24``. NaN when the video hardly changed, or when that
+  number is less certain than ``MAX_ERROR``.
 
 NaN fails every gate.
 """
@@ -28,6 +30,7 @@ import math
 from collections.abc import Mapping
 from pathlib import Path
 
+import numpy as np
 from pydantic import BaseModel, ConfigDict
 
 from rover_link_harness.metrics import (
@@ -44,6 +47,8 @@ VIDEO_RADIO = "radio24"
 CONTROL_RADIO = "radio900"
 EVENTS_FILE = "network_events.jsonl"
 INTERFACE_BYTES = "interface_bytes_{side}.jsonl"
+# The gate asks for 95 %, so the leak has to be known to within 2 %.
+MAX_ERROR = 0.02
 NAN = float("nan")
 
 # Runs inside a container for the length of a cell. One process that reads two
@@ -113,20 +118,31 @@ def _video_share_pct(cell_dir: Path, t_lo_ns: int, t_hi_ns: int) -> float:
     samples = window(
         _read_jsonl(cell_dir / INTERFACE_BYTES.format(side="rover")), t_lo_ns, t_hi_ns, key="t_ns"
     )
-    if len(samples) < 2:
+    if len(samples) < 4:
         return NAN
-    first, last = samples[0], samples[-1]
-
-    def left_over(radio: str, stream: str) -> float:
-        logged = window(
-            _read_jsonl(cell_dir / "rover" / f"{stream}_tx.jsonl"), first["t_ns"], last["t_ns"]
-        )
-        sent = last[radio] - first[radio] - sum(record["bytes"] for record in logged)
-        return max(0.0, float(sent))
-
-    video = left_over(VIDEO_RADIO, "science")
-    other = left_over(CONTROL_RADIO, "telemetry")
-    return 100.0 * video / (video + other) if video + other > 0 else NAN
+    frames = [
+        record
+        for record in _read_jsonl(cell_dir / "rover" / "video_tx.jsonl")
+        if record.get("stream", "full") == "full"
+    ]
+    # Per second: the video sent, and everything radio900 sent.
+    video, _ = np.histogram(
+        [record["t_sent_ns"] for record in frames],
+        bins=[sample["t_ns"] for sample in samples],
+        weights=[record["bytes"] for record in frames],
+    )
+    other = np.diff([float(sample[CONTROL_RADIO]) for sample in samples])
+    video = video - video.mean()
+    other = other - other.mean()
+    spread = float(video @ video)
+    if spread == 0:
+        return NAN
+    leak = float(video @ other) / spread
+    rest = other - leak * video
+    error = math.sqrt(float(rest @ rest) / (len(other) - 2) / spread)
+    if error > MAX_ERROR:
+        return NAN
+    return 100.0 * (1.0 - min(1.0, max(0.0, leak)))
 
 
 def summarize_failover(cell_dir: Path) -> FailoverRow:
