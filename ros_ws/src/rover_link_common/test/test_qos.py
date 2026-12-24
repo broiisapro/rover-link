@@ -72,6 +72,15 @@ def test_tuned_override_wins_over_class():
 
 
 @pytest.mark.parametrize("profile", PROFILES)
+def test_an_old_resume_is_never_replayed(profile):
+    # Latched, it would reach a node that starts or reconnects later and hand
+    # control back to the operator without a new decision.
+    resume = profile_for(TopicClass.ESTOP, profile, "/rl/autonomy/resume")
+    assert resume.durability == rclpy.qos.DurabilityPolicy.VOLATILE
+    assert resume.reliability == rclpy.qos.ReliabilityPolicy.RELIABLE
+
+
+@pytest.mark.parametrize("profile", PROFILES)
 def test_thumbnails_keep_only_the_newest_frame(profile):
     # A late thumbnail is worthless, so nothing may be resent or queued.
     qos_profile = profile_for(TopicClass.VIDEO_THUMB, profile, "/rl/video/thumb_stream")
