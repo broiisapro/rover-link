@@ -17,23 +17,23 @@ A lost packet costs a whole frame, and a lost frame freezes the picture until th
 With `fec_enabled: true` on the encoder node, each frame of the full stream is sent as `k` data and `m` parity `VideoShard` messages on `/rl/video/shard`, and nothing is sent on `/rl/video/frames`. The receiver needs no setting: it listens to both topics. Thumbnails are never split.
 
 - **How many.** A frame gets as many data shards as it needs packets anyway: one for every 1200 bytes, at most 32. A fixed 8 would turn a 2500-byte frame from 2 packets into 8, plus parity. Many queues count packets and not bytes, so at a low bitrate those extra packets alone could fill them.
-- **Spacing.** The shards of a frame leave 4 ms apart, closer for more than 11 of them, so that the last one is out after 45 ms. Zenoh merges messages that leave together into one packet, and shards in one packet are lost together. Sent all at once, hardly any frame lost only a part of its shards, so the parity did almost nothing (see below).
+- **Spacing.** The shards of a frame leave 4 ms apart, closer for more than 11 of them, so that the last one is out 45 ms after the first, or up to 48 ms with the 1 ms timer that sends them. Zenoh merges messages that leave together into one packet, and shards in one packet are lost together. Sent all at once, hardly any frame lost only a part of its shards, so the parity did almost nothing (see below).
 - **Rebuilding.** A frame goes to the decoder as soon as any `k` of its shards are there. A frame that is not complete 133 ms (two frame intervals) after its first shard is given up and counts as lost, with the usual consequences: a keyframe request, and nothing displayable until the next keyframe. No part of an incomplete frame reaches the decoder. The deadline also ends a frame that is sent too slowly: if the encoder program stands still for longer than that between two shards, the frame is lost on a perfect link. Seen once, on a busy machine.
 - **Order.** The decoder needs frames in order, so a complete frame waits for an older one that can still be completed, at most until that one's deadline. A frame of which nothing arrived holds nothing back.
-- **Bitrate.** The bitrate the governor allows covers the parity too: the encoder gets the share `k`/(`k` + `m`) of an average frame. Without parity that is everything. With parity it is half of a target up to 215 kbit/s, because a frame is a single shard there and parity can't be less than one whole shard. Above that it is between 60 and about 90 %, depending on the loss. Otherwise turning error correction on would send more than the budget allows. The picture gets fewer bits in return.
+- **Bitrate.** The bitrate the governor allows covers the parity too: the encoder gets the share `k`/(`k` + `m`) of an average frame. Without parity that is everything. With parity it is half of a target up to 215 kbit/s, because a frame is a single shard there and parity can't be less than one whole shard. Above that it is between 60 and about 90 %, depending on the loss. Otherwise turning error correction on would send more than the budget allows. The picture gets fewer bits in return. This holds for average frames. With keyframes six times as large as the others, a calculation gives between 13 % under and 20 % over the target, because frames are cut into whole shards.
 - **Target.** Each shard names the encoder's whole target, parity included, as `bitrate_kbps`, like a whole frame does.
 - **Load.** Every shard that arrives counts in the receiver report: parity, copies, and shards of frames that were given up. Message headers do not count, as before, but they matter more now, with one message for each packet instead of one for each frame.
 - **Loss.** `frame_loss_pct` in the receiver report counts frames that were not rebuilt. While parity repairs everything it stays 0, even with a third of the packets lost. `packet_loss_pct` is the share of shards that were lost before any repair, over the same two seconds. A frame counts once all its shards are there or 133 ms have passed. A frame of which nothing arrived counts with the median number of shards, which is too many if mostly small frames vanish. The number is NaN with whole frames, before the first shard and while thumbnails replace the video. With a copy of each frame, a copy that vanished entirely is not counted.
-- **Parity.** `m = ceil(k * r)`. The ratio `r` is `min(0.5, 2 * loss)`, rounded up to eighths, and changes at most once a second. It starts at a quarter. The link monitor reports no loss at all until its first probes are two seconds old, so what it says in the first 2.5 seconds is ignored. The loss is `probe_loss_pct` from `/rl/link/quality/rover`, or with two radios `loss_pct` of `radio24` from `/rl/link/radio_health`; never the emulator's settings. A probe counts as lost when it or its echo is, so the number covers both directions: 10 % each way reads as 19 %. It is used as it is.
+- **Parity.** `m = ceil(k * r)`. The ratio `r` is `min(0.5, 2 * loss)`, rounded up to eighths. It starts at a quarter. It rises at most once a second, and falls only after ten seconds in which less was enough, to the most that was needed in them. Otherwise one lost probe among thirty would move it, and the encoder's bitrate with it, all the time. The link monitor reports no loss at all until its first probes are two seconds old, so what it says in the first 2.5 seconds is ignored. The loss is `probe_loss_pct` from `/rl/link/quality/rover`, or with two radios `loss_pct` of `radio24` from `/rl/link/radio_health`; never the emulator's settings. A probe counts as lost when it or its echo is, so the number covers both directions: 10 % each way reads as 19 %. It is used as it is.
 - **Copies.** A frame that is sent twice (`duplicate_max_kbps`) is split the same way both times, because shards made with different parity can't be combined.
 - **Limits of the parity.** The number rests on about 30 probes, so it is coarse and a few seconds old. At no measured loss there is no parity, and the first losses after a quiet time hit unprotected frames. With H.265 each change of parity changes the encoder's bitrate, which reopens x265 and drops the frames it holds. On a link that loses packets because it is full, parity adds packets and can keep the loss, and with it itself, up.
-- **Queue.** The video class keeps the newest one or two messages. The shards of one frame arrive together, so this topic keeps 96: two frames of the largest size.
+- **Queue.** The video class keeps only the newest few messages: one or two on the tuned profiles, ten on baseline. The shards of one frame arrive together, so this topic keeps 96: two frames of the largest size.
 - **Records.** `video_tx` and `video_rx` carry `fec_k` and `fec_m`, and `video_rx` also `shards_rx`, the number of different shards that arrived before the deadline. A receive record is written once that number is final, up to 133 ms after the frame was decoded.
 
 ## Interfaces
 
 - `VideoShard` on `/rl/video/shard`: frame number, send time, codec, keyframe flag, index, `k`, `m`, frame length, target bitrate and the bytes of one shard.
-- `ReceiverReport.packet_loss_pct` on `/rl/video/receiver_report`: loss before repair, for the governor.
+- `ReceiverReport.packet_loss_pct` on `/rl/video/receiver_report`: loss before repair, for the governor. It uses the larger of this and the loss it works out from missing frames.
 - `fec_enabled` in `ros_ws/src/rover_video/config/params.yaml` is the only setting. The base needs none.
 - The readiness check accepts whole frames or shards, so a stack with error correction on becomes ready like any other.
 
@@ -46,7 +46,7 @@ With `fec_enabled: true` on the encoder node, each frame of the full stream is s
 - **Sized by packets, not a fixed 8 shards.** A small frame would otherwise become 8 to 12 packets instead of 1 or 2.
 - **Sent apart, not all at once.** Otherwise the transport puts the shards of a frame into one packet, and they are lost together.
 - **The parity is paid for out of the video's own bitrate**, so switching it on does not send more than the budget allows.
-- **The governor sees the loss before repair.** Otherwise it takes a repaired link for a good one and raises the bitrate until packets of other classes are lost. In the trial below only 37 % of the science arrived that way.
+- **The governor sees the loss before repair.** Otherwise it takes a repaired link for a good one and raises the bitrate until packets of other classes are lost. In the second trial below only 37 % of the science arrived that way on the 800 kbit/s link. The price: above about 5 % packet loss the default governor now goes down to 150 kbit/s although the frames are repaired. With `loss_aware: true` it does not, in a simulation without a rate limit.
 - **The library is `reed-solomon-leopard==0.2.1`**, chosen because any `k` shards are always enough and it has a wheel for this runtime. The comparison is in the [appendix](#appendix-choosing-the-library).
 
 ## Trials so far
@@ -55,7 +55,7 @@ With `fec_enabled: true` on the encoder node, each frame of the full stream is s
 
 ### First trial: the loss hidden from the governor
 
-One tuned stack at a time with the governor running, 5 % loss and 100 ms in each direction, 40 s for each value. **The machine was busy and there are only one or two runs of each, so this shows large effects and decides nothing.** The rate limits use a queue that counts bytes, like the corrected emulator.
+On 24 December 2026, before 06:22, on a laptop that was also running other work. The load was not noted, and the runs were local, so there is no link to them. One tuned stack at a time with the governor running, 5 % loss and 100 ms in each direction, 40 s for each value, two runs where two values are given. **The machine was busy and there are only one or two runs of each, so this shows large effects and decides nothing.** The rate limits use a queue that counts bytes, like the corrected emulator.
 
 | Rate limit | Without: video frozen | 8 fixed shards, sent at once | Sized by packets, 4 ms apart |
 |---|---|---|---|
@@ -69,7 +69,7 @@ One tuned stack at a time with the governor running, 5 % loss and 100 ms in each
 
 ### Second trial: the loss visible to the governor
 
-The same links and loss, 45 s for each run and three runs of each, on [shared CI runners](https://github.com/broiisapro/rover-link/actions/runs/51583257141). A direction, not a result.
+On 24 December 2026, with the same links and loss, 45 s for each run and three runs of each, on [shared CI runners](https://github.com/broiisapro/rover-link/actions/runs/51583257141). A direction, not a result.
 
 | Rate limit | Error correction | Video frozen | Bitrate target | Science that arrived |
 |---|---|---|---|---|
@@ -103,10 +103,10 @@ The texture is random noise with the brightness spectrum of natural scenes, movi
 
 ## Limits
 
-- **It needs the governor's help.** Without a governor that reads `packet_loss_pct` it must not be used.
+- **It needs the governor's help.** Without a governor that reads `packet_loss_pct` it must not be used. The one in this repository does; an older or different one takes a repaired link for a good one.
 - **Little is left for the picture at a low target**, half of it below about 215 kbit/s.
 - **No parity without measured loss.** The first losses after a quiet time hit unprotected frames.
-- **A long burst takes a whole frame.** The shards of a frame leave within 45 ms, so an outage of that length loses all of them, whatever the parity.
+- **A long burst takes a whole frame.** The shards of a frame leave within 48 ms, so an outage of that length loses all of them, whatever the parity.
 - **H.265 loses about four frames at each change of parity**, because the encoder starts again.
 - **The licence notice** of the library's Rust code has to be added to an image that is passed on to others, see the appendix.
 

@@ -4,8 +4,8 @@
     # in the containers used here; intra_refresh needs h264.
     codec: h264
     # Pre-command startup bitrate. The governor publishes the authoritative
-    # target within its first tick (2000 kbit/s on baseline, the conservative
-    # 500 kbit/s start on tuned, then its measured budget), so this value only
+    # target within its first tick (2000 kbit/s on baseline, a careful 155 kbit/s
+    # on tuned, then what it measures), so this value only
     # covers the few hundred milliseconds before that command arrives. 500
     # keeps the tuned stream from opening at the old 2000 kbit/s default and
     # filling the netem queue before the first receiver report exists.
@@ -55,11 +55,14 @@
     # up to that many. Their share follows the measured loss. The bitrate target
     # covers the parity, so the picture itself gets less of it. Applies to both
     # profiles. Not yet compared on a quiet machine.
+    # Warning: only with a governor that reads packet_loss_pct in the receiver
+    # report, like the one in this repository. Any other one sees no loss while
+    # parity repairs it, and raises the bitrate until science data is lost.
     fec_enabled: false
     # Adaptive frame duplication: while the current target is at or below this
     # many kbit/s, each access unit is published twice, 33 ms apart, or less when
-    # the next frame is ready sooner. 0 disables it, and the node never duplicates on the baseline
-    # profile. Measured 2026-10-27 (tuned, quick matrix, 3 reps): at 400 it
+    # the next frame is ready sooner. 0 disables it, and the node never
+    # duplicates on the baseline profile. Measured 2026-10-27 (tuned, quick matrix, 3 reps): at 400 it
     # lowered c01 stall 70.0 -> 57.9 % and c03 67.8 -> 42.3 %, but raised c04
     # (the 800 kbit/s gate cell) 29.0 -> 40.0 % and dropped c04 science
     # delivery to 0.39 (c03 science fell to 0.045); at 200 c04 still rose to
