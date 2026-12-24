@@ -125,8 +125,8 @@ def test_thumbnail_stream_does_not_count_as_full_video(
     assert recorder.paths() == []
 
 
-def _shard(frame_seq: int, nbytes: int) -> SimpleNamespace:
-    return SimpleNamespace(frame_seq=frame_seq, data=b"x" * nbytes)
+def _shard(frame_seq: int, nbytes: int, bitrate_kbps: int = 0) -> SimpleNamespace:
+    return SimpleNamespace(frame_seq=frame_seq, data=b"x" * nbytes, bitrate_kbps=bitrate_kbps)
 
 
 def test_bitrate_is_counted_from_shards_too() -> None:
@@ -145,3 +145,17 @@ def test_bitrate_is_counted_from_shards_too() -> None:
 
     mapper.handle("/rl/video/shard", "video", _shard(3, 500), T0 + 1_200_000_000)
     assert recorder.scalar(path) == pytest.approx(2 * 500 * 8 / 1000)
+
+
+def test_target_bitrate_comes_from_shards_too() -> None:
+    recorder = FakeRecorder()
+    mapper = EntityMapper(recorder)
+    path = "/video/bitrate/target_kbps"
+
+    mapper.handle("/rl/video/shard", "video", _shard(1, 500), T0)
+    assert recorder.path_count(path) == 0, "0 means that the sender did not say"
+
+    for index in range(3):
+        mapper.handle("/rl/video/shard", "video", _shard(2, 500, bitrate_kbps=1500), T0 + index)
+    assert recorder.path_count(path) == 1, "one point per frame, not per shard"
+    assert recorder.scalar(path) == pytest.approx(1500.0)

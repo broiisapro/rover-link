@@ -181,14 +181,16 @@ class EntityMapper:
     def on_video_shard(self, message: Any, t_ns: int) -> None:
         """A piece of a frame, or parity for it; both are video on the link.
 
-        One point per frame. A shard doesn't say which bitrate was asked for,
-        so there is no target curve while error correction is on.
+        One point per frame. A target of 0 means that the sender left it out.
         """
         self._frame_bytes.append((t_ns, len(message.data)))
         if message.frame_seq == self._last_shard_frame:
             return
         self._last_shard_frame = message.frame_seq
         self._rec.set_time(TIMELINE, timestamp=wall_time(t_ns))
+        if message.bitrate_kbps:
+            target_kbps = float(message.bitrate_kbps)
+            self._rec.log("/video/bitrate/target_kbps", rr.Scalars([target_kbps]))
         self._rec.log("/video/bitrate/actual_kbps", rr.Scalars([self.actual_kbps(t_ns)]))
 
     def on_video_stats(self, message: Any, t_ns: int) -> None:
