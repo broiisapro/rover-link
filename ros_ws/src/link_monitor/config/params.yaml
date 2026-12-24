@@ -1,2 +1,32 @@
 /**:
-  ros__parameters: {}
+  ros__parameters:
+    # Where the simulated RSSI comes from. legacy (the default): path loss with
+    # independent noise, labelled "simulated". channel-model: the channel model a
+    # scenario is computed from, applied to the rover's own simulated position and
+    # labelled "simulated:channel-model". There is no real radio in either case.
+    rssi_source: legacy
+    # The settings below are used only with rssi_source: channel-model. Set
+    # them to the scenario's values, on both sides. Write them with a decimal
+    # point (4.0, not 4).
+    # RSSI at the reference distance, in dBm.
+    rssi_d0_dbm: -40.0
+    # Reference distance in metres; closer positions count as this distance.
+    d0_m: 1.0
+    # Path loss: 10 times this many dB for every tenfold distance.
+    path_loss_exponent: 2.7
+    # Spread of the slow shadowing in dB, and the distance driven in metres after
+    # which its correlation has fallen to about a third.
+    shadowing_sigma_db: 4.0
+    shadowing_d_corr_m: 20.0
+    # Fast fading: power of the direct path over the scattered power, as a ratio
+    # and not in dB. 0.0 means no line of sight.
+    rician_k: 4.0
+    # Two-radio profiles only: a radio counts as down when none of its probes
+    # was answered for this many milliseconds. Probes go out every 100 ms. A
+    # shorter time reacts sooner, but on a lossy radio a few lost probes in a row
+    # then look like an outage. A whole number. Used on the rover, which judges
+    # both radios; the base only answers. A reader on the base has to check the
+    # age of the last health message: with the way back dead, none arrive.
+    radio_outage_ms: 600
+    # All are read once at start and cannot be changed while the node runs. The
+    # random numbers come from RL_SEED.
