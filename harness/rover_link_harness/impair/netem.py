@@ -230,6 +230,17 @@ def _one_line(text: str) -> str:
     return " ".join(text.split())
 
 
+def delete_root_qdisc(exec_in: ContainerExec, side: str, interface: str) -> None:
+    """Remove the root qdisc when one exists; a bare interface is fine."""
+    result = exec_in(side, ["tc", "qdisc", "del", "dev", interface, "root"])
+    if result.returncode == 0:
+        return
+    reason = (result.stderr or result.stdout).lower()
+    if any(marker in reason for marker in _NO_QDISC_MARKERS):
+        return
+    raise ImpairError(f"{side}: tc qdisc del failed: {_one_line(result.stderr or result.stdout)}")
+
+
 class NetemBackend:
     """``ImpairBackend`` that applies ``tc netem`` inside both containers.
 
@@ -292,18 +303,6 @@ class NetemBackend:
             self._exec_in(side, ["tc", "qdisc", "del", "dev", interface, "root"])
         return ProbeResult(available=True, detail="qdisc netem accepted on both sides")
 
-    def _delete_root_qdisc(self, side: str, interface: str) -> None:
-        """Remove the root qdisc when one exists; a bare interface is fine."""
-        result = self._exec_in(side, ["tc", "qdisc", "del", "dev", interface, "root"])
-        if result.returncode == 0:
-            return
-        reason = (result.stderr or result.stdout).lower()
-        if any(marker in reason for marker in _NO_QDISC_MARKERS):
-            return
-        raise ImpairError(
-            f"{side}: tc qdisc del failed: {_one_line(result.stderr or result.stdout)}"
-        )
-
     def apply(self, cond: ConditionParams) -> Readback:
         """Apply the condition to both radio egress paths and verify readback."""
         args = build_netem_args(cond)
@@ -311,7 +310,7 @@ class NetemBackend:
         for side in self._sides:
             # replace/change keep clauses the new specification omits, so the
             # qdisc is rebuilt from scratch for every condition.
-            self._delete_root_qdisc(side, interfaces[side])
+            delete_root_qdisc(self._exec_in, side, interfaces[side])
             self._run(
                 side,
                 [
@@ -344,4 +343,4 @@ class NetemBackend:
     def clear(self) -> None:
         """Remove the root qdisc on both sides; a missing qdisc is fine."""
         for side in self._sides:
-            self._delete_root_qdisc(side, self.interface(side))
+            delete_root_qdisc(self._exec_in, side, self.interface(side))

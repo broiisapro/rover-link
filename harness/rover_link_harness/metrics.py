@@ -202,7 +202,11 @@ def _readback_ok(condition: ConditionJson) -> bool:
         payload = readback.get(side)
         if not payload:
             return False
-        if not readback_matches(condition.params, payload):
+        if condition.networks is None:
+            links = [(condition.params, payload)]
+        else:
+            links = [(params, payload.get(radio)) for radio, params in condition.networks.items()]
+        if not all(shown and readback_matches(params, shown) for params, shown in links):
             return False
     return True
 
