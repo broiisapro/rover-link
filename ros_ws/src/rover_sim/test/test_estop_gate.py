@@ -1,4 +1,4 @@
-"""Repeated e-stop state filtering at the rover (decision K35)."""
+"""Repeated e-stop state filtering at the rover: a repeat is not a new event."""
 
 from __future__ import annotations
 

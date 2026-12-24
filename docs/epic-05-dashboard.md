@@ -25,7 +25,7 @@ Give the emulated link a live and recorded window (FR-1.21): a base-side node th
 ## Interfaces for future epics
 
 - `rrd.REQUIRED_ENTITIES`, the 12 paths, and the `RRD CHECK PASSED: 12/12 entities` line are what the Epic 07 demo and the Phase 1 DoD read; the node keeps writing every path.
-- `RL_RERUN_MODE`, `RL_RERUN_URL` and `RL_RERUN_FILE` are the only dashboard inputs; `dashboard.rrd` lands in the run directory layout (K16).
+- `RL_RERUN_MODE`, `RL_RERUN_URL` and `RL_RERUN_FILE` are the only dashboard inputs; `dashboard.rrd` lands in the base side's folder of the run directory, because each container writes only its own side's folder.
 - The blueprint is committed data (`rover_dashboard/blueprint.py`); the hosted demo page (Epic 07) must build its URL from the same SDK version.
 
 ## Deviations from the plan
