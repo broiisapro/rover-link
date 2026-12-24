@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 from rover_link_harness import compose as compose_module
 from rover_link_harness.compose import Compose, ComposeError
 
@@ -245,3 +246,23 @@ def test_up_fails_when_router_never_listens(repo_root):
     with pytest.raises(ComposeError) as excinfo:
         compose.up(profile="tuned")
     assert "zenoh router did not listen on rover" in str(excinfo.value)
+
+
+def test_every_mounted_folder_is_in_a_fresh_checkout():
+    # Docker creates a missing mount source as root. On Linux the harness, which
+    # runs as a normal user, can then not write into it.
+    root = Path(__file__).resolve().parents[2]
+    services = yaml.safe_load((root / "docker" / "compose.yaml").read_text())["services"]
+    sources = {
+        volume.split(":")[0]
+        for service in services.values()
+        for volume in service.get("volumes", [])
+        if volume.startswith("./")
+    }
+    assert "./runs" in sources
+
+    for source in sorted(sources):
+        tracked = subprocess.run(
+            ["git", "ls-files", "--", source], cwd=root, capture_output=True, text=True, check=True
+        )
+        assert tracked.stdout.strip(), f"{source} is not in the repository"

@@ -214,7 +214,7 @@ def _wait_for_ready(env: dict[str, str], extra=None) -> None:
             result = _exec(env, side, "/opt/rl/ready.sh", timeout=120.0, extra=extra)
             # Zenoh 1.8 sometimes raises while closing the probe session after
             # printing READY; the topics are ready, so accept that shutdown race.
-            if result.returncode == 0 or result.stdout.startswith("READY:"):
+            if result.returncode == 0 or re.search(r"^READY:", result.stdout, re.MULTILINE):
                 break
             time.sleep(1.0)
         else:
