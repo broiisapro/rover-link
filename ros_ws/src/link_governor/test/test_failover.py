@@ -131,12 +131,19 @@ def _core(**settings) -> GovernorCore:
     )
 
 
-def _tick(core: GovernorCore, now_s: float, rx_kbps=400.0, loss_pct=0.0, control_rtt_ms=30.0):
+def _tick(
+    core: GovernorCore,
+    now_s: float,
+    rx_kbps=400.0,
+    loss_pct=0.0,
+    control_rtt_ms=30.0,
+    report_age_s=0.0,
+):
     report = SimpleNamespace(
         video_rx_kbps=rx_kbps, total_rx_kbps=rx_kbps, frame_loss_pct=loss_pct, window_s=2.0
     )
     link = SimpleNamespace(rtt_p50_ms=control_rtt_ms, rx_kbps=20.0)
-    return core.update(report, link, now_s)
+    return core.update(report, link, now_s, report_age_s=report_age_s)
 
 
 def _set_video_radio(core: GovernorCore, up: bool, now_s: float, rtt_ms: float = 20.0) -> None:
@@ -205,6 +212,19 @@ def test_a_queue_is_judged_on_the_radio_video_uses():
     core, before = settled_core()
     core.failover.on_health("radio24", True, 500.0, 120.0)
     assert _tick(core, 120.0).capacity_kbps < before
+
+
+def test_silence_of_the_control_radio_is_no_verdict_on_the_video_radio():
+    for control_up in (False, True):
+        core = _core()
+        _set_video_radio(core, True, 100.0)
+        for second in range(20):
+            before = _tick(core, 100.0 + second)
+        core.failover.on_health("radio900", control_up, 30.0, 120.0)
+        for second in range(30):
+            after = _tick(core, 120.0 + second, report_age_s=3.0 + second)
+        assert (after.bitrate_kbps == before.bitrate_kbps) is not control_up
+        assert (after.capacity_kbps == before.capacity_kbps) is not control_up
 
 
 def test_no_measurement_yet_is_not_a_queue():
