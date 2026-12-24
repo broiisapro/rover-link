@@ -1,4 +1,4 @@
-"""Plot generation for analyzed sweep results (FR-1.19).
+"""Plot generation for analyzed sweep results.
 
 Baseline and tuned share one axes per figure with fixed colours, the median is
 marked and the min-max range over reps is drawn as an error bar. Output is
@@ -204,7 +204,7 @@ def plot_video_stall_vs_rate(rows: list[SummaryRow] | list[dict], path: Path) ->
 
 
 def write_plots(rows: list[SummaryRow] | list[dict], directory: Path) -> list[Path]:
-    """Write the three FR-1.19 figures under ``directory/plots``."""
+    """Write the three comparison figures under ``directory/plots``."""
     plots_dir = directory / PLOTS_DIR
     plots_dir.mkdir(parents=True, exist_ok=True)
     return [
