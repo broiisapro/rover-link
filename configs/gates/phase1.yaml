@@ -1,4 +1,4 @@
-# Phase 1 gates (PRD section 12), evaluated against a results directory with
+# Phase 1 gates, evaluated against a results directory with
 # `rover-link gate <dir> --gates configs/gates/phase1.yaml`.
 #
 # Each gate lists checks that must all pass. A check selects rows of
@@ -10,8 +10,8 @@
 # anywhere in the data a check uses fails that check, except for a
 # lower-is-better comparison whose other profile is undeliverable (delivery
 # below 0.05 for the same rows): that profile counts as worse than any finite
-# value (decision K46) and the line says so. Gate G9 reads bypass.json
-# (decision K28); a missing file fails it.
+# value, because a link that delivers almost nothing has no latency to compare,
+# and the line says so. Gate G9 reads bypass.json; a missing file fails it.
 
 agg: median
 gates:

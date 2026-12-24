@@ -42,7 +42,7 @@ telemetry_tiers:
   - [5.0, 5.0]
   - [0.0, 2.0]
 
-# Capacity estimate (K41). The estimate probes upward while the link shows no
+# Capacity estimate. The estimate probes upward while the link shows no
 # congestion signal (frame loss at or below loss_threshold_pct, and RTT p50
 # within rtt_inflation_ratio of its rtt_window_s minimum), backs off by
 # decrease_factor per second when either signal appears, never drops below
@@ -50,11 +50,11 @@ telemetry_tiers:
 # [min_kbps, max_kbps]. max_kbps matches the video ceiling: capacity above
 # that cannot buy a higher bitrate.
 #
-# Receiver reports that stop arriving are a congestion signal too (K44): once
+# Receiver reports that stop arriving are a congestion signal too: once
 # the newest report is older than staleness_s, every governor tick applies the
 # same multiplicative decrease instead of holding the last estimate.
 #
-# The initial value is deliberately conservative (K51): starting at the old
+# The initial value is deliberately conservative: starting at the old
 # 2000 kbit/s target made the encoder open at full rate on a link whose
 # capacity was still unknown, so every capped cell began with a burst that
 # filled the netem queue and cost frame loss before the controller reacted.
