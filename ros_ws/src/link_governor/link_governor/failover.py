@@ -77,6 +77,10 @@ class FailoverControl:
             return True
         return False
 
+    @property
+    def backup_up(self) -> bool:
+        return self._up_since[self.backup_radio] is not None
+
     def _outage_is_real(self, now_s: float) -> bool:
         """A radio counts as down before its first answer, which is no outage.
 

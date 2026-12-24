@@ -257,6 +257,10 @@ class GovernorCore:
                 self._paused_s = now_s
             if self._paused_s is not None and now_s - self._paused_s < SETTLE_AFTER_RETURN_S:
                 return self._hold_decision(now_s)
+            if report_age_s > self.capacity.staleness_s and not self.failover.backup_up:
+                # The reports use the control radio. Their silence says nothing
+                # about the video radio, which is up.
+                return self._hold_decision(now_s)
             # The ordinary probes use the control radio on this profile.
             link = VideoLink(self.failover.video_rtt_ms, float(link.rx_kbps))
 
@@ -274,7 +278,7 @@ class GovernorCore:
         hold = None
         if self.science is not None:
             hold = self.science.update(
-                float(report.video_rx_kbps), now_s, self._science_rate_kbps, report_age_s
+                float(report.total_rx_kbps), now_s, self._science_rate_kbps, report_age_s
             )
         allocation = self._allocate(capacity_kbps, hold)
         self._video_share_kbps = allocation[TopicClass.VIDEO]

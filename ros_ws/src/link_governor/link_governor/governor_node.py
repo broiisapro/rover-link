@@ -205,13 +205,11 @@ class GovernorNode(Node):
         self.create_subscription(ReceiverReport, REPORT_TOPIC, self._on_report, qos)
         self.create_subscription(LinkQuality, QUALITY_TOPIC, self._on_link, qos)
         if self.runner.core.science is not None:
-            # Only the size of a sample matters, so it is not decoded.
             self.create_subscription(
                 ScienceSample,
                 SCIENCE_TOPIC,
                 self._on_science,
                 profile_for(TopicClass.SCIENCE, profile, SCIENCE_TOPIC),
-                raw=True,
             )
             # topics.yaml lists only the base as a reader of this topic: the
             # readiness check waits for every listed one, and with the setting
@@ -268,8 +266,8 @@ class GovernorNode(Node):
     def _on_link(self, msg: LinkQuality) -> None:
         self._link = msg
 
-    def _on_science(self, serialized: bytes) -> None:
-        self.runner.core.science.note_sample(len(serialized), now_ns() / 1e9)
+    def _on_science(self, msg: ScienceSample) -> None:
+        self.runner.core.science.note_sample(len(msg.payload), msg.t_sent_ns / 1e9, now_ns() / 1e9)
 
     def _on_base_link(self, msg: LinkQuality) -> None:
         self.runner.core.science.note_arrivals(float(msg.rx_kbps), now_ns() / 1e9)
