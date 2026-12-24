@@ -24,7 +24,9 @@
     # Two-radio profiles only: a radio counts as down when none of its probes
     # was answered for this many milliseconds. Probes go out every 100 ms. A
     # shorter time reacts sooner, but on a lossy radio a few lost probes in a row
-    # then look like an outage. A whole number.
+    # then look like an outage. A whole number. Used on the rover, which judges
+    # both radios; the base only answers. A reader on the base has to check the
+    # age of the last health message: with the way back dead, none arrive.
     radio_outage_ms: 600
     # All are read once at start and cannot be changed while the node runs. The
     # random numbers come from RL_SEED.

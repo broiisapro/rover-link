@@ -39,6 +39,7 @@ from rover_link_msgs.msg import LinkProbe, LinkQuality, RadioHealth, RoverState
 from link_monitor.channel_rssi import RssiSettings, make_rssi
 from link_monitor.core import PEER, MonitorCore, topics_received_from_peer
 from link_monitor.radio_health import RadioProbe, RadioSettings
+from link_monitor.radio_interface import RadioInterface
 
 PROBE_PERIOD_S = 0.1
 QUALITY_PERIOD_S = 0.5
@@ -123,6 +124,7 @@ class MonitorNode(Node):
         }
         table = topics.by_name()
         self.radios: dict[str, RadioProbe] = {}
+        self.interfaces: dict[str, RadioInterface] = {}
         self.radio_pubs = {}
         self.health_pub = None
         self.health_writer = None
@@ -136,6 +138,10 @@ class MonitorNode(Node):
             if side == PROBING_SIDE:
                 self.radios = {
                     name: RadioProbe(name, radio_settings.radio_outage_ms) for name in budget.radios
+                }
+                self.interfaces = {
+                    name: RadioInterface(f"{side}-{name}", self.get_logger().error)
+                    for name in budget.radios
                 }
                 self.health_pub = self.create_publisher(
                     RadioHealth, HEALTH_TOPIC, profile_for(TopicClass.LINK, profile, HEALTH_TOPIC)
@@ -209,6 +215,7 @@ class MonitorNode(Node):
 
     def _probe_radios(self) -> None:
         for name, probe in self.radios.items():
+            self.interfaces[name].sample(now_ns())
             seq, t_sent_ns = probe.next_probe(now_ns())
             self.radio_pubs[name].publish(LinkProbe(origin=self.side, seq=seq, t_sent_ns=t_sent_ns))
 
@@ -224,6 +231,8 @@ class MonitorNode(Node):
         self.counter.count(TopicClass.LINK, nbytes)
         if self.side == PROBING_SIDE:
             t_ns = now_ns()
+            if not self.interfaces[radio].carried(nbytes, t_ns):
+                return  # it came over the other radio
             self.radios[radio].add_rx_bytes(nbytes, t_ns)
             self.radios[radio].on_reply(int(msg.seq), int(msg.t_sent_ns), t_ns)
         else:
