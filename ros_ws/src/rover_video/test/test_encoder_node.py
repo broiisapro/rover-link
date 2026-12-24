@@ -9,8 +9,11 @@ from rover_video.encoder_node import (
     ForcedKeyframeHandler,
     build_video_frame,
     key_int_max_for,
+    low_rate_summary,
+    small_picture_summary,
     video_tx_record,
 )
+from rover_video.low_rate import LowRateInterval, SmallPicture
 from rover_video.pipeline import AccessUnit
 
 UNIT = AccessUnit(
@@ -258,3 +261,32 @@ def test_duplication_limit_is_tuned_only() -> None:
 def test_duplication_limit_rejects_a_negative_value() -> None:
     with pytest.raises(ValueError):
         duplicate_limit_for("tuned", -1)
+
+
+def test_low_rate_interval_is_reported_off_unless_both_settings_are_positive() -> None:
+    assert low_rate_summary(LowRateInterval(0, 0), 10) == "off"
+    assert low_rate_summary(LowRateInterval(3, 0), 10) == "off"
+    assert low_rate_summary(LowRateInterval(0, 300), 10) == "off"
+
+
+def test_low_rate_interval_is_reported_with_its_threshold() -> None:
+    assert (
+        low_rate_summary(LowRateInterval(3, 300), 10)
+        == "at least every 3 frames while the target is <= 300 kbit/s"
+    )
+
+
+def test_low_rate_interval_that_shortens_nothing_is_reported() -> None:
+    for key_int in (10, 11):
+        assert (
+            low_rate_summary(LowRateInterval(key_int, 300), 10)
+            == f"no effect, low_rate_key_int {key_int} is not below key_int_max 10"
+        )
+
+
+def test_small_picture_is_reported_with_its_size_and_threshold() -> None:
+    assert small_picture_summary(SmallPicture()) == "off"
+    assert (
+        small_picture_summary(SmallPicture(300, 320, 240))
+        == "320x240 while the target is <= 300 kbit/s"
+    )
