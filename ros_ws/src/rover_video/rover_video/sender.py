@@ -10,7 +10,8 @@ comes back with a keyframe: frames before one could not be displayed anyway.
 With intra refresh there is none to come, so it comes back at the start of a
 refresh cycle and leaves out one number. The first frames of the cycle still
 refer to pictures that were never sent, and the gap makes the base wait until
-the cycle is complete.
+the cycle is complete. The base also reports the number left out as one lost
+frame.
 
 No ROS or GStreamer here; the encoder node passes in the encoders and the
 function that publishes a frame.
@@ -22,6 +23,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
+from rover_video.clock import elapsed
 from rover_video.duplicate import DuplicateCopy, FrameDuplicator
 from rover_video.nal import recovery_frame_cnt
 
@@ -43,7 +45,7 @@ class ByteRateLimit:
         self._sent: deque[tuple[int, int]] = deque()
 
     def allow(self, nbytes: int, now_ns: int) -> bool:
-        while self._sent and self._sent[0][0] <= now_ns - RATE_WINDOW_NS:
+        while self._sent and elapsed(now_ns, self._sent[0][0], RATE_WINDOW_NS):
             self._sent.popleft()
         if sum(size for _, size in self._sent) + nbytes > self._max_bytes:
             return False
@@ -98,10 +100,13 @@ class VideoSender:
             for unit in thumbnail_units:
                 self._send_thumbnail(unit, now_ns)
             return
-        for copy in self._duplicator.due(now_ns):
-            self._send(FULL, copy.unit, copy.frame_seq, copy.codec, copy.bitrate_kbps)
+        self._send_copies(self._duplicator.due(now_ns))
         for unit in full_units:
             self._send_full(unit)
+
+    def _send_copies(self, copies: list[DuplicateCopy]) -> None:
+        for copy in copies:
+            self._send(FULL, copy.unit, copy.frame_seq, copy.codec, copy.bitrate_kbps)
 
     def _send_full(self, unit: Any) -> None:
         codec, bitrate_kbps = self._full.codec, self._full.bitrate_kbps
@@ -111,6 +116,7 @@ class VideoSender:
                     return
                 self._full_seq += 1
             self._waiting_for_keyframe = False
+        self._send_copies(self._duplicator.overtaken())
         self._full_seq += 1
         t_sent_ns = self._send(FULL, unit, self._full_seq, codec, bitrate_kbps)
         if self._duplicator.should_duplicate(bitrate_kbps):
