@@ -37,6 +37,17 @@ classes:
     zenoh_priority: data
     congestion_control: block
 
+  # Small pictures sent while the full stream cannot get through. Only the
+  # newest matters, and they go ahead of full video.
+  video_thumb:
+    reliability: best_effort
+    history: keep_last
+    depth: 1
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: data
+    congestion_control: drop
+
   video:
     reliability: best_effort
     history: keep_last
@@ -60,6 +71,17 @@ classes:
 overrides:
   /rl/estop/heartbeat:
     reliability: best_effort
+    history: keep_last
+    depth: 1
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: real_time
+    congestion_control: block
+
+  # Reliable like its class, but not latched: an old resume must never reach a
+  # node that starts or reconnects later and hand control back by itself.
+  /rl/autonomy/resume:
+    reliability: reliable
     history: keep_last
     depth: 1
     durability: volatile
