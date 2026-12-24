@@ -145,7 +145,8 @@ jobs:
         id: probe
         if: needs.changes.outputs.stack == 'true'
         run: |
-          out=$(uv run rover-link probe)
+          # 2 means no netem here; anything else but 0 is a broken probe.
+          out=$(uv run rover-link probe) || [ $? -eq 2 ]
           printf '%s\n' "$out"
           if grep -q '^netem: available$' <<< "$out"; then
             echo "available=true" >> "$GITHUB_OUTPUT"
@@ -157,7 +158,8 @@ jobs:
         if: steps.probe.outputs.available == 'false'
         run: |
           sudo modprobe sch_netem || true
-          out=$(uv run rover-link probe)
+          # 2 means no netem here; anything else but 0 is a broken probe.
+          out=$(uv run rover-link probe) || [ $? -eq 2 ]
           printf '%s\n' "$out"
           if grep -q '^netem: available$' <<< "$out"; then
             echo "available=true" >> "$GITHUB_OUTPUT"

@@ -2,9 +2,11 @@
 
 Runs ``tc qdisc add dev <radio-if> root netem delay 1ms`` inside the rover
 container (removing the qdisc again immediately) and reports
-``netem: available`` or ``netem: unavailable -> backend=relay`` as the first
-line. The exit code is 0 for both outcomes; only environment problems (no
-Docker, no repo, no stack) return non-zero. Decision K7.
+``netem: available`` or ``netem: unavailable`` as the first line. There is no
+other way to impair the link, so without netem no condition can be measured.
+
+The exit code is 0 when netem is available, 2 when it is not, and 1 when the
+probe could not find out (no Docker, no repo, no stack).
 """
 
 from __future__ import annotations
@@ -17,6 +19,8 @@ from pathlib import Path
 from subprocess import CompletedProcess
 
 Run = Callable[[Sequence[str]], CompletedProcess]
+
+UNAVAILABLE = 2
 
 
 def run_command(cmd: Sequence[str]) -> CompletedProcess:
@@ -146,9 +150,9 @@ def main(
             return 0
 
         detail = _one_line(added.stderr) or _one_line(added.stdout)
-        print("netem: unavailable -> backend=relay")
+        print("netem: unavailable")
         print(f"detail: {detail}")
-        return 0
+        return UNAVAILABLE
     finally:
         if qdisc_present:
             _exec(run, compose, "tc", "qdisc", "del", "dev", interface, "root")
