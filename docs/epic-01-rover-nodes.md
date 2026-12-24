@@ -114,6 +114,24 @@ outage stays behind the plan by the distance it missed.
   the two paths overtake each other, `EstopGate` orders messages by the base's
   send stamp: a heartbeat sent before the last clear can't engage the stop
   again, and a "not engaged" repeat sent before the stop can't undo it.
+- **The rover stands when it isn't sure.** Five rules in `rover_sim`:
+  - It starts with the failsafe engaged and may drive after one second of
+    heartbeats. That also holds when only `sim_node` was restarted, so every
+    start logs one `failsafe_engaged`.
+  - A restarted `heartbeat_node` says "not engaged" because nobody told it
+    otherwise. That doesn't lift a stop. To lift it, set `estop_engaged` to true
+    and then to false.
+  - A velocity that isn't a number or is above 3 m/s or 3 rad/s is refused and
+    stops the rover, whether the operator or Nav2 sent it. So is an operator
+    command stamped more than 100 ms in the future, except that it leaves the
+    command before it in place.
+  - One simulation step covers at most 0.5 s, and the timers don't depend on the
+    wall clock, so a pause isn't driven in one jump.
+  - An operator stop during a return with Nav2 ends the return. Lifting the stop
+    doesn't start it again; that takes a new mode.
+- **Two limits remain.** If the base's clock is set back, heartbeats count as
+  older than the last clear, and only the reliable command engages the stop.
+  And a restarted `sim_node` begins at (0, 0) again, wherever the rover was.
 - **Initial latched e-stop.** `heartbeat_node` publishes one `EStop` with
   `reason: initial_state` at startup. Readiness requires one message per
   subscribed topic on a fresh stack, and the command is transient-local, so a
