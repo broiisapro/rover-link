@@ -1,6 +1,6 @@
 """Generate a deterministic synthetic 12-cell quick-sweep tree.
 
-The tree has the six quick-sweep conditions (PRD section 6) times the two
+The tree has the six quick-sweep conditions times the two
 profiles, one repetition each, with designed stream values: teleop latency,
 delivery fractions, science integrity, video stalls and RTT are fixed by
 construction, the ``tc -j`` readback matches each condition, bags contain
@@ -302,7 +302,7 @@ def build(out_dir: Path) -> None:
                     "load_avg_samples": [1.0, 1.5],
                     "docker_stats": [
                         {
-                            "name": "rl-agent-e-rover-1",
+                            "name": "rover-link-rover-1",
                             "cpu_pct": 30.0,
                             "mem_mib": 400.0,
                             "t_ns": T_WARM_NS,
