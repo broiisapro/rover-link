@@ -7,6 +7,7 @@ reports success, so only the frame numbers and the data can expose it.
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -461,7 +462,22 @@ def test_frames_sent_as_shards_are_decoded_exactly_as_sent() -> None:
     assert harness.displayable() == dict.fromkeys(range(1, 6), True)
     assert [record["shards_rx"] for record in harness.records] == [10, 9, 8, 8, 8]
     assert {(record["fec_k"], record["fec_m"]) for record in harness.records} == {(8, 2)}
-    assert harness.receiver.report(START_NS + 6 * T_NS).frame_loss_pct == 0.0
+    now_ns = START_NS + 5 * T_NS + DEADLINE_NS
+    assert harness.receiver.report(now_ns).frame_loss_pct == 0.0
+    # 7 of 50 shards were lost, and the report says so although all came back.
+    assert harness.receiver.packet_loss_pct(now_ns) == pytest.approx(14.0)
+
+
+def test_packet_loss_is_unknown_with_whole_frames() -> None:
+    harness = Harness()
+    frames = load("h264", 1)
+    harness.receive(1, frames[0].data, "h264", claimed_keyframe=True)
+    assert math.isnan(harness.receiver.packet_loss_pct(START_NS + 2 * T_NS))
+    # An encoder that starts again without error correction.
+    _send_as_shards(harness, 2, frames[1].data)
+    assert harness.receiver.packet_loss_pct(START_NS + 3 * T_NS) == 0.0
+    harness.receive(1, frames[0].data, "h264", True, START_NS + 20 * T_NS)
+    assert math.isnan(harness.receiver.packet_loss_pct(START_NS + 60 * T_NS))
 
 
 def test_a_frame_that_cannot_be_rebuilt_is_a_lost_frame() -> None:

@@ -207,7 +207,8 @@ class VideoReceiverNode(Node):
         stats.stall_pct_10s = float(stall.stall_pct_10s)
         self._stats_publisher.publish(stats)
 
-        values = self._full.report(now, is_paused(self._full, self._thumbnails, now))
+        paused = is_paused(self._full, self._thumbnails, now)
+        values = self._full.report(now, paused)
         total_rx_kbps = values.total_rx_kbps + self._thumbnails.report(now).total_rx_kbps
         report = ReceiverReport()
         report.t_sent_ns = now
@@ -216,6 +217,7 @@ class VideoReceiverNode(Node):
         report.total_rx_kbps = float(total_rx_kbps)
         report.frame_loss_pct = float(values.frame_loss_pct)
         report.max_gap_ms = float(values.max_gap_ms)
+        report.packet_loss_pct = self._full.packet_loss_pct(now, paused)
         self._report_publisher.publish(report)
 
     def _publish_thumb(self) -> None:

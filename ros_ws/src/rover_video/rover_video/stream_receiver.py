@@ -29,7 +29,7 @@ from rover_video.receiver import (
     ReceiverReportValues,
     ReceiverStats,
 )
-from rover_video.shards import ShardAssembler, ShardedFrame
+from rover_video.shards import ShardAssembler, ShardedFrame, ShardLoss
 from rover_video.stall import StallStats
 
 PENDING_TIMEOUT_NS = 1_000_000_000
@@ -88,6 +88,7 @@ class StreamReceiver:
         self._pending: dict[int, _Pending] = {}
         self._next_index = 0
         self._assembler = ShardAssembler()
+        self._shard_loss = ShardLoss()
         self._unwritten: deque[tuple[dict, ShardedFrame | None]] = deque()
         # The newest cleanly decoded picture, for the dashboard.
         self.latest_picture: Any | None = None
@@ -95,6 +96,7 @@ class StreamReceiver:
 
     def on_frame(self, msg: Any, t_recv_ns: int) -> None:
         """Account for one received ``VideoFrame`` and queue it for decoding."""
+        self._shard_loss.clear()
         data = bytes(msg.data)
         codec = str(msg.codec) or "h264"
         self._receive(
@@ -104,6 +106,7 @@ class StreamReceiver:
     def on_shard(self, msg: Any, t_recv_ns: int) -> None:
         """Account for one received ``VideoShard`` and take the frames it completes."""
         self._stats.note_bytes(int(t_recv_ns), len(msg.data))
+        self._shard_loss.note(msg, int(t_recv_ns))
         for frame in self._assembler.on_shard(msg, int(t_recv_ns)):
             self._receive_rebuilt(frame, t_recv_ns)
 
@@ -180,6 +183,10 @@ class StreamReceiver:
 
     def report(self, now_ns: int, paused: bool = False) -> ReceiverReportValues:
         return self._stats.report(now_ns, paused)
+
+    def packet_loss_pct(self, now_ns: int, paused: bool = False) -> float:
+        """Loss before error correction repairs any; NaN when it is not known."""
+        return self._shard_loss.percent(now_ns, paused)
 
     def stop(self) -> None:
         self._stop_decoder()
