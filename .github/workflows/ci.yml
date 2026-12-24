@@ -1,69 +1,16 @@
 name: CI
 
-# Runs for every pull request to main, for every push to main, and by hand.
-# Drafts are not checked until they are marked ready for review.
-#
-# Every job uses GitHub's ARM machines, because the image is built for
-# linux/arm64 only. Merging waits for one job, `required`, which passes only
-# when every other job has passed.
-#
-# The integration tests shape the radio link with the kernel's `netem`. When
-# the runner's kernel does not have it, even after loading the module, only the
-# tests that do not need it run, and the job summary says so. There is no other
-# way to impair the link.
-
+# Throwaway branch: runs only the stack tests under study.
 on:
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main]
   workflow_dispatch:
-
-# A new push to a pull request cancels the run it replaces. Runs on main each
-# get their own group, so every commit there keeps its result.
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  host-tests:
-    name: host-tests
-    if: github.event.pull_request.draft != true
+  stack-tests:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
-        with:
-          version: "0.13.1"
-      - name: sync
-        run: uv sync --frozen
-      - name: lint
-        run: make lint
-      - name: test
-        run: make test-host
-
-  ros-build-test:
-    name: ros-build-test
-    if: github.event.pull_request.draft != true
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
-    env:
-      RL_IMAGE: rover-link:ci
-    steps:
-      - uses: actions/checkout@v7
-      - name: build the image and test the ROS packages
-        run: make test-ros
-
-  integration-smoke:
-    name: integration-smoke
-    if: github.event.pull_request.draft != true
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       RL_IMAGE: rover-link:ci
       COMPOSE_PROJECT_NAME: rl-ci
@@ -72,82 +19,9 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           version: "0.13.1"
-      - name: sync
-        run: uv sync --frozen
-      - name: build image
-        run: make image
-      - name: probe netem
-        id: probe
+      - run: uv sync --frozen
+      - run: make image
+      - run: uv run rover-link probe
+      - name: tests
         run: |
-          out=$(uv run rover-link probe)
-          printf '%s\n' "$out"
-          if grep -q '^netem: available$' <<< "$out"; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: load sch_netem and probe again
-        id: modprobe
-        if: steps.probe.outputs.available == 'false'
-        run: |
-          sudo modprobe sch_netem || true
-          out=$(uv run rover-link probe)
-          printf '%s\n' "$out"
-          if grep -q '^netem: available$' <<< "$out"; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: report netem
-        id: netem
-        env:
-          AT_START: ${{ steps.probe.outputs.available }}
-          AFTER_MODPROBE: ${{ steps.modprobe.outputs.available }}
-        run: |
-          if [ "$AT_START" = true ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-            echo "netem: available without loading a module. All integration tests ran." >> "$GITHUB_STEP_SUMMARY"
-          elif [ "$AFTER_MODPROBE" = true ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-            echo "netem: available after \`modprobe sch_netem\`. All integration tests ran." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "netem: not available, even after \`modprobe sch_netem\`. Only the tests that do not need it ran." >> "$GITHUB_STEP_SUMMARY"
-            echo "::warning::netem is not available on this runner; only the integration tests that do not need it run"
-          fi
-      - name: integration tests
-        if: steps.netem.outputs.available == 'true'
-        run: make test-integration
-      - name: integration tests that do not need netem
-        if: steps.netem.outputs.available == 'false'
-        run: |
-          uv run pytest tests/integration -m docker -q \
-            --ignore=tests/integration/test_netem_apply.py \
-            --ignore=tests/integration/test_bypass.py \
-            --ignore=tests/integration/test_sweep_smoke.py \
-            --ignore=tests/integration/test_link_monitor.py \
-            --ignore=tests/integration/test_zenoh_priority.py
-      - name: smoke gate
-        if: steps.netem.outputs.available == 'true'
-        run: |
-          uv run rover-link bypass-check --out results/ci_smoke/bypass.json
-          for condition in c00_clean_d50 c03_l20_d100_r2000 c04_l5_d100_r800; do
-            uv run rover-link run-condition configs/sweeps/quick.yaml \
-              --condition "$condition" --profile tuned --out results/ci_smoke
-          done
-          uv run rover-link analyze results/ci_smoke
-          uv run rover-link gate results/ci_smoke --gates configs/gates/ci_smoke.yaml
-
-  required:
-    name: required
-    needs: [host-tests, ros-build-test, integration-smoke]
-    if: always() && github.event.pull_request.draft != true
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 5
-    steps:
-      - name: every job passed
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: |
-          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
-          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS" > /dev/null
+          uv run pytest tests/integration/test_long_blackout.py -m docker -q -rA -s
