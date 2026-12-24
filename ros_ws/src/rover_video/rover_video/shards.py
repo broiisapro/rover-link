@@ -10,6 +10,8 @@ or GStreamer here.
 from __future__ import annotations
 
 import math
+from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 from rover_video import fec
@@ -32,6 +34,12 @@ RATIO_PERIOD_NS = 1_000_000_000
 # loss until then, so its first reports say nothing.
 FIRST_REPORTS_NS = 2_500_000_000
 FPS = 15
+# Zenoh puts messages that leave together into one packet. Shards that share a
+# packet are lost together, and then parity can't help. This is well above the
+# 1 ms for which it holds a message back. A large frame is sent faster, so that
+# it is out before the next one.
+SHARD_SPACING_NS = 4_000_000
+SPREAD_NS = 45_000_000
 # A copy of a frame follows within half a frame interval.
 REMEMBERED_FRAMES = 32
 
@@ -123,6 +131,31 @@ class ProtectedEncoder:
 
     def drain(self) -> list[Any]:
         return self._encoder.drain()
+
+
+class ShardPacer:
+    """Sends the shards of a frame one after the other instead of all at once."""
+
+    def __init__(self, send: Callable[[Any], None]) -> None:
+        self._send = send
+        self._waiting: deque[tuple[Any, int]] = deque()  # shard, time to the next one
+        self._next_ns = 0
+
+    @property
+    def idle(self) -> bool:
+        return not self._waiting
+
+    def add(self, shards: list[Any], now_ns: int) -> None:
+        spacing_ns = min(SHARD_SPACING_NS, SPREAD_NS // len(shards))
+        self._waiting.extend((shard, spacing_ns) for shard in shards)
+        self.send_due(now_ns)
+
+    def send_due(self, now_ns: int) -> None:
+        """Send the next shard if it is time; a late call doesn't send two at once."""
+        if self._waiting and now_ns >= self._next_ns:
+            shard, spacing_ns = self._waiting.popleft()
+            self._send(shard)
+            self._next_ns = now_ns + spacing_ns
 
 
 def ratio_for_loss(loss_pct: float) -> float:

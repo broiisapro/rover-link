@@ -71,7 +71,7 @@ from rover_video.low_rate import LowRateInterval, SmallPicture
 from rover_video.pipeline import KEY_INT_MAX, AccessUnit, EncoderPipeline
 from rover_video.sender import FULL, THUMBNAIL, VideoSender
 from rover_video.shard_qos import SHARD_TOPIC, shard_qos
-from rover_video.shards import AdaptiveParity, ProtectedEncoder
+from rover_video.shards import AdaptiveParity, ProtectedEncoder, ShardPacer
 
 FRAMES_TOPIC = "/rl/video/frames"
 BITRATE_TOPIC = "/rl/video/bitrate_cmd"
@@ -93,6 +93,8 @@ PROFILE_KEY_INT_MAX = {"baseline": 15} | dict.fromkeys(TUNED_PROFILES, 10)
 # 60 Hz drain keeps publish latency low without busy-waiting; the encoder
 # produces at 15 fps, so each tick normally finds 0 or 1 access units.
 DRAIN_PERIOD_S = 1.0 / 60.0
+# Runs only while shards wait to be sent.
+PACER_PERIOD_S = 0.001
 
 # The SMPTE source at 16 px/frame fills every target in [150, 2500] kbit/s
 # within 3 % (measured), so a bitrate command is visible in the stack's byte
@@ -393,6 +395,9 @@ class EncoderNode(Node):
         if bool(self.get_parameter("fec_enabled").value):
             self._protected = ProtectedEncoder(self._pipeline)
             self._parity = AdaptiveParity(self._protected)
+            self._pacer = ShardPacer(self._shard_publisher.publish)
+            self._pacer_timer = self.create_timer(PACER_PERIOD_S, self._send_shards)
+            self._pacer_timer.cancel()
             message_type, topic = loss_source(profile)
             self._loss_subscription = self.create_subscription(
                 message_type, topic, self._on_loss, profile_for(TopicClass.LINK, profile, topic)
@@ -436,8 +441,11 @@ class EncoderNode(Node):
         shards = None
         if stream == FULL and self._protected is not None:
             shards = self._protected.split(frame_seq, unit.data)
-            for shard in build_video_shards(unit, frame_seq, codec, shards, t_sent_ns):
-                self._shard_publisher.publish(shard)
+            self._pacer.add(
+                build_video_shards(unit, frame_seq, codec, shards, t_sent_ns), t_sent_ns
+            )
+            if not self._pacer.idle:
+                self._pacer_timer.reset()
         else:
             self._frame_publishers[stream].publish(
                 build_video_frame(unit, frame_seq, codec, bitrate_kbps, t_sent_ns)
@@ -446,6 +454,11 @@ class EncoderNode(Node):
             video_tx_record(unit, frame_seq, codec, bitrate_kbps, t_sent_ns, stream, shards)
         )
         return t_sent_ns
+
+    def _send_shards(self) -> None:
+        self._pacer.send_due(now_ns())
+        if self._pacer.idle:
+            self._pacer_timer.cancel()
 
     def _drain(self) -> None:
         self._sender.drain(now_ns())

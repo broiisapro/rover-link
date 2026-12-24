@@ -4,7 +4,7 @@
 
 Choose the erasure-coding library that a later change will use to protect video frames, and record what was checked. Epic 02 notes that packet loss turns into a larger share of lost frames (10 % packet loss measured about 24 % frame loss). The plan is to split each frame into `k` data shards plus `m` parity shards, send each shard as its own ROS message, and rebuild the frame from any `k` of them.
 
-This document covers the library, the module that wraps it (`rover_video/fec.py`) and how frames travel as shards. Error correction is off unless `fec_enabled` is set. Nothing here measures video quality, stalls or delivery over a lossy link, and it claims no improvement in any of them.
+This document covers the library, the module that wraps it (`rover_video/fec.py`) and how frames travel as shards. Error correction is off unless `fec_enabled` is set. There is one trial over a lossy link, on a busy machine. It decides nothing, and error correction stays off until it has been compared on a quiet one.
 
 **Choice: `reed-solomon-leopard==0.2.1`** (MIT; the Rust code compiled into it is permissive, see below).
 
@@ -169,6 +169,7 @@ Rejected, beyond the reasons in the table:
 With `fec_enabled: true` on the encoder node, each frame of the full stream is sent as `k` data and `m` parity `VideoShard` messages on `/rl/video/shard`, and nothing is sent on `/rl/video/frames`. The receiver needs no setting: it listens to both topics. Thumbnails are never split.
 
 - **How many.** A frame gets as many data shards as it needs packets anyway: one for every 1200 bytes, at most 32. A fixed 8 would turn a 2500-byte frame from 2 packets into 8, plus parity. Many queues, among them the emulated one, count packets and not bytes, so at a low bitrate those extra packets alone would fill them.
+- **Spacing.** The shards of a frame leave 4 ms apart, closer for more than 11 of them, so that the last one is out after 45 ms. Zenoh merges messages that leave together into one packet, and shards in one packet are lost together. Sent all at once, only 0.5 to 2 % of the frames lost a part of their shards while 9 to 19 % lost everything, so the parity did almost nothing (see below).
 - **Rebuilding.** A frame goes to the decoder as soon as any `k` of its shards are there. A frame that is not complete 133 ms (two frame intervals) after its first shard is given up and counts as lost, with the usual consequences: a keyframe request, and nothing displayable until the next keyframe. No part of an incomplete frame reaches the decoder.
 - **Order.** The decoder needs frames in order, so a complete frame waits for an older one that can still be completed, at most until that one's deadline. A frame of which nothing arrived holds nothing back.
 - **Bitrate.** The bitrate the governor allows covers the parity too: the encoder gets the share `k`/(`k` + `m`) of an average frame. That is between all and 60 %. Below a target of about 215 kbit/s it is only half as soon as there is any parity: a frame is a single shard there, and parity can't be less than one whole shard. Otherwise turning error correction on would send more than the budget allows. The picture gets fewer bits in return.
@@ -186,9 +187,23 @@ With `fec_enabled: true` on the encoder node, each frame of the full stream is s
 - `rover_video.fec.decode(shards, k, m, frame_bytes)` takes the shards that arrived, keyed by index, and the original frame length. It returns the exact frame or `None`, and does not raise on numbers that make no sense, because they come from the network.
 - **A damaged shard is not detected.** Changing one shard gave wrong output with no error. The package only fills in missing shards, so shards from different frames must never be mixed. So `encode` stores a CRC-32 of the frame behind it, which adds 4 bytes before padding, and `decode` returns `None` when it does not match.
 
+## First trial on the stack
+
+One tuned stack at a time with the governor running, 5 % loss and 100 ms in each direction, 40 s for each value. **The machine was busy (load 30 to 53) and there are only one or two runs of each, so this shows large effects and decides nothing.** Every line without error correction comes from the same trials.
+
+| Rate limit | Without: video frozen | 8 fixed shards, sent at once | Sized by packets, sent at once | Sized and 4 ms apart |
+|---|---|---|---|---|
+| none | 29 % | not run | not run | 5 and 20 % |
+| 2000 kbit/s | 25 to 30 % | 37 and 39 % | 26 and 29 % | 16 and 17 % |
+| 800 kbit/s | 39 to 40 % | 58 and 60 % | 33 and 36 % | 17 and 31 % |
+
+Without it the governor stayed near its lower limit of 150 kbit/s. In the last column it went up to between 350 and 1500 kbit/s where the link allowed it, because fewer frames were reported lost.
+
+On the capped links 8 to 17 % of the packets were dropped in the last column, against 5 to 9 % without error correction. Part of that is the higher bitrate and part the extra packets.
+
 ## Not yet built, not yet measured
 
 - Not checked: speed inside the Linux image or on rover hardware.
 - Not checked: real H.264 frames, keyframes above 25 kB for timing, and `m = 3` for timing (recovery at `m = 3` was tested).
 - Not checked: the added cost of sending several ROS messages per frame, which may well exceed the coding time.
-- Not measured: any effect on frame loss, stalls, latency or picture quality. Parity takes up to a third of the video bitrate away from the picture, and the extra message headers come on top, so on a link with little spare capacity it could make things worse.
+- Not measured on a quiet machine: any effect on frame loss, stalls, latency or picture quality, and what the extra packets cost teleop and science. Parity takes up to a third of the video bitrate away from the picture, and the extra message headers come on top, so on a link with little spare capacity it could make things worse.

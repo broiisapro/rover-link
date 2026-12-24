@@ -45,7 +45,7 @@
     # to half as many parity pieces, so the base can rebuild a frame that lost
     # up to that many. Their share follows the measured loss. The bitrate target
     # covers the parity, so the picture itself gets less of it. Applies to both
-    # profiles. Whether it lowers the share of frozen video is not measured yet.
+    # profiles. Not yet compared on a quiet machine.
     fec_enabled: false
     # Adaptive frame duplication: while the current target is
     # at or below this many kbit/s, each access unit is published twice, 33 ms

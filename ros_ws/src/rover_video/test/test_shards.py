@@ -21,6 +21,7 @@ from rover_video.shards import (
     AdaptiveParity,
     ProtectedEncoder,
     ShardAssembler,
+    ShardPacer,
     ratio_for_loss,
     split_frame,
 )
@@ -259,6 +260,33 @@ def test_the_encoder_gets_the_most_that_keeps_the_target(ratio: float) -> None:
         fits = [b for b in range(1, target_kbps + 1) if _sent_kbps(b, ratio) <= target_kbps]
         assert encoder.bitrate_kbps == pytest.approx(max(fits), abs=1), target_kbps
         assert _sent_kbps(encoder.bitrate_kbps, ratio) <= target_kbps
+
+
+@pytest.mark.parametrize("count", [1, 2, 12, 48])
+def test_shards_leave_one_at_a_time_and_before_the_next_frame(count: int) -> None:
+    sent: list[tuple[int, int]] = []
+    now = 0
+    pacer = ShardPacer(lambda shard: sent.append((shard, now)))
+    pacer.add(list(range(count)), now)
+    assert sent == [(0, 0)], "the first one doesn't wait"
+    for now in range(0, 66 * MS, MS // 4):  # noqa: B007
+        pacer.send_due(now)
+    assert pacer.idle
+    assert [shard for shard, _ in sent] == list(range(count))
+    gaps = [after - before for (_, before), (_, after) in pairwise(sent)]
+    assert all(gap >= min(4 * MS, 45 * MS // count) for gap in gaps)
+
+
+def test_a_late_timer_does_not_send_shards_together() -> None:
+    sent: list[int] = []
+    pacer = ShardPacer(sent.append)
+    pacer.add([1, 2, 3], 0)
+    pacer.send_due(40 * MS)
+    assert sent == [1, 2]
+    pacer.send_due(41 * MS)
+    assert sent == [1, 2], "the spacing counts from the late one"
+    pacer.add([4], 44 * MS)
+    assert sent == [1, 2, 3], "a new frame waits behind the last one"
 
 
 def test_a_protected_encoder_still_acts_like_one() -> None:
