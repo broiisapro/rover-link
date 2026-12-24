@@ -4,14 +4,15 @@ Integrates differential-drive kinematics at 50 Hz from the latest accepted
 ``TeleopCommand``; commands older than 300 ms are discarded with a log line.
 A link-loss watchdog zeroes the commanded velocity when no heartbeat arrives
 for 500 ms and re-arms after 1.0 s of continuous healthy heartbeats; an
-explicit ``EStop(engaged=true)`` wins and is only cleared by
-``EStop(engaged=false)``. The base republishes the operator state every
-second, so an identical repeat is dropped by ``EstopGate`` before it reaches
-the watchdog: it produces no event and no state change.
+operator e-stop wins, arrives by ``EStop(engaged=true)`` or by any heartbeat,
+whichever is first, and is only cleared by ``EStop(engaged=false)``. The base
+repeats the operator state all the time, so ``EstopGate`` drops repeats and
+leftovers from before the last change before they reach the watchdog: they
+produce no event and no state change.
 
 ``RoverState`` is published at the current telemetry tier (parameter
 ``tier_hz``, 10, 5 or 2 Hz, changeable at runtime) and every published state
-is logged to ``telemetry_tx.jsonl``; received heartbeats go to
+is logged to ``telemetry_tx.jsonl``; received heartbeats, without copies, go to
 ``heartbeat_rx.jsonl`` and every watchdog transition to
 ``estop_events.jsonl``. The integration uses wall-clock ``dt``, so delayed
 ticks cannot make the simulated motion drift from real time.
@@ -33,6 +34,7 @@ from rover_link_msgs.msg import EStop, Heartbeat, RoverState, TeleopCommand
 
 from rover_sim.commands import CommandFilter
 from rover_sim.estop_gate import EstopGate
+from rover_sim.heartbeats import HeartbeatFilter
 from rover_sim.kinematics import Pose, battery_pct, step
 from rover_sim.watchdog import ARMED, Watchdog
 
@@ -67,6 +69,7 @@ def main() -> None:
         node.declare_parameter("tier_hz", DEFAULT_TIER_HZ)
         watchdog = Watchdog(start_ns=events.now_ns())
         estop_gate = EstopGate()
+        heartbeats = HeartbeatFilter()
         state = {
             "pose": Pose(),
             "filter": CommandFilter(),
@@ -143,6 +146,8 @@ def main() -> None:
 
         def on_heartbeat(message: Heartbeat) -> None:
             t_recv_ns = events.now_ns()
+            if not heartbeats.is_new(message.seq, message.t_sent_ns):
+                return
             heartbeat_writer.write(
                 {
                     "seq": message.seq,
@@ -151,11 +156,13 @@ def main() -> None:
                 }
             )
             watchdog.on_heartbeat(t_recv_ns)
+            if estop_gate.heartbeat(bool(message.estop_engaged), message.t_sent_ns):
+                watchdog.on_estop(t_recv_ns, engaged=True)
             log_estop_events()
 
         def on_estop(message: EStop) -> None:
             engaged = bool(message.engaged)
-            if not estop_gate.accept(engaged):
+            if not estop_gate.accept(engaged, message.t_sent_ns):
                 return
             watchdog.on_estop(events.now_ns(), engaged)
             log_estop_events()
