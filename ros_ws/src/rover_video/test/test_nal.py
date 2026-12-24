@@ -23,7 +23,9 @@ def test_h264_intra_slice_that_is_not_idr_is_not_a_keyframe() -> None:
     assert is_keyframe("h264", unit) is False
 
 
-@pytest.mark.parametrize(("nal_type", "expected"), [(1, False), (16, True), (19, True), (21, True)])
+@pytest.mark.parametrize(
+    ("nal_type", "expected"), [(0, False), (1, False), (16, True), (19, True), (21, True)]
+)
 def test_h265_random_access_types(nal_type: int, expected: bool) -> None:
     unit = b"\0\0\0\x01\x40\x01" + b"\0\0\x01" + bytes([nal_type << 1, 1]) + b"\xaf"
     assert first_slice_type("h265", unit) == nal_type

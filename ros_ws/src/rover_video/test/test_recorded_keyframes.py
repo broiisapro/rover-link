@@ -34,8 +34,11 @@ def test_live_encoder_frames_agree_with_its_own_keyframe_flag(codec: str, key_in
     detected = [is_keyframe(codec, unit.data) for unit in units]
     assert detected == [unit.keyframe for unit in units]
     # The interval is a maximum, so at least every key_int-th frame is one.
-    longest = max(len(run) for run in "".join("K" if k else "." for k in detected).split("K"))
-    assert detected[0] and longest < key_int, detected
+    # Counted from the first keyframe: about one x265 start in a hundred opens
+    # with an ordinary picture (type 0), which is rightly not called a keyframe.
+    pattern = "".join("K" if keyframe else "." for keyframe in detected)
+    assert pattern.find("K") in ((0,) if codec == "h264" else (0, 1)), pattern
+    assert max(len(run) for run in pattern.lstrip(".").split("K")) < key_int, pattern
 
 
 @pytest.mark.parametrize("codec", CODECS)
