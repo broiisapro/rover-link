@@ -371,6 +371,13 @@ CELL = {
     "contended": False,
     "teleop_p95_ms": 130.0,
 }
+# What the report shows of each run on a changing link, besides the latency.
+MEASURED = {
+    "teleop_delivery": 0.98,
+    "telemetry_delivery": 0.9756,
+    "science_delivery": 1.0,
+    "video_stall_pct": float("nan"),
+}
 REALISM_REPORT = """# Rover Link: traces and scenarios
 
 ## Static sweep vs trace-driven
@@ -388,10 +395,14 @@ Traces rescaled to 200 to 4000 kbit/s, and the scenarios:
 
 ### Each trace and scenario
 
-| trace_id or scenario | profile |
-| --- | --- |
-| raca-car-1 | tuned |
-"""
+| trace_id or scenario | profile | reps | teleop p95 ms | teleop delivery \
+| telemetry delivery | science delivery | video stall % |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+""" + "".join(
+    f"| {name} | {profile} | 3 | 130 | 0.980 | 0.976 | 1.000 | – |\n"
+    for name in ("raca-car-1", "raca-train-1", "crater_descent")
+    for profile in ("baseline", "tuned")
+)
 
 
 def write_csv(path: Path, rows: list[dict], columns: tuple[str, ...] | None = None) -> None:
@@ -470,6 +481,7 @@ def write_realism(folder: Path) -> None:
     names = [*subjects, "raca-car-1_100-2000"]
     cells = [
         CELL
+        | MEASURED
         | {"condition_id": name, "profile": profile, "rep": rep, "player_ok": True}
         | {"mobility_mode": subjects.get(name, "car")}
         for name in names
@@ -783,6 +795,36 @@ BROKEN: dict[str, tuple[str, Callable[[Path], object], str]] = {
         REALISM,
         lambda d: replace_text(d / "report.md", "| all | 6 |", "| all | 9 |"),
         "report.md counts 9 windows for baseline, windows_realism.csv has 6",
+    ),
+    "realism: measured again, with as many windows as before": (
+        REALISM,
+        lambda d: edit_csv(d / "summary_realism.csv", lambda r: r.assign(teleop_p95_ms=140.0)),
+        "report.md is not about these results: teleop p95 ms of raca-car-1/baseline is 130 "
+        "there and 140 in summary_realism.csv",
+    ),
+    "realism: measured again, and the video did stall this time": (
+        REALISM,
+        lambda d: edit_csv(d / "summary_realism.csv", lambda r: r.assign(video_stall_pct=2.5)),
+        "video stall % of raca-car-1/baseline is – there and 2.5 in summary_realism.csv",
+    ),
+    "realism: measured again with more repetitions": (
+        REALISM,
+        lambda d: edit_csv(
+            d / "summary_realism.csv", lambda r: pd.concat([r, r[r.rep == 1].assign(rep=4)])
+        ),
+        "reps of raca-car-1/baseline is 3 there and 4 in summary_realism.csv",
+    ),
+    "realism: the report leaves out a trace": (
+        REALISM,
+        lambda d: replace_text(d / "report.md", "| raca-train-1 | tuned |", "| other | tuned |"),
+        "report.md has no results of raca-train-1/tuned",
+    ),
+    "realism: a report about spoiled runs, although the results are clean": (
+        REALISM,
+        lambda d: replace_text(
+            d / "report.md", "\n## Static", "\n**Do not quote these numbers.** 1 runs\n\n## Static"
+        ),
+        "report.md says that its numbers must not be quoted",
     ),
 }
 

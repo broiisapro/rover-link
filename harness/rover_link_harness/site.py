@@ -86,6 +86,16 @@ REALISM_FILE = "summary_realism.csv"
 WINDOWS_FILE = "windows_realism.csv"
 REALISM_PLOT = "static_vs_trace.png"
 COMPARISON_HEADING = "## Static sweep vs trace-driven"
+RUNS_HEADING = "### Each trace and scenario"
+UNQUOTABLE = "Do not quote these numbers"
+# Column of the runs table in report.md, column of the results, and its digits there.
+REPORTED = (
+    ("teleop p95 ms", "teleop_p95_ms", 0),
+    ("teleop delivery", "teleop_delivery", 3),
+    ("telemetry delivery", "telemetry_delivery", 3),
+    ("science delivery", "science_delivery", 3),
+    ("video stall %", "video_stall_pct", 1),
+)
 # A run counts only when all of these hold.
 USABLE = {"contended": False, "readback_ok": True, "bag_ok": True}
 GITHUB_COM_RE = re.compile(r"github\.com[:/]+(?P<owner>[^/]+)/(?P<repo>[^/]+?)(?:\.git)?/?$")
@@ -440,18 +450,55 @@ def _handoff_section(folder: Path, sweeps: Path) -> tuple[str, ...]:
     )
 
 
-def _comparison_table(text: str) -> list[list[str]]:
-    """The first table below the comparison heading of ``report.md``, header first."""
-    lines = iter(text.partition(f"{COMPARISON_HEADING}\n")[2].splitlines())
+def _report_table(text: str, heading: str) -> list[list[str]]:
+    """The first table below a heading of ``report.md``, header first; empty without one."""
     table = []
-    for line in lines:
+    for line in text.partition(f"{heading}\n")[2].splitlines():
         if line.startswith("|"):
             table.append([cell.strip() for cell in line.strip("|").split("|")])
         elif table:
             break
-    if len(table) < 3 or not {"profile", "windows", "number"} <= set(table[0]):
+    return [table[0], *table[2:]] if len(table) > 2 else []
+
+
+def _comparison_table(text: str) -> list[list[str]]:
+    table = _report_table(text, COMPARISON_HEADING)
+    if not table or not {"profile", "windows", "number"} <= set(table[0]):
         raise ValueError(f"{report.REPORT_FILE} has no comparison with a static sweep")
-    return [table[0], *table[2:]]
+    return table
+
+
+def _reported(values: list[float], digits: int) -> str:
+    """The median as the report writes it: a run without a value is worse than any other."""
+    middle = median(math.inf if math.isnan(value) else value for value in values)
+    return "–" if math.isinf(middle) else f"{middle:.{digits}f}"
+
+
+def _check_same_runs(text: str, rows: list[dict], cells: Sequence[tuple[str, str]]) -> None:
+    """Refuse a report that was written before the runs were measured again.
+
+    ``rover-link gate`` renews the tables of the results but not the report. The
+    errors in it can't be checked without the static sweep, the medians can.
+    """
+    if UNQUOTABLE in text:
+        raise ValueError(f"{report.REPORT_FILE} says that its numbers must not be quoted")
+    header, *lines = _report_table(text, RUNS_HEADING) or [[]]
+    table = [dict(zip(header, line, strict=True)) for line in lines]
+    shown = {(line.get("trace_id or scenario"), line.get("profile")): line for line in table}
+    for cell in cells:
+        if cell not in shown:
+            raise ValueError(f"{report.REPORT_FILE} has no results of {'/'.join(cell)}")
+        runs = [row for row in rows if _cell(row) == cell]
+        now = {"reps": str(len(runs))}
+        for label, column, digits in REPORTED:
+            now[label] = _reported([float(row[column]) for row in runs], digits)
+        for label, value in now.items():
+            if shown[cell].get(label) != value:
+                raise ValueError(
+                    f"{report.REPORT_FILE} is not about these results: {label} of "
+                    f"{'/'.join(cell)} is {shown[cell].get(label)} there and {value} in "
+                    f"{REALISM_FILE}; run rover-link report --compare again"
+                )
 
 
 def _realism_section(folder: Path, sweeps: Path) -> tuple[str, ...]:
@@ -460,7 +507,8 @@ def _realism_section(folder: Path, sweeps: Path) -> tuple[str, ...]:
     names = [*traces, *matrix["scenarios"]]
 
     flags = USABLE | {"player_ok": True}
-    rows = _rows(folder / REALISM_FILE, ["condition_id", "profile", "rep", *flags])
+    measured = [column for _, column, _ in REPORTED]
+    rows = _rows(folder / REALISM_FILE, ["condition_id", "profile", "rep", *flags, *measured])
     _check_usable(rows, flags)
     # Runs at other scaling ranges have names of their own and are extra.
     counts = Counter(_cell(row) for row in rows)
@@ -475,7 +523,8 @@ def _realism_section(folder: Path, sweeps: Path) -> tuple[str, ...]:
             + (f", fewer have {', '.join(uneven[:5])}" if uneven else "")
         )
 
-    header, *errors = _comparison_table((folder / report.REPORT_FILE).read_text(encoding="utf-8"))
+    text = (folder / report.REPORT_FILE).read_text(encoding="utf-8")
+    header, *errors = _comparison_table(text)
     windows = _rows(folder / WINDOWS_FILE, ["condition_id", "profile", "start_ms"])
     for profile in matrix["profiles"]:
         found = {
@@ -492,6 +541,7 @@ def _realism_section(folder: Path, sweeps: Path) -> tuple[str, ...]:
                 f"{report.REPORT_FILE} counts {said[0]} windows for {profile}, "
                 f"{WINDOWS_FILE} has {len(found)}"
             )
+    _check_same_runs(text, rows, list(wanted))
 
     def count(number: int, what: str) -> str:
         return f"{number} {what}{'s' if number != 1 else ''}"
