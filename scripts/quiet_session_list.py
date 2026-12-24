@@ -3,7 +3,8 @@
 Run by ``quiet-session.sh`` in the root of the checkout that will be measured,
 so every sweep and gates file is loaded by the code that is going to use it.
 Prints the plan. With ``--write DIR`` it also leaves ``rows`` there, one line
-per block for the shell to read, and one script per command block.
+per block for the shell to read, one script per command block, and for a command
+that reads sweeps their names in ``reads/<block>``.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from typing import Annotated
 import yaml
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 from rover_link_harness import sweep
+from rover_link_harness.failover import FAILOVER_COLUMNS
 from rover_link_harness.schemas import SUMMARY_COLUMNS
 
 # Starting and stopping the stack around one cell, measured on the Mac.
@@ -55,6 +57,7 @@ class CommandBlock(BaseModel):
     name: Name
     command: str = Field(min_length=1)
     minutes: float = Field(gt=0, allow_inf_nan=False)
+    reads: list[Name] = []
 
 
 class ListError(Exception):
@@ -92,6 +95,13 @@ def read_blocks(path: Path) -> list[SweepBlock | CommandBlock]:
     for name in names:
         if names.count(name) > 1:
             raise ListError(f"two blocks are called {name}")
+    sweeps: set[str] = set()
+    for number, block in enumerate(blocks, 1):
+        if isinstance(block, SweepBlock):
+            sweeps.add(block.name)
+        elif not sweeps.issuperset(block.reads):
+            unknown = ", ".join(name for name in block.reads if name not in sweeps)
+            raise ListError(f"block {number}: reads: no sweep before it is called {unknown}")
     return blocks
 
 
@@ -151,12 +161,15 @@ def check_gate(gate: object, block: SweepBlock, cells: list[sweep.CellSpec]) -> 
     checks = gate.get("checks")
     if not isinstance(checks, list) or not checks:
         raise wrong("needs 'checks' or 'bypass'")
+    columns = {*SUMMARY_COLUMNS}
+    if all(cell.networks for cell in cells):
+        columns |= {*FAILOVER_COLUMNS}
     measured = {(cell.condition_id, cell.profile_label()) for cell in cells}
     notes = []
     for check in checks:
         other = check.get("other_profile") if isinstance(check, dict) else None
         check_op(check, needs_value=other is None)
-        if check.get("column") not in SUMMARY_COLUMNS:
+        if check.get("column") not in columns:
             raise wrong(f"{check.get('column')!r} is not a column of summary.csv")
         if check.get("scope", "reps") not in ("reps", "every_row"):
             raise wrong(f"unknown scope {check['scope']!r}")
@@ -252,12 +265,16 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.write:
-        (args.write / "commands").mkdir(parents=True, exist_ok=True)
+        for folder in ("commands", "reads"):
+            (args.write / folder).mkdir(parents=True, exist_ok=True)
         for block in blocks:
             if isinstance(block, CommandBlock):
                 # A step that fails in the middle must fail the block.
                 script = f"set -euo pipefail\n{block.command.rstrip()}\n"
                 (args.write / "commands" / f"{block.name}.sh").write_text(script, encoding="utf-8")
+                if block.reads:
+                    names = "".join(f"{name}\n" for name in block.reads)
+                    (args.write / "reads" / block.name).write_text(names, encoding="utf-8")
         text = "".join(
             "|".join(f"{v:.0f}" if isinstance(v, float) else str(v) for v in row) + "\n"
             for row in rows

@@ -1,0 +1,8 @@
+mode_manager_node:
+  ros__parameters:
+    # How long the link may stay lost, in ms after the rover noticed, before the
+    # rover drives itself back. Read at startup.
+    blackout_ms: 2000
+    # How long the link must have been healthy, in ms, before the operator can
+    # take control back. Read at startup.
+    healthy_ms: 2000

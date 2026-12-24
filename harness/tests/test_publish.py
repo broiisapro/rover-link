@@ -69,6 +69,8 @@ def matrix_rows(matrix, *, reps: int = 3, contended: int = 0) -> list[dict]:
                         "profile": profile,
                         "rep": rep,
                         "contended": index < contended,
+                        "readback_ok": True,
+                        "bag_ok": True,
                     }
                 )
     return rows
@@ -101,6 +103,38 @@ def test_check_publication_refuses_contended_rows() -> None:
     assert "2 contended cells" in problems[0]
 
 
+@pytest.mark.parametrize(
+    ("column", "says"),
+    [
+        ("readback_ok", "1 cells whose link was not impaired as asked: c00_clean_d50/baseline#1"),
+        ("bag_ok", "1 cells without a complete recording: c00_clean_d50/baseline#1"),
+    ],
+)
+def test_check_publication_refuses_a_cell_that_was_not_measured_properly(column, says) -> None:
+    matrix = load_matrix(QUICK_MATRIX)
+    rows = matrix_rows(matrix)
+    rows[0][column] = "False"  # as csv.DictReader gives it
+
+    problems = publish.check_publication(rows, full_meta(matrix), matrix)
+
+    assert problems == [says]
+
+
+@pytest.mark.parametrize(
+    ("key", "values", "says"),
+    [
+        ("git_shas", ["aaa", "bbb"], "measured from 2 commits: aaa, bbb"),
+        ("backends", ["netem", "other"], "measured with 2 backends: netem, other"),
+    ],
+)
+def test_check_publication_refuses_a_mixed_set(key, values, says) -> None:
+    matrix = load_matrix(QUICK_MATRIX)
+    meta = full_meta(matrix)
+
+    assert publish.check_publication(matrix_rows(matrix), meta | {key: values[:1]}, matrix) == []
+    assert publish.check_publication(matrix_rows(matrix), meta | {key: values}, matrix) == [says]
+
+
 def test_check_publication_refuses_a_missing_cell() -> None:
     matrix = load_matrix(QUICK_MATRIX)
     rows = [row for row in matrix_rows(matrix) if row["condition_id"] != "c02_l10_d100_r2000"]
@@ -113,7 +147,7 @@ def test_check_publication_refuses_a_missing_cell() -> None:
 def test_check_publication_refuses_a_cell_outside_the_matrix() -> None:
     matrix = load_matrix(QUICK_MATRIX)
     rows = matrix_rows(matrix) + [
-        {"condition_id": "extra", "profile": "tuned", "rep": 1, "contended": False}
+        matrix_rows(matrix)[0] | {"condition_id": "extra", "profile": "tuned"}
     ]
 
     problems = publish.check_publication(rows, full_meta(matrix), matrix)
@@ -178,6 +212,8 @@ def variant_rows(matrix, *, reps: int = 3, contended: bool = False) -> list[dict
             "profile": "tuned:no_fec",
             "rep": rep,
             "contended": contended,
+            "readback_ok": True,
+            "bag_ok": True,
         }
         for rep in range(1, reps + 1)
     ]

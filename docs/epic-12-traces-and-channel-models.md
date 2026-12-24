@@ -77,4 +77,4 @@ The planned position gives the signal, and the signal gives rate and loss for ev
 - The model of bursty loss isn't in use yet: every schedule gives a plain loss for each step, and nothing calls `fit_ge` outside its tests.
 - `fit_ge` can be 12 to 14 % off when it has seen only a few hundred bad periods. A recording whose only outage is at its beginning or end gives a useless long-run loss, and a warning.
 - A schedule follows the planned drive on its own clock. If the failsafe stops the rover, the link goes on as planned while the rover is late.
-- The signal strength that the rover's link monitor reports is simulated separately. It doesn't follow the fades of a scenario.
+- In a scenario, both link monitors compute the signal strength they report with the scenario's channel model, from the rover's own position. The random numbers are their own and they know nothing of the terrain, because otherwise the rover could tell where its link gets worse. So the signal falls with distance as the link does, but a fade, a ridge or an outage of the link doesn't show in it.

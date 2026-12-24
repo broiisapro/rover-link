@@ -1,4 +1,4 @@
-"""Message -> Rerun entity mapping for the base-side dashboard (FR-1.21).
+"""Message -> Rerun entity mapping for the base-side dashboard.
 
 This module is deliberately free of rclpy: it takes the received message
 objects, maps them to Rerun archetypes and writes them through a recorder

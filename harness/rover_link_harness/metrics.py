@@ -11,6 +11,8 @@ from rover_link_harness.schemas import ConditionJson, SummaryRow
 
 BAG_REQUIRED_TOPICS = ("/rl/rover/state", "/rl/link/quality/rover")
 CONTENDED_LOAD_AVG = 8.0
+# A second copy of a frame is sent within half a frame interval of the original.
+COPY_MAX_NS = 500_000_000
 
 
 @dataclass(frozen=True)
@@ -98,7 +100,9 @@ def stall_stats(
     frames in the window divided by the measured duration.
 
     Frames are windowed by ``t_recv_ns`` and deduplicated by ``frame_seq``
-    (first receipt) because displayability is known only on the receive side.
+    (first receipt) because displayability is known only on the receive side. An
+    encoder that starts again counts from 1 again, so an old number is a copy only
+    when it comes within ``COPY_MAX_NS`` of the last frame with that number.
     Receive time, not decode time, is the frame's stamp here: ``t_decoded_ns``
     is nullable in the schema and decoder queueing only delays it further, so
     arrival is the one wall-clock stamp of the display pipeline that always
@@ -110,16 +114,14 @@ def stall_stats(
     if duration_ns <= 0 or not video_rx:
         return StallStats(float("nan"), float("nan"), 0.0)
 
-    first_rx: dict[int, dict] = {}
-    for record in frames:
-        seq = record["frame_seq"]
-        previous = first_rx.get(seq)
-        if previous is None or record["t_recv_ns"] < previous["t_recv_ns"]:
-            first_rx[seq] = record
-
-    displayable_recv_ns = sorted(
-        record["t_recv_ns"] for record in first_rx.values() if record["displayable"]
-    )
+    last_recv_ns: dict[int, int] = {}
+    displayable_recv_ns: list[int] = []
+    for record in sorted(frames, key=lambda record: record["t_recv_ns"]):
+        seq, t_ns = record["frame_seq"], record["t_recv_ns"]
+        copy = seq in last_recv_ns and t_ns - last_recv_ns[seq] <= COPY_MAX_NS
+        last_recv_ns[seq] = t_ns
+        if record["displayable"] and not copy:
+            displayable_recv_ns.append(t_ns)
     frame_interval_ns = 1_000_000_000 / fps
     edges = [t_lo_ns, *displayable_recv_ns, t_hi_ns]
     stall_gaps = [
@@ -201,13 +203,26 @@ def _readback_ok(condition: ConditionJson) -> bool:
         payload = readback.get(side)
         if not payload:
             return False
-        if not readback_matches(condition.params, payload):
+        if condition.networks is None:
+            links = [(condition.params, payload)]
+        else:
+            links = [(params, payload.get(radio)) for radio, params in condition.networks.items()]
+        if not all(shown and readback_matches(params, shown) for params, shown in links):
             return False
     return True
 
 
 def _host_stats(cell_dir: Path) -> dict | None:
     return _read_json(cell_dir / "host_stats.json")
+
+
+def router_restarts(cell_dir: Path) -> int:
+    """How often a router had to be started again in the cell, on both sides together."""
+    return sum(
+        event["event"] == "router_restarted"
+        for side in ("rover", "base")
+        for event in _read_jsonl(cell_dir / side / "zenoh_events.jsonl")
+    )
 
 
 def is_contended(cell_dir: Path) -> bool:
@@ -268,6 +283,9 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
     science_rx = _read_jsonl(cell_dir / "base" / "science_rx.jsonl")
     video_rx = _read_jsonl(cell_dir / "base" / "video_rx.jsonl")
     video_tx = _read_jsonl(cell_dir / "rover" / "video_tx.jsonl")
+    # Thumbnails have frame numbers of their own, and stalls are about full video.
+    video_rx = [record for record in video_rx if record.get("stream", "full") == "full"]
+    video_tx = [record for record in video_tx if record.get("stream", "full") == "full"]
     bitrate = _read_jsonl(cell_dir / "rover" / "bitrate.jsonl")
     link_quality = _read_jsonl(cell_dir / "rover" / "link_quality.jsonl")
     estop_events = _read_jsonl(cell_dir / "rover" / "estop_events.jsonl")

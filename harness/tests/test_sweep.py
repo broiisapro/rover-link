@@ -243,11 +243,11 @@ def test_quick_matrix_expansion():
     cells = expand_cells(matrix, reps=2)
     assert len(cells) == 24
     assert cells[0].label() == "c00_clean_d50 baseline rep01"
-    assert cells[1].label() == "c00_clean_d50 baseline rep02"
-    assert cells[2].label() == "c00_clean_d50 tuned rep01"
+    assert cells[1].label() == "c00_clean_d50 tuned rep01"
+    assert cells[2].label() == "c00_clean_d50 baseline rep02"
     assert cells[3].label() == "c00_clean_d50 tuned rep02"
     assert cells[-1].label() == "c05_l40_d300_r1000 tuned rep02"
-    assert cells[1].relpath() == Path("c00_clean_d50/baseline/rep02")
+    assert cells[2].relpath() == Path("c00_clean_d50/baseline/rep02")
 
 
 def test_full_matrix_is_deduplicated():
@@ -372,13 +372,51 @@ def test_cell_writes_layout_and_metadata(tmp_path):
     assert host_stats["t_end_ns"] == condition["t_end_ns"]
     assert host_stats["load_avg_max"] == 4.0
 
-    run_cell_dir = factory.repo / "runs" / "test-run" / cell.relpath()
-    assert (run_cell_dir / "condition.json").is_file()
     assert factory.backend.applied and factory.backend.cleared >= 1
     assert factory.collectors[0].finished == (
         condition["t_start_ns"],
         condition["t_end_ns"],
     )
+
+
+def test_nothing_in_the_containers_names_the_condition(tmp_path):
+    """They see all of ``runs/``, so neither a path nor a file there may tell."""
+    factory = ContextFactory(tmp_path)
+    ctx = factory.context()
+    cells = expand_cells(load_matrix(QUICK), reps=1)[:3]
+    assert run_cells(ctx, cells) == 3
+
+    ids = {cell.condition_id for cell in cells}
+    seen = [" ".join(map(str, call)) for call in factory.runner.calls]
+    seen += [str(env_value) for env_value in ctx.compose.env.values()]
+    for path in (factory.repo / "runs").rglob("*"):
+        seen.append(str(path.relative_to(factory.repo)))
+        if path.is_file():
+            seen.append(path.read_text())
+    assert [text for text in seen if any(name in text for name in ids)] == []
+    assert not list((factory.repo / "runs").rglob("condition.json"))
+    assert sorted(path.name for path in (factory.repo / "runs/test-run").iterdir()) == [
+        "cell001",
+        "cell002",
+        "cell003",
+    ]
+
+
+def test_every_command_of_a_cell_gets_its_run_folder(tmp_path):
+    """Not only `up`: what is started later has to write to the same folder."""
+    factory = ContextFactory(tmp_path)
+    ctx = factory.context()
+    ctx.compose.env["RL_RUN_DIR"] = "/runs/left-over"
+    seen = []
+
+    class Backend(FakeBackend):
+        def apply(self, params):
+            seen.append(ctx.compose.env["RL_RUN_DIR"])
+            return super().apply(params)
+
+    ctx.backend_factory = Backend
+    assert run_cells(ctx, expand_cells(load_matrix(QUICK), reps=1)[:2]) == 2
+    assert seen == ["/runs/test-run/cell001", "/runs/test-run/cell002"]
 
 
 def test_each_cell_gets_a_fresh_backend(tmp_path):
@@ -441,8 +479,7 @@ def test_cell_timing_and_bags(tmp_path):
     assert factory.runner.called("exec -d -T rover ros2 bag record -s mcap")
     assert factory.runner.called("exec -d -T base ros2 bag record -s mcap")
     assert factory.runner.called(
-        f"--regex {bag_regex('rover')}"
-        " -o /runs/test-run/c05_l40_d300_r1000/baseline/rep01/bag_rover"
+        f"--regex {bag_regex('rover')} -o /runs/test-run/cell001/bag_rover"
     )
     assert factory.runner.called("exec -T rover pkill -INT -f")
     assert factory.runner.called("exec -T base pkill -INT -f")
