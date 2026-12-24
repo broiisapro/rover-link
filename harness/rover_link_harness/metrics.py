@@ -202,7 +202,11 @@ def _readback_ok(condition: ConditionJson) -> bool:
         payload = readback.get(side)
         if not payload:
             return False
-        if not readback_matches(condition.params, payload):
+        if condition.networks is None:
+            links = [(condition.params, payload)]
+        else:
+            links = [(params, payload.get(radio)) for radio, params in condition.networks.items()]
+        if not all(shown and readback_matches(params, shown) for params, shown in links):
             return False
     return True
 
@@ -225,6 +229,24 @@ def _mean(values: list[float]) -> float:
 def profile_label(profile: str, variant: str | None) -> str:
     """What the profile column says: ``tuned``, or ``tuned:key3`` for a variant."""
     return profile if variant is None else f"{profile}:{variant}"
+
+
+def _failsafe_trips(events: list[dict], t_lo_ns: int, t_hi_ns: int) -> int:
+    """How often the failsafe engaged, counting one already engaged at the start.
+
+    Without that, a rover that stood still for the whole cell had 0 trips.
+    """
+    engaged_before = False
+    trips = 0
+    for event in sorted(events, key=lambda event: event["t_ns"]):
+        if event["event"] not in ("failsafe_engaged", "failsafe_rearmed"):
+            continue
+        engaged = event["event"] == "failsafe_engaged"
+        if event["t_ns"] < t_lo_ns:
+            engaged_before = engaged
+        elif event["t_ns"] <= t_hi_ns:
+            trips += engaged
+    return trips + engaged_before
 
 
 def summarize_cell(cell_dir: Path) -> SummaryRow:
@@ -251,6 +273,9 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
     science_rx = _read_jsonl(cell_dir / "base" / "science_rx.jsonl")
     video_rx = _read_jsonl(cell_dir / "base" / "video_rx.jsonl")
     video_tx = _read_jsonl(cell_dir / "rover" / "video_tx.jsonl")
+    # Thumbnails have frame numbers of their own, and stalls are about full video.
+    video_rx = [record for record in video_rx if record.get("stream", "full") == "full"]
+    video_tx = [record for record in video_tx if record.get("stream", "full") == "full"]
     bitrate = _read_jsonl(cell_dir / "rover" / "bitrate.jsonl")
     link_quality = _read_jsonl(cell_dir / "rover" / "link_quality.jsonl")
     estop_events = _read_jsonl(cell_dir / "rover" / "estop_events.jsonl")
@@ -296,11 +321,7 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
         video_stalls_per_min=stall.per_min,
         video_displayable_fps=stall.displayable_fps,
         video_bitrate_mean_kbps=_mean(bitrate_samples),
-        failsafe_trips=sum(
-            1
-            for record in window(estop_events, t_lo_ns, t_hi_ns, key="t_ns")
-            if record["event"] == "failsafe_engaged"
-        ),
+        failsafe_trips=_failsafe_trips(estop_events, t_lo_ns, t_hi_ns),
         zenoh_reconnects=sum(
             1
             for record in window(zenoh_events, t_lo_ns, t_hi_ns, key="t_ns")

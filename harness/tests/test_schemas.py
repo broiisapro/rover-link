@@ -7,12 +7,14 @@ from rover_link_harness.schemas import (
     STREAMS,
     SUMMARY_COLUMNS,
     BitrateEvent,
+    BreadcrumbEvent,
     ConditionJson,
     ConditionParams,
     EstopEvent,
     GEParams,
     HeartbeatRx,
     LinkQualityEvent,
+    ModeEvent,
     NetworkEvent,
     ProbeResult,
     RadioHealthEvent,
@@ -104,6 +106,20 @@ SAMPLES = {
         "t_ns": 1_700_000_005_000_000_000,
         "mode": "thumbnail",
         "reason": "radio24 down",
+    },
+    ModeEvent: {
+        "t_ns": 1_700_000_005_000_000_000,
+        "mode": "AUTONOMY_RETURN",
+        "reason": "no link for 2 s",
+        "target_x": 120.5,
+        "target_y": -4.0,
+    },
+    BreadcrumbEvent: {
+        "t_ns": 1_700_000_005_000_000_000,
+        "x": 120.5,
+        "y": -4.0,
+        "rssi_dbm": -72.0,
+        "probe_loss_pct": 1.0,
     },
     NetworkEvent: {
         "t_s": 10.0,
@@ -266,9 +282,19 @@ def test_stream_table_names() -> None:
 
 
 def test_optional_stream_table_names() -> None:
-    assert set(OPTIONAL_STREAMS) == {"radio_health.jsonl", "video_mode.jsonl"}
+    assert set(OPTIONAL_STREAMS) == {
+        "radio_health.jsonl",
+        "video_mode.jsonl",
+        "mode_events.jsonl",
+        "breadcrumbs.jsonl",
+    }
     # The two tables never overlap: a log is either in every cell or it is not.
     assert not set(OPTIONAL_STREAMS) & set(STREAMS)
+
+
+def test_unknown_link_mode_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        ModeEvent.model_validate({**SAMPLES[ModeEvent], "mode": "LOST"})
 
 
 def test_video_records_without_the_new_fields_mean_the_full_stream() -> None:

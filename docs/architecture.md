@@ -11,7 +11,7 @@ Rover Link is a ROS 2 Jazzy communications layer for a planetary-style rover on 
 - The host harness controls containers only through `docker compose` and `docker compose exec`. No control traffic crosses the radio.
 - Both containers have `NET_ADMIN` so the harness can apply `tc netem` to each container's radio interface (found with `ip -o route get <peer-ip>`, never assumed to be `eth0`).
 - Config files are bind-mounted read-only from `configs/`; run outputs are bind-mounted read-write from `runs/`.
-- Compose is always invoked from the repo root as `docker compose --project-directory . -f docker/compose.yaml <cmd>`, so the root `.env` sets `COMPOSE_PROJECT_NAME` and relative paths resolve against the repo root. Each checkout uses its own project name, so several stacks can run side by side.
+- Compose is always invoked from the repo root as `docker compose --project-directory . -f docker/compose.yaml <cmd>`, so the root `.env` sets `COMPOSE_PROJECT_NAME` and relative paths resolve against the repo root. Overlays given with `--compose FILE` add one more `-f` each, after the base file and in the order given. Each checkout uses its own project name, so several stacks can run side by side.
 
 ## Settings for one run
 
@@ -67,6 +67,20 @@ These are defined but nothing publishes them yet.
 - The rover sends a radio probe with `origin` `rover`; the base answers on the same topic with `origin` `base`, so the answer crosses the radio under test too. Each side answers only the other side's probes.
 - `configs/topics.yaml` has two optional fields. `radio` (`radio900` or `radio24`) pins a topic to one radio on a two-radio profile, whatever its class says; single-radio profiles ignore it. `wait_ready: false` marks a topic a healthy stack may stay silent on, so `ready.sh` does not wait for it; every topic in this table has it, and so does `/rl/video/keyframe_request`.
 - `schemas.py` lists the logs every cell has in `STREAMS`, and those a cell has only when the feature that writes them ran in `OPTIONAL_STREAMS`: `radio_health.jsonl` and `video_mode.jsonl`. `video_tx` and `video_rx` records may carry `stream` (`full`, the default, or `thumbnail`) and error-correction counts; `condition.json` may carry `variant`, `params_override`, `networks` and `events`.
+
+### Topics for handing over to autonomy
+
+Defined like the topics above, with nothing publishing them yet and `wait_ready: false`.
+
+| Topic | Message | Class | From → to |
+|---|---|---|---|
+| `/rl/autonomy/resume` | `ResumeTeleop`: the operator takes control back | estop | base → rover |
+| `/rl/autonomy/mode` | `LinkMode`: `TELEOP`, `LINK_DEGRADED`, `AUTONOMY_HOLD` or `AUTONOMY_RETURN`, why, and where the rover is heading | telemetry | rover → rover, base |
+| `/rl/autonomy/breadcrumbs` | `Breadcrumb`: a place where the link was good | telemetry | rover → base |
+
+- `/rl/autonomy/resume` is reliable like the rest of its class but not latched. A latched resume would reach a node that starts or reconnects later and hand control back without a new decision.
+- The telemetry class is best effort and keeps only the newest message, so a single `LinkMode` can be lost. Its publisher has to repeat the current mode.
+- Their logs are `mode_events.jsonl` and `breadcrumbs.jsonl`, both in `OPTIONAL_STREAMS`.
 
 ## Zenoh configuration facts (verified at kickoff against the rmw_zenoh 0.2.11 default configs)
 

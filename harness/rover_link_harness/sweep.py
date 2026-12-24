@@ -2,10 +2,11 @@
 
 One cell is one (condition, profile, repetition). For each cell the runner
 starts a fresh stack with ``RL_PROFILE`` and a per-cell ``RL_RUN_DIR``, waits
-for readiness, starts ``ros2 bag record -s mcap --regex '/rl/.*'`` detached
-in both containers, applies the condition, measures, waits the grace period,
-stops the bags with SIGINT, clears the impairment, writes ``condition.json``
-and ``host_stats.json``, copies the cell to the output layout and writes
+for readiness, starts ``ros2 bag record -s mcap`` detached in both containers
+(each side records the topics it sends or uses, see ``bag_regex``), applies the
+condition, measures, waits the grace period, stops the bags with SIGINT, clears
+the impairment, writes ``condition.json`` and ``host_stats.json``, copies the
+cell to the output layout and writes
 ``done.marker``. The analysis depends on this layout and timing.
 
 Matrix YAML schema, documented at the top of every file in
@@ -22,7 +23,14 @@ Matrix YAML schema, documented at the top of every file in
         delay_ms: int
         jitter_ms: int = 0
         rate_kbit: int | null  # null = no cap
-        limit_pkts: int | null # null = derived from the rate
+        limit_pkts: int | null # null = 100 ms of bytes, see impair/netem.py
+        networks:              # two radios: replaces the fields from loss_pct on
+          radio900: {loss_pct: 1, delay_ms: 30, rate_kbit: 250}
+          radio24: {loss_pct: 5, delay_ms: 5, rate_kbit: 10000}
+        events:                # changes on the way, in order; t_s from t_warm on
+          - {t_s: 20, network: radio24, action: blackout}
+          - {t_s: 40, network: radio24, action: restore}  # back to networks
+          - {t_s: 50, network: radio24, action: apply, params: {loss_pct: 20}}
     profiles: [baseline, tuned]
     variants:                  # optional: a profile with some settings changed
       - {name: key3, profile: tuned, params: {encoder_node: {key_int_max: 3}}}
@@ -33,6 +41,12 @@ Its settings are written to ``params_override.yaml`` in the run folder, which
 the nodes load after their own files. Before anything is measured they are read
 back from the running nodes (``params_readback.json``): a misspelt setting would
 otherwise measure the defaults and look like "no effect".
+
+A condition with ``networks`` needs the profile ``tuned-dual`` and the other way
+round; one file is either about one link or about two radios. ``params`` and the
+summary columns then describe ``radio900``, which carries teleop. When each event
+really happened is in ``network_events.jsonl``; one that comes more than a second
+late fails the cell.
 
 Runs write under ``runs/<run_id>/<condition>/<profile>/rep<NN>/``; the copy
 lands under ``<out>/<condition>/<profile>/rep<NN>/`` with a ``done.marker``.
@@ -68,10 +82,19 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from rover_link_harness.compose import SIDES, Compose, ComposeError, Run, run_command
-from rover_link_harness.impair.base import ImpairBackend
+from rover_link_harness.failover import EVENTS_FILE, INTERFACE_BYTES, sampler_command
+from rover_link_harness.impair.base import ImpairBackend, ImpairError
+from rover_link_harness.impair.dual import RADIOS, DualNetemBackend
 from rover_link_harness.impair.netem import NetemBackend
 from rover_link_harness.metrics import profile_label
-from rover_link_harness.schemas import ConditionJson, ConditionParams, GEParams
+from rover_link_harness.render_zenoh import TOPICS_PATH
+from rover_link_harness.schemas import (
+    ConditionJson,
+    ConditionParams,
+    GEParams,
+    NetworkEvent,
+    Radio,
+)
 
 BAG_COMMAND: tuple[str, ...] = (
     "ros2",
@@ -79,8 +102,6 @@ BAG_COMMAND: tuple[str, ...] = (
     "record",
     "-s",
     "mcap",
-    "--regex",
-    "/rl/.*",
 )
 BAG_STOP_TIMEOUT_S = 10.0
 DONE_MARKER = "done.marker"
@@ -96,13 +117,18 @@ QUIET_MAX_S = 1800.0
 LOAD_RE = re.compile(r"load averages?:\s*([\d.]+)")
 
 
-Profile = Literal["baseline", "tuned"]
+Profile = Literal["baseline", "tuned", "tuned-dual"]
+DUAL_PROFILE = "tuned-dual"
+CONTROL_RADIO: Radio = "radio900"
+MAX_EVENT_DELAY_S = 1.0
+BLACKOUT = ConditionParams(loss_pct=100, loss_model="bernoulli", delay_ms=0, jitter_ms=0)
 
 
-class MatrixCondition(BaseModel):
+class Impairment(BaseModel):
+    """What one link does to the traffic, in each direction."""
+
     model_config = ConfigDict(extra="forbid")
 
-    id: str
     loss_pct: float = 0.0
     loss_model: Literal["bernoulli", "gemodel"] = "bernoulli"
     ge: GEParams | None = None
@@ -113,7 +139,7 @@ class MatrixCondition(BaseModel):
 
     def to_params(self) -> ConditionParams:
         if self.loss_model == "gemodel" and self.ge is None:
-            raise ValueError(f"condition {self.id!r}: gemodel needs ge parameters")
+            raise ValueError("gemodel needs ge parameters")
         return ConditionParams(
             loss_pct=self.loss_pct,
             loss_model=self.loss_model,
@@ -123,6 +149,61 @@ class MatrixCondition(BaseModel):
             rate_kbit=self.rate_kbit,
             limit_pkts=self.limit_pkts,
         )
+
+
+class MatrixEvent(BaseModel):
+    """A change to one radio, ``t_s`` seconds after measuring began."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    t_s: float
+    network: Radio
+    action: Literal["blackout", "restore", "apply"]
+    params: Impairment | None = None
+
+    @model_validator(mode="after")
+    def _makes_sense(self) -> MatrixEvent:
+        self.to_event()
+        return self
+
+    def to_event(self) -> NetworkEvent:
+        params = self.params.to_params() if self.params is not None else None
+        return NetworkEvent(t_s=self.t_s, network=self.network, action=self.action, params=params)
+
+
+class MatrixCondition(Impairment):
+    """One link, or two radios (``networks``) that can change on the way (``events``)."""
+
+    id: str
+    networks: dict[Radio, Impairment] | None = None
+    events: list[MatrixEvent] = []
+
+    @model_validator(mode="after")
+    def _one_way_to_say_it(self) -> MatrixCondition:
+        if self.networks is None:
+            if self.events:
+                raise ValueError(f"condition {self.id!r}: events need networks")
+            return self
+        if set(self.networks) != set(RADIOS):
+            raise ValueError(f"condition {self.id!r}: networks must list both radios")
+        both = sorted(self.model_fields_set & set(Impairment.model_fields))
+        if both:
+            raise ValueError(f"condition {self.id!r}: {', '.join(both)} belongs inside networks")
+        times = [event.t_s for event in self.events]
+        if times != sorted(times):
+            raise ValueError(f"condition {self.id!r}: events must be in the order of their time")
+        return self
+
+    def network_params(self) -> dict[Radio, ConditionParams] | None:
+        if self.networks is None:
+            return None
+        return {radio: self.networks[radio].to_params() for radio in RADIOS}
+
+    def main_params(self) -> ConditionParams:
+        """What ``params`` and the summary columns say: with two radios, the
+        impairment of the one that carries teleop."""
+        networks = self.network_params()
+        return self.to_params() if networks is None else networks[CONTROL_RADIO]
 
 
 Setting = bool | int | float | str | list[bool] | list[int] | list[float] | list[str]
@@ -165,6 +246,24 @@ class Matrix(BaseModel):
                 raise ValueError(f"variant {profile}:{name} is listed twice")
         return self
 
+    @model_validator(mode="after")
+    def _radios_fit_the_profiles(self) -> Matrix:
+        dual = {name == DUAL_PROFILE for name in self.profiles}
+        dual |= {variant.profile == DUAL_PROFILE for variant in self.variants}
+        for condition in self.conditions:
+            if dual != {condition.networks is not None}:
+                raise ValueError(
+                    f"condition {condition.id!r}: networks and the profile {DUAL_PROFILE} "
+                    "go together, and not with anything else in one file"
+                )
+            for event in condition.events:
+                if event.t_s > self.duration_s:
+                    raise ValueError(
+                        f"condition {condition.id!r}: an event at {event.t_s:g} s is after "
+                        f"the {self.duration_s} s that are measured"
+                    )
+        return self
+
     def check_ids(self) -> None:
         seen = set()
         for cond in self.conditions:
@@ -181,6 +280,13 @@ class CellSpec:
     params: ConditionParams
     variant: str | None = None
     params_override: dict[str, dict[str, Setting]] | None = None
+    networks: dict[Radio, ConditionParams] | None = None
+    events: list[NetworkEvent] | None = None
+
+    def longest_delay_ms(self) -> int:
+        links = [self.params, *(self.networks or {}).values()]
+        links += [event.params for event in self.events or [] if event.params is not None]
+        return max(params.delay_ms for params in links)
 
     def profile_label(self) -> str:
         return profile_label(self.profile, self.variant)
@@ -212,7 +318,9 @@ def expand_cells(matrix: Matrix, reps: int = 1) -> list[CellSpec]:
     subjects += [(variant.profile, variant.name, variant.params) for variant in matrix.variants]
     specs: list[CellSpec] = []
     for condition in matrix.conditions:
-        params = condition.to_params()
+        params = condition.main_params()
+        networks = condition.network_params()
+        events = [event.to_event() for event in condition.events] if networks else None
         for profile, variant, override in subjects:
             for rep in range(1, reps + 1):
                 specs.append(
@@ -223,6 +331,8 @@ def expand_cells(matrix: Matrix, reps: int = 1) -> list[CellSpec]:
                         params=params,
                         variant=variant,
                         params_override=override,
+                        networks=networks,
+                        events=events,
                     )
                 )
     return specs
@@ -408,6 +518,7 @@ class CellContext:
     clock: RealClock
     collector_factory: Callable[[], HostStatsCollector]
     backend_factory: Callable[[], ImpairBackend] | None = None
+    dual_backend_factory: Callable[[], DualNetemBackend] | None = None
     quiet: QuietWait | None = None
 
 
@@ -475,6 +586,18 @@ def check_params(
     return reported
 
 
+def bag_regex(side: str) -> str:
+    """The topics to record on one side: those it publishes or subscribes to.
+
+    A recorder is a subscriber. A topic that only the other side needs would
+    cross the impaired link just to be recorded: the base's decoded pictures for
+    the dashboard, 58 kB each, took the bandwidth that teleop needed.
+    """
+    table = yaml.safe_load(TOPICS_PATH.read_text(encoding="utf-8"))
+    names = [t["name"] for t in table["topics"] if side == t["pub"] or side in t["sub"]]
+    return f"^({'|'.join(names)})$"
+
+
 def start_bags(compose: Compose, cell_dir: str) -> None:
     for side in SIDES:
         result = compose.compose_output(
@@ -483,6 +606,8 @@ def start_bags(compose: Compose, cell_dir: str) -> None:
             "-T",
             side,
             *BAG_COMMAND,
+            "--regex",
+            bag_regex(side),
             "-o",
             f"{cell_dir}/bag_{side}",
         )
@@ -501,6 +626,22 @@ def wait_for_bags(compose: Compose, clock: RealClock, timeout_s: float = 10.0) -
             clock.sleep(0.2)
         else:
             raise ComposeError(f"bag recording did not start on {side}")
+
+
+def start_byte_counters(
+    compose: Compose, backend: DualNetemBackend, cell_dir: str, seconds: float
+) -> None:
+    """Record how much each radio sends, once a second, until the cell is over."""
+    for side in SIDES:
+        interfaces = {
+            radio: name for (at, radio), name in backend.interfaces().items() if at == side
+        }
+        out = f"{cell_dir}/{INTERFACE_BYTES.format(side=side)}"
+        command = sampler_command(out, interfaces, seconds=seconds)
+        result = compose.compose_output("exec", "-d", "-T", side, *command)
+        if result.returncode != 0:
+            reason = " ".join((result.stderr or result.stdout).split())
+            raise ComposeError(f"could not start the byte counters on {side}: {reason}")
 
 
 def stop_bags(compose: Compose, clock: RealClock, timeout_s: float = BAG_STOP_TIMEOUT_S) -> None:
@@ -553,10 +694,44 @@ def why_not_done(ctx: CellContext, cell: CellSpec) -> str | None:
         and found.params == cell.params
         and found.variant == cell.variant
         and found.params_override == cell.params_override
+        and found.networks == cell.networks
+        and found.events == cell.events
         and found.t_warm_ns - found.t_start_ns == int(ctx.warmup_s * 1e9)
         and found.t_end_ns - found.t_warm_ns == int(ctx.duration_s * 1e9)
     )
     return None if same else "it was measured with different settings"
+
+
+def run_events(
+    clock: RealClock, backend: DualNetemBackend, cell: CellSpec, t_warm_ns: int, log: Path
+) -> None:
+    """Change the radios at the times the condition gives, and record when it happened.
+
+    The times in ``log`` are the ones to measure from: a change takes a moment to
+    reach both sides.
+    """
+    for event in cell.events or []:
+        due_ns = t_warm_ns + int(event.t_s * 1e9)
+        clock.sleep(max(0.0, (due_ns - clock.now_ns()) / 1e9))
+        t_begin_ns = clock.now_ns()
+        late_s = (t_begin_ns - due_ns) / 1e9
+        if late_s > MAX_EVENT_DELAY_S:
+            raise ImpairError(
+                f"{event.action} of {event.network} at {event.t_s:g} s came {late_s:.1f} s late"
+            )
+        params = {"blackout": BLACKOUT, "restore": cell.networks[event.network]}.get(
+            event.action, event.params
+        )
+        backend.change(event.network, params)
+        line = {
+            "t_s": event.t_s,
+            "network": event.network,
+            "action": event.action,
+            "t_begin_ns": t_begin_ns,
+            "t_done_ns": clock.now_ns(),
+        }
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(line) + "\n")
 
 
 def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
@@ -581,7 +756,12 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
     # network to a different interface name than in the previous cell. A new
     # backend per cell re-resolves each side's radio interface instead of
     # reusing a cached name that may now point at the ground network.
-    backend = ctx.backend_factory() if ctx.backend_factory is not None else ctx.backend
+    if cell.networks is not None:
+        if ctx.dual_backend_factory is None:
+            return False, "nothing can impair two radios here"
+        backend = ctx.dual_backend_factory()
+    else:
+        backend = ctx.backend_factory() if ctx.backend_factory is not None else ctx.backend
     collector = ctx.collector_factory()
     bags_started = False
     applied = False
@@ -615,19 +795,33 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
         wait_for_bags(ctx.compose, ctx.clock)
         bags_started = True
 
-        readback = backend.apply(cell.params)
+        # Also when only some of the four interfaces took it, clear() must run.
+        applied = cell.networks is not None
+        readback = backend.apply(cell.params if cell.networks is None else cell.networks)
         applied = True
         t_start_ns = ctx.clock.now_ns()
         t_warm_ns = t_start_ns + int(ctx.warmup_s * 1e9)
         t_end_ns = t_warm_ns + int(ctx.duration_s * 1e9)
+        if cell.networks is not None:
+            seconds = ctx.warmup_s + ctx.duration_s
+            start_byte_counters(ctx.compose, backend, run_dir_container, seconds)
 
         ctx.clock.sleep(ctx.warmup_s)
-        ctx.clock.sleep(ctx.duration_s)
-        grace_s = 2.0 + 2.0 * cell.params.delay_ms / 1000.0
+        if cell.events:
+            run_events(ctx.clock, backend, cell, t_warm_ns, run_dir_host / EVENTS_FILE)
+            ctx.clock.sleep(max(0.0, (t_end_ns - ctx.clock.now_ns()) / 1e9))
+        else:
+            ctx.clock.sleep(ctx.duration_s)
+        grace_s = 2.0 + 2.0 * cell.longest_delay_ms() / 1000.0
         ctx.clock.sleep(grace_s)
 
         stop_bags(ctx.compose, ctx.clock)
         bags_started = False
+        if cell.networks is not None:
+            for side in SIDES:
+                counters = run_dir_host / INTERFACE_BYTES.format(side=side)
+                if not counters.is_file() or not counters.stat().st_size:
+                    raise ComposeError(f"the byte counters on {side} recorded nothing")
         backend.clear()
         applied = False
         finished = True
@@ -668,6 +862,8 @@ def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
                 seed=ctx.seed,
                 variant=cell.variant,
                 params_override=cell.params_override,
+                networks=cell.networks,
+                events=cell.events,
             )
             (run_dir_host / "condition.json").write_text(
                 condition.model_dump_json(indent=2) + "\n", encoding="utf-8"
@@ -730,7 +926,8 @@ def default_git_sha(repo_root: Path) -> str:
 def default_image_id(run: Run, env: dict[str, str], compose: Compose | None = None) -> str:
     image = env.get("RL_IMAGE")
     if not image and compose is not None:
-        result = compose.compose_output("config", "--images")
+        # Of the rover alone: an overlay can add services with other images.
+        result = compose.compose_output("config", "--images", "rover")
         if result.returncode == 0:
             images = sorted({line.strip() for line in result.stdout.splitlines() if line.strip()})
             if images:
@@ -751,12 +948,13 @@ def main(
     collector_factory: Callable[[], HostStatsCollector] | None = None,
     git_sha: str | None = None,
     image_id: str | None = None,
+    compose_files: Sequence[Path | str] = (),
     **options: object,
 ) -> int:
     matrix_path = Path(str(options["matrix"]))
     matrix = load_matrix(matrix_path)
     out_root = Path(str(options["out"]))
-    compose = Compose(run=run, repo_root=repo_root, env=env)
+    compose = Compose(run=run, repo_root=repo_root, env=env, compose_files=compose_files)
     compose.env["RL_RERUN_MODE"] = matrix.rerun_mode
     quiet = QuietWait.from_env(compose.env)
     clock = clock or RealClock()
@@ -811,6 +1009,7 @@ def main(
         clock=clock,
         collector_factory=collector_factory,
         backend_factory=backend_factory,
+        dual_backend_factory=lambda: DualNetemBackend(compose.exec_in, compose.radio_interfaces),
         quiet=quiet,
     )
     resume = bool(options.get("resume", False))

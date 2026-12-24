@@ -341,7 +341,7 @@ def build(out_dir: Path) -> None:
             "delay_ms": 100,
             "jitter_ms": 0,
             "rate_kbit": 2000,
-            "limit_pkts": 17,
+            "limit_pkts": None,
         },
         "readback": {"rover": tc_readback, "base": tc_readback},
         "t_start_ns": T_START_NS,
