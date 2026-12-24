@@ -1,4 +1,4 @@
-"""Unit tests for the bypass and failsafe check (FR-1.22)."""
+"""Unit tests for the bypass and failsafe check."""
 
 from __future__ import annotations
 

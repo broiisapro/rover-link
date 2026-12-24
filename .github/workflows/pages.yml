@@ -1,10 +1,8 @@
 name: Pages
 
-# Manual deployment of the static demo page (ship plan item 3). The page is built
-# from the committed published results; enable GitHub Pages for the repository
-# before the first run. The tournament is not part of CI (decision K43): this
-# workflow never runs on push or pull request, and it is only usable once the
-# repository is public.
+# Manual deployment of the static demo page, built from the committed published
+# results. It never runs on push or pull request. Enable GitHub Pages for the
+# repository before the first run.
 
 on:
   workflow_dispatch:

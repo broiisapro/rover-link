@@ -128,7 +128,7 @@ class FakeRun:
             return _completed(
                 commands,
                 stdout=(
-                    '{"Name":"rl-agent-d-rover-1","CPUPerc":"12.50%",'
+                    '{"Name":"rover-link-rover-1","CPUPerc":"12.50%",'
                     '"MemUsage":"120.0MiB / 15.6GiB"}\n'
                 ),
             )
@@ -206,6 +206,13 @@ class ContextFactory:
             clock=self.clock,
             collector_factory=self.collector_factory,
         )
+
+
+def finish_cell(ctx: CellContext, cell: CellSpec) -> Path:
+    """Run a fake cell to the end and return its output folder."""
+    ok, reason = run_cell(ctx, cell)
+    assert ok, reason
+    return ctx.out_root / cell.relpath()
 
 
 def first_cell(matrix_path: Path, condition: str, profile: str, rep: int = 1) -> CellSpec:
@@ -441,9 +448,9 @@ def test_resume_skips_done_cells(tmp_path):
     matrix = load_matrix(QUICK)
     cells = expand_cells(matrix, reps=1)[:4]
     for cell in cells:
-        done_dir = factory.out_root / cell.relpath()
-        done_dir.mkdir(parents=True)
-        (done_dir / "done.marker").write_text("done\n", encoding="utf-8")
+        finish_cell(ctx, cell)
+    factory.backend.applied.clear()
+    factory.collectors.clear()
 
     done = run_cells(ctx, cells, resume=True)
     assert done == 4
@@ -481,9 +488,8 @@ def test_main_sweep_resume_prints_complete_line(tmp_path, capsys):
     factory = ContextFactory(tmp_path)
     matrix = load_matrix(QUICK)
     for cell in expand_cells(matrix, reps=1):
-        done_dir = factory.out_root / cell.relpath()
-        done_dir.mkdir(parents=True)
-        (done_dir / "done.marker").write_text("done\n", encoding="utf-8")
+        finish_cell(factory.context(), cell)
+    factory.backend.applied.clear()
 
     code = sweep.main(
         action="sweep",
@@ -502,6 +508,7 @@ def test_main_sweep_resume_prints_complete_line(tmp_path, capsys):
     )
     assert code == 0
     assert capsys.readouterr().out.splitlines()[-1] == "SWEEP COMPLETE: 12/12 cells"
+    assert factory.backend.applied == []
 
 
 def test_main_run_condition_selects_one_cell(tmp_path, capsys):
@@ -552,7 +559,7 @@ def test_host_stats_collector_parses_uptime_and_stats(tmp_path):
     assert collector.load_samples == [3.5]
     assert len(collector.docker_stats) == 1
     entry = collector.docker_stats[0]
-    assert entry["name"] == "rl-agent-d-rover-1"
+    assert entry["name"] == "rover-link-rover-1"
     assert entry["cpu_pct"] == pytest.approx(12.5)
     assert entry["mem_mib"] == pytest.approx(120.0)
 

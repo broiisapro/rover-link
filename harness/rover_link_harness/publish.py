@@ -1,4 +1,4 @@
-"""Publish analyzed sweep results and render the README results block (FR-1.24).
+"""Publish analyzed sweep results and render the README results block.
 
 Two module entry points, run with ``python -m rover_link_harness.publish``
 (the frozen CLI is not extended)::
@@ -188,7 +188,7 @@ def publish(
     allow_partial: bool = False,
     repo_root: Path | str | None = None,
 ) -> PublishResult:
-    """Copy an analyzed sweep into ``out`` after the FR-1.24 publication checks."""
+    """Copy an analyzed sweep into ``out`` after the publication checks."""
     source = Path(source)
     out = Path(out)
     root = Path(repo_root) if repo_root is not None else find_repo_root(source) or Path.cwd()

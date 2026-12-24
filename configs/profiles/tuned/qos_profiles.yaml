@@ -37,6 +37,17 @@ classes:
     zenoh_priority: data
     congestion_control: block
 
+  # Small pictures sent while the full stream cannot get through. Only the
+  # newest matters, and they go ahead of full video.
+  video_thumb:
+    reliability: best_effort
+    history: keep_last
+    depth: 1
+    durability: volatile
+    deadline_ms: null
+    zenoh_priority: data
+    congestion_control: drop
+
   video:
     reliability: best_effort
     history: keep_last
