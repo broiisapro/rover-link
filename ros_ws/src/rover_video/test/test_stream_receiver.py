@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from recorded import CODECS, load
-from rover_video.stream_receiver import PENDING_TIMEOUT_NS, StreamReceiver
+from rover_video.stream_receiver import PENDING_TIMEOUT_NS, StreamReceiver, newest_picture
 
 T_NS = 1_000_000_000 // 15
 START_NS = 1_700_000_000_000_000_000
@@ -34,7 +34,9 @@ class ConcealingDecoder:
             return
         self._ready.append(
             SimpleNamespace(
-                pts_index=pts_index, t_decoded_ns=START_NS, message_count=self.message_count
+                pts_index=pts_index,
+                t_decoded_ns=START_NS + pts_index,
+                message_count=self.message_count,
             )
         )
 
@@ -47,16 +49,17 @@ class ConcealingDecoder:
 
 
 class Harness:
-    def __init__(self) -> None:
+    def __init__(self, stream: str = "full", records: list[dict] | None = None) -> None:
         self.decoders: list[ConcealingDecoder] = []
-        self.records: list[dict] = []
+        self.records: list[dict] = [] if records is None else records
         self.requests: list = []
         self.receiver = StreamReceiver(
             make_decoder=self._make_decoder,
             write_record=self.records.append,
-            send_request=self.requests.append,
+            send_request=self.requests.append if stream == "full" else None,
             log_info=lambda _: None,
             log_warning=lambda _: None,
+            stream=stream,
         )
 
     def _make_decoder(self, codec: str) -> ConcealingDecoder:
@@ -169,6 +172,68 @@ def test_a_codec_change_rebuilds_the_decoder_and_starts_a_clean_count() -> None:
     assert harness.decoders[0].stopped
     assert [decoder.codec for decoder in harness.decoders] == ["h264", "h265"]
     assert harness.displayable() == {1: True, 2: False, 3: True}
+
+
+def _two_streams() -> tuple[Harness, Harness, list[dict]]:
+    records: list[dict] = []
+    return Harness("full", records), Harness("thumbnail", records), records
+
+
+def test_a_loss_on_one_stream_does_not_touch_the_other() -> None:
+    full, thumbnails, records = _two_streams()
+    frames = load("h264", 3)
+    full.receive(1, frames[0].data, "h264", True)
+    full.receive(3, frames[2].data, "h264", False)  # 2 was lost
+    # Thumbnail 1 would end the suppression if the state were shared, and its
+    # number would be dropped as an old copy.
+    thumbnails.receive(1, frames[0].data, "h264", True)
+    full.receive(5, frames[4].data, "h264", False)
+    thumbnails.receive(2, frames[3].data, "h264", True)
+    assert [(r["stream"], r["frame_seq"], r["displayable"]) for r in records] == [
+        ("full", 1, True),
+        ("full", 3, False),
+        ("thumbnail", 1, True),
+        ("full", 5, False),
+        ("thumbnail", 2, True),
+    ]
+    assert len(full.requests) == 3, "startup and one per gap"
+    assert thumbnails.requests == []
+
+
+def test_no_frame_is_counted_twice_across_streams() -> None:
+    full, thumbnails, records = _two_streams()
+    frames = load("h264", 1)
+    for seq in range(1, 6):
+        for harness in (full, thumbnails):
+            harness.receive(seq, frames[seq - 1].data, "h264", True)
+            harness.receive(seq, frames[seq - 1].data, "h264", True)
+    counted = [(record["stream"], record["frame_seq"]) for record in records]
+    assert len(counted) == len(set(counted)) == 10
+    end = START_NS + 6 * T_NS
+    # Only full frames are in the full stream's rate: five in five intervals.
+    assert full.receiver.stall_stats(end).fps_displayable == pytest.approx(15.0, rel=1e-3)
+
+
+def test_thumbnails_do_not_hide_a_stall_of_the_full_stream() -> None:
+    full, thumbnails, _ = _two_streams()
+    frame = load("h264", 1)[0].data
+    full.receive(1, frame, "h264", True)
+    for seq in range(2, 30):
+        thumbnails.receive(seq, frame, "h264", True)
+    stats = full.receiver.stall_stats(START_NS + 30 * T_NS)
+    assert stats.stall_active is True
+    assert stats.stall_pct_10s > 90.0
+
+
+def test_the_dashboard_picture_follows_the_live_stream() -> None:
+    full, thumbnails, _ = _two_streams()
+    assert newest_picture(full.receiver, thumbnails.receiver) is None
+    full.receiver.latest_picture = SimpleNamespace(t_decoded_ns=10)
+    assert newest_picture(full.receiver, thumbnails.receiver).t_decoded_ns == 10
+    thumbnails.receiver.latest_picture = SimpleNamespace(t_decoded_ns=20)
+    assert newest_picture(full.receiver, thumbnails.receiver).t_decoded_ns == 20
+    full.receiver.latest_picture = SimpleNamespace(t_decoded_ns=30)
+    assert newest_picture(full.receiver, thumbnails.receiver).t_decoded_ns == 30
 
 
 def test_an_encoder_restart_is_a_new_stream_not_a_run_of_old_copies() -> None:

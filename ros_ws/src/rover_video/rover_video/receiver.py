@@ -32,6 +32,7 @@ class FrameRecord:
     decode_ok: bool
     displayable: bool
     keyframe: bool
+    stream: str = "full"
 
     def to_json(self) -> dict:
         return {
@@ -41,6 +42,7 @@ class FrameRecord:
             "decode_ok": self.decode_ok,
             "displayable": self.displayable,
             "keyframe": self.keyframe,
+            "stream": self.stream,
         }
 
 
@@ -185,7 +187,8 @@ class ReceiverCore:
     (``metrics.stall_stats`` windows by ``t_recv_ns``).
     """
 
-    def __init__(self, fps: float = 15.0, window_s: float = 10.0) -> None:
+    def __init__(self, fps: float = 15.0, window_s: float = 10.0, stream: str = "full") -> None:
+        self._stream = stream
         self._displayable = DisplayableTracker()
         self._stall = StallTracker(fps=fps, window_s=window_s)
 
@@ -206,6 +209,7 @@ class ReceiverCore:
             decode_ok=bool(decode_ok),
             displayable=bool(displayable),
             keyframe=bool(keyframe),
+            stream=self._stream,
         )
 
     def restart(self) -> None:
