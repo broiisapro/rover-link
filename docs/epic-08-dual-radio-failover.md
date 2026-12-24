@@ -115,6 +115,6 @@ The sweep cuts `radio24` for 5 s, once on clean radios and once with normal loss
 
 All of this waits for a quiet machine; runs on shared or busy ones only show that it works.
 
-- The four numbers behind gates F1 to F4.
+- The numbers behind gates F1 to F4.
 - Driving delay in the moment of the switch.
 - Outages that follow each other closely, on a stack. So far only tests with a simulated clock cover them.
