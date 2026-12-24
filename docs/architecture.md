@@ -6,11 +6,13 @@ Rover Link is a ROS 2 Jazzy communications layer for a planetary-style rover on 
 
 ## Topology
 
+This is the setup with one radio. [Two radios](#two-radios) says what differs there.
+
 - `rover` is attached only to `radio` (`internal: true`). `base` is attached to `radio` and `ground` (a normal bridge that can reach the host via `host.docker.internal`, used only for the Rerun viewer stream).
 - Each container runs one Zenoh router (`rmw_zenohd`). ROS nodes run in Zenoh `client` mode connected only to `tcp/127.0.0.1:7447`. Multicast and gossip scouting are disabled. The base router connects to the rover router by compose DNS name (`rover`), so the router-to-router link is the only path across the radio.
 - On both tuned profiles the start script starts a router again when it has lost track of the other side, which it recognises by a flood of routing errors in the router's log. The new router has a new ID. `zenoh_events.jsonl` has a `router_restarted` line for it. `baseline` stands for the stock settings and gets no such help.
 - After an outage, what travels over UDP flows again at once. TCP waits for its next retry, and it doubles the pause between retries while the link is down. So reliable topics can stay silent for about as long again as the outage lasted. This concerns science samples, a resume, and lifting an e-stop.
-- **Known limit: a link that returns about a minute after it was lost.** Each router ends a session 60 s after it last heard the other side. When the link returned just as the first one did so, the rover's router stopped forwarding in 4 of 41 outages on GitHub's machines, and nothing arrived on either side. One recovered by itself after about a minute, two had not after more than three minutes. The cause is not known. In a separate measurement with outages of 95 s, one of four links returned with only part of its traffic. The failsafe holds the rover in the meantime.
+- **Known limit: a link that returns about a minute after it was lost.** Each router ends a session 60 s after it last heard the other side. When the link returned just as the first one did so, the rover's router stopped forwarding in 4 of 41 outages on GitHub's machines, and nothing arrived on either side. One recovered by itself after about a minute, two had not after more than three minutes. The cause is not known. In another test there, on the two-radio profile, one of four outages of 95 s ended with only part of the traffic back. The failsafe holds the rover in the meantime.
 - The host harness controls containers only through `docker compose` and `docker compose exec`. No control traffic crosses the radio.
 - Both containers have `NET_ADMIN` so the harness can apply `tc netem` to each container's radio interface (found with `ip -o route get <peer-ip>`, never assumed to be `eth0`).
 - Config files are bind-mounted read-only from `configs/`; run outputs are bind-mounted read-write from `runs/`.
@@ -54,9 +56,9 @@ flowchart LR
 `rover-link up --profile tuned-dual`, which adds `docker/compose.dual.yaml` by itself. radio900 stands for a slow long-range control radio, radio24 for a fast video radio.
 
 - Zenoh picks the link by reliability and then by priority, so the priority of a class decides its radio. Each radio has a TCP and a UDP link; all four belong to one session.
-- Each side has one name per radio (`rover-radio900`, `base-radio24` and so on). The interface that holds that address is the radio.
+- The network `radio` is replaced by `radio900` and `radio24`. Each side has one name per radio (`rover-radio900`, `base-radio24` and so on), and the interface that holds that address is the radio. The base router connects to those names, not to `rover`.
 - When radio24 dies, control goes on over radio900 without a gap. The governor switches video to small pictures, which travel over radio900.
-- When radio900 dies, control moves to radio24 only after 50 to 65 s. The rover stands still until then.
+- When radio900 dies, control moves to radio24 only after 50 to 65 s (seen in stack tests on GitHub's machines, not a benchmark). The rover stands still until then.
 
 ### Rover with Nav2
 
@@ -74,7 +76,7 @@ flowchart LR
   RR ===|radio| BR
 ```
 
-`make image-nav`, then `rover-link up --compose docker/compose.nav.yaml`. The overlay changes the rover's image and starts `rover_autonomy/launch/autonomy.launch.py` next to the rover's own nodes (`RL_EXTRA_LAUNCH`). If that launch file is missing or ends, the rover can still be driven by hand. `docs/epic-11-autonomy-handoff.md` says who drives when.
+`make image-nav`, then `rover-link up --compose docker/compose.nav.yaml`. The overlay changes the rover's image and starts `rover_autonomy/launch/autonomy.launch.py` next to the rover's own nodes (`RL_EXTRA_LAUNCH`). If that launch file is missing, the rover can be driven by hand as without the overlay. If it ends while the rover is running, that holds only when the last mode was `TELEOP`. In any other mode the rover stands still and takes no driving commands, and a resume has no effect, because the node that would act on it is gone. Restart the stack then. `docs/epic-11-autonomy-handoff.md` says who drives when.
 
 ### Link conditions from a schedule
 
@@ -93,7 +95,7 @@ flowchart LR
   RQ ===|radio| BQ
 ```
 
-`docker/compose.trace.yaml` starts one player beside each side, in that side's network. Both wait for the same start time and change the link ten times a second. The nodes cannot read the schedule: it is mounted only into the players, and `configs/scenarios` is covered by an empty folder.
+`docker/compose.trace.yaml` starts one player beside each side, in that side's network. It needs `RL_SCHEDULE_DIR`, the folder with `schedule.jsonl`, outside `runs/` and `configs/`; without it Compose refuses every command, also `down`. Both players wait for the same start time. They change the link at the times in the schedule: ten times a second for the drive scenarios, once a second for the recorded 4G traces. The nodes cannot read the schedule: it is mounted only into the players, and `configs/scenarios` is covered by an empty folder.
 
 ### Dashboard in a browser
 
@@ -124,10 +126,10 @@ docker compose --project-directory . -f docker/compose.yaml exec rover ros2 para
 
 | Class | Topics | Tuned ROS QoS | Zenoh priority | Congestion control | Link (tuned) |
 |---|---|---|---|---|---|
-| estop | `/rl/estop/cmd` | reliable, keep_last 1, transient_local | real_time | block | TCP (`rel=1`) |
+| estop | `/rl/estop/cmd` | reliable, keep_last 1, transient_local (`/rl/autonomy/resume`: volatile) | real_time | block | TCP (`rel=1`) |
 | estop | `/rl/estop/heartbeat` | best_effort, keep_last 1 | real_time | block | UDP (`rel=0`) |
 | teleop | `/rl/teleop/cmd` | best_effort, keep_last 1 | interactive_high | drop | UDP |
-| telemetry | `/rl/rover/state` | best_effort, keep_last 1 | data_high | drop | UDP |
+| telemetry | `/rl/rover/state`, `/rl/autonomy/mode`, `/rl/autonomy/breadcrumbs` | best_effort, keep_last 1 | data_high | drop | UDP |
 | science | `/rl/science/sample` | reliable, keep_last 10 | data | block | TCP |
 | video_thumb | `/rl/video/thumb_stream` | best_effort, keep_last 1 | data | drop | UDP |
 | video | `/rl/video/frames`, `/rl/video/shard` | best_effort, keep_last 2 | data_low | drop | UDP |
@@ -234,7 +236,14 @@ The ROS repository keeps only the newest version of a package. When it moves pas
 uv run rover-link up --profile tuned --compose docker/compose.foxglove.yaml
 ```
 
-In Lichtblick, open a Foxglove WebSocket connection to `ws://localhost:8765` and import `dashboards/lichtblick-layout.json`. Its panels follow the Rerun dashboard, with two differences: message rates are listed per topic instead of plotted per class, and breadcrumbs and the drive goal are not drawn.
+In Lichtblick, open a Foxglove WebSocket connection to `ws://localhost:8765` and import `dashboards/lichtblick-layout.json`. Its panels follow the Rerun dashboard, with these differences:
+
+- Message rates are listed per topic instead of plotted per class.
+- Breadcrumbs and the drive goal are not drawn.
+- The received rate is everything the base receives, not only video.
+- With error correction on, the encoder's target stays empty, because the panel reads it from `/rl/video/frames`.
+
+About the bridge:
 
 - It is an overlay, because two stacks cannot share the port and the bridge would add load to measurements. `RL_FOXGLOVE_PORT` picks another port.
 - The port is open on this computer only (`127.0.0.1`).
