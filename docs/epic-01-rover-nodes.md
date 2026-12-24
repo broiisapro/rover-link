@@ -90,6 +90,11 @@ outage stays behind the plan by the distance it missed.
   the simulator refuses to act on a command older than 300 ms, logging each
   discard. A command exactly at 300 ms is still accepted; the tests pin that
   boundary independently of the module constant.
+- **Commands expire.** An accepted command drives the rover for 500 ms after it
+  was sent (`cmd_timeout_ms`, 0 for no limit); then the rover stands still until
+  the next one. Heartbeats can arrive while commands don't, and until this rule
+  the rover then kept following its last command. It is not a failsafe: nothing
+  is logged as one and nothing has to be re-armed.
 - **The failsafe engages on startup silence.** Silence is measured from
   `start_ns` until the first heartbeat, so a rover whose heartbeat path is dead
   from the start reports `LINK_LOSS` and never acts on teleop commands. A stack
@@ -100,6 +105,14 @@ outage stays behind the plan by the distance it missed.
   state and heartbeats never clear it; leaving it returns to `ARMED` and the
   next tick re-evaluates the link, so a clear during a blackout is immediately
   followed by `failsafe_engaged`.
+- **The operator's stop travels twice.** The e-stop command is reliable, so on
+  a lossy link it can wait behind retransmissions for many seconds, while
+  heartbeats keep arriving and keep the failsafe quiet. Every heartbeat
+  therefore carries the operator's state too, and the rover stops on whichever
+  arrives first. A heartbeat never lifts a stop; that takes the command. Because
+  the two paths overtake each other, `EstopGate` orders messages by the base's
+  send stamp: a heartbeat sent before the last clear can't engage the stop
+  again, and a "not engaged" repeat sent before the stop can't undo it.
 - **Initial latched e-stop.** `heartbeat_node` publishes one `EStop` with
   `reason: initial_state` at startup. Readiness requires one message per
   subscribed topic on a fresh stack, and the command is transient-local, so a
