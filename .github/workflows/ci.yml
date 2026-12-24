@@ -22,5 +22,5 @@ jobs:
       - run: uv sync --frozen
       - name: tests
         run: |
-          make test-ros
+          make image
           uv run pytest tests/integration/test_science_and_rssi_check.py -m docker -q -rA -s

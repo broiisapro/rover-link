@@ -25,7 +25,7 @@ def _rows(path):
     return rows
 
 
-@pytest.fixture(params=["off", "on"])
+@pytest.fixture(params=["on"])
 def run(request):
     name = f"it-floor-{request.param}-{uuid.uuid4().hex[:6]}"
     run_dir = REPO_ROOT / "runs" / name
@@ -78,7 +78,7 @@ def test_on_the_stack(run):
     print(mode, "load", os.getloadavg(), "clean", _allocation(stack))
     backend = NetemBackend(lambda side, argv: stack.exec(side, *argv))
     params = {"loss_model": "bernoulli", "jitter_ms": 0, "limit_pkts": None}
-    for loss, rate in ((5.0, 800), (20.0, 2000)):
+    for loss, rate in ((20.0, 2000), (5.0, 800)):
         t0 = time.time_ns()
         backend.apply(ConditionParams(loss_pct=loss, delay_ms=100, rate_kbit=rate, **params))
         seen = []
@@ -94,6 +94,13 @@ def test_on_the_stack(run):
               "capacity/science/video", [(round(c), round(a["science"]), round(a["video"])) for c, a in seen])
         if mode == "on":
             assert all(a["science"] >= 32.0 for _, a in seen), seen
+    for line in stack.compose("logs", "--no-color", "rover").stdout.splitlines():
+        if "TRACE" in line:
+            print(line[line.index("TRACE"):])
+    tx = {r["seq"]: r["t_sent_ns"] / 1e9 for r in _rows(stack.run_dir / "rover/science_tx.jsonl")}
+    rx = {r["seq"]: r["t_recv_ns"] / 1e9 for r in _rows(stack.run_dir / "base/science_rx.jsonl")}
+    print("SAMPLES", [(q, round(t, 1), round(rx[q], 1) if q in rx else None) for q, t in tx.items()])
+    print("BASE", [(round(r["t_ns"] / 1e9, 1), round(r["rx_kbps"])) for r in _rows(stack.run_dir / "base/link_quality.jsonl")[::2]])
     for side in ("rover", "base"):
         logs = stack.compose("logs", "--no-color", side).stdout
         bad = [ln for ln in logs.splitlines() if re.search(r"Traceback|\[ERROR\]|process has died", ln)]

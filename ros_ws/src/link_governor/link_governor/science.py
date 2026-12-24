@@ -121,6 +121,15 @@ class ScienceFloor:
         recent = now_s - self._last_sent_s <= max(IDLE_MIN_S, 2.0 * period_s + 1.0)
         draining = delivered is not None and delivered > DRAINING_KBPS
         self._waiting = recent or (self._waiting and draining)
+        print(
+            "TRACE", round(now_s, 1), "rate", round(rate_kbps),
+            "sent5", round(sum(kbit for _, kbit in self._sent) / LINK_WINDOW_S),
+            "total", None if self._arrivals is None else round(self._arrivals[1]),
+            "age", None if self._arrivals is None else round(now_s - self._arrivals[0], 1),
+            "video", round(video_rx_kbps), "repage", round(report_age_s, 1),
+            "delivered", None if delivered is None else round(delivered),
+            "queue", round(self._queue_kbit), "drain", self._draining,
+            "floor", round(self.floor_kbps), "wait", self._waiting, flush=True)
         return ScienceHold(self._waiting, None if delivered is None else self.floor_kbps)
 
     def _delivered_kbps(
