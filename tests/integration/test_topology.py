@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from rover_link_harness.compose import Compose
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_BASE = [
@@ -263,6 +264,45 @@ def profile_stack(request) -> ProfileStack:
 
 
 @pytest.mark.docker
+@pytest.mark.parametrize("profile", ["baseline", "tuned"])
+def test_base_can_start_before_the_rover(profile):
+    """Compose starts both at once, so either can be first by a moment.
+
+    A tuned base router that connects TCP and UDP side by side exits when it
+    looks up ``rover`` before that name exists. It has to connect TCP first.
+    """
+    run_name = f"it-order-{uuid.uuid4().hex[:8]}"
+    run_dir = REPO_ROOT / "runs" / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.update(
+        COMPOSE_PROJECT_NAME=f"rl-it-order-{random.randrange(0, 1 << 32):08x}",
+        RL_PROFILE=profile,
+        RL_RUN_DIR=f"/runs/{run_name}",
+        RL_RERUN_MODE="off",
+    )
+    stack = ProfileStack(profile=profile, env=env, run_dir=run_dir)
+    try:
+        for side in ("base", "rover"):
+            up = stack.compose("up", "-d", "--no-deps", side, timeout=300.0)
+            assert up.returncode == 0, up.stderr
+            time.sleep(3.0)
+        try:
+            stack.wait_for_ready()
+        except AssertionError as error:
+            logs = stack.compose("logs", "--no-color", "--tail", "20", "base").stdout
+            raise AssertionError(f"{error}\nbase container:\n{logs}") from error
+        opened = [
+            "udp" if "src: udp/" in line else "tcp"
+            for line in _router_log(stack, "base").splitlines()
+            if "New transport link opened" in line
+        ]
+        assert opened == (["tcp", "udp"] if profile == "tuned" else ["tcp"])
+    finally:
+        stack.compose("down", "-v", "--remove-orphans", timeout=300.0)
+
+
+@pytest.mark.docker
 def test_rover_topics_visible_from_base(profile_stack):
     deadline = time.monotonic() + 15.0
     listed: set[str] = set()
@@ -329,6 +369,26 @@ def test_only_router_link_crosses_radio(profile_stack):
         assert udp_router, f"tuned profile has no best-effort UDP socket:\n{udp.stdout}"
     else:
         assert not udp_router, f"baseline profile must stay TCP-only:\n{udp.stdout}"
+
+
+@pytest.mark.docker
+def test_ready_waits_for_the_udp_link(profile_stack):
+    """Every topic arrives over TCP alone, so readiness has to look at the link.
+
+    Pointing the check at a folder without a router log is the same to it as a
+    router that has not brought the link up yet.
+    """
+    no_log = ("-e", "RL_RUN_DIR=/runs/no-such-run")
+    for side in ("rover", "base"):
+        result = profile_stack.compose(
+            "exec", "-T", *no_log, side, "/opt/rl/ready.sh", "--timeout", "15"
+        )
+        if profile_stack.profile == "tuned":
+            assert result.returncode == 1, result.stdout
+            assert "NOT READY: missing: UDP router link (0/1)" in result.stdout, result.stdout
+        else:
+            # Baseline is TCP only, so there is nothing more to wait for.
+            assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
 
 
 @pytest.mark.docker
@@ -406,3 +466,94 @@ def _wait_for_ready(stack) -> None:
             time.sleep(1.0)
         else:
             raise AssertionError(f"{side} is not ready:\n{result.stdout}\n{result.stderr}")
+
+
+# A router that lost track of the other side is restarted, and all comes back.
+# Zenoh gets into that state only once in many outages, so these tests write the
+# router's error lines into its log instead of waiting for it.
+LOST_TRACK = "ERROR rx-1 ThreadId(08) zenoh::net::protocol::network: Cannot find link 0"
+RECEIVED_LOGS = (
+    "rover/teleop_rx.jsonl",
+    "rover/heartbeat_rx.jsonl",
+    "base/telemetry_rx.jsonl",
+    "base/video_rx.jsonl",
+)
+
+
+@pytest.fixture(scope="module")
+def recovery_stack():
+    run_name = f"it-recovery-{uuid.uuid4().hex[:8]}"
+    (REPO_ROOT / "runs" / run_name).mkdir(parents=True)
+    env = dict(os.environ)
+    env.update(
+        COMPOSE_PROJECT_NAME=f"rl-it-recovery-{random.randrange(0, 1 << 32):08x}",
+        RL_RUN_DIR=f"/runs/{run_name}",
+        RL_RERUN_MODE="off",
+    )
+    stack = Compose(repo_root=REPO_ROOT, env=env)
+    try:
+        stack.up(profile="tuned", run_dir=env["RL_RUN_DIR"])
+        yield stack
+    finally:
+        stack.down()
+
+
+def _shell(stack: Compose, side: str, script: str) -> str:
+    result = stack.exec_in(side, ["bash", "-c", script])
+    assert result.returncode == 0, f"{side}: {script}: {result.stdout}{result.stderr}"
+    return result.stdout
+
+
+def _router_pid(stack: Compose, side: str) -> str:
+    return _shell(stack, side, "grep -lx rmw_zenohd /proc/[0-9]*/comm || true").strip()
+
+
+def _write_errors(stack: Compose, side: str, count: int) -> None:
+    log = f"{stack.env['RL_RUN_DIR']}/{side}/zenohd.log"
+    _shell(stack, side, f"for _ in $(seq {count}); do echo '{LOST_TRACK}' >> {log}; done")
+
+
+def _restarts(stack: Compose, side: str) -> int:
+    path = f"{stack.env['RL_RUN_DIR']}/{side}/zenoh_events.jsonl"
+    lines = _shell(stack, side, f"cat {path}").splitlines()
+    return sum(json.loads(line)["event"] == "router_restarted" for line in lines)
+
+
+def _sizes(stack: Compose) -> dict[str, int]:
+    files = [f"{stack.env['RL_RUN_DIR']}/{name}" for name in RECEIVED_LOGS]
+    output = _shell(stack, "base", f"stat -c '%n %s' {' '.join(files)}")
+    return {name: int(size) for name, size in (line.split() for line in output.splitlines())}
+
+
+@pytest.mark.docker
+def test_a_short_burst_does_not_restart_the_router(recovery_stack):
+    stack = recovery_stack
+    before = _router_pid(stack, "rover")
+    _write_errors(stack, "rover", 15)
+    time.sleep(3)
+    assert before
+    assert _router_pid(stack, "rover") == before
+    assert _restarts(stack, "rover") == 0
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize("side", ["rover", "base"])
+def test_a_router_that_lost_track_is_restarted_and_everything_flows(recovery_stack, side):
+    stack = recovery_stack
+    before = _router_pid(stack, side)
+    _write_errors(stack, side, 60)
+    deadline = time.monotonic() + 15
+    while _router_pid(stack, side) in ("", before):
+        assert time.monotonic() < deadline, "the router was not restarted"
+        time.sleep(0.5)
+    assert _restarts(stack, side) == 1
+
+    for ready_side in ("rover", "base"):
+        ready = stack.exec_in(ready_side, ["/opt/rl/ready.sh", "--timeout", "30"])
+        assert ready.returncode == 0, f"{ready_side}: {ready.stdout}{ready.stderr}"
+    # The readiness check subscribes anew. The nodes that were running all along
+    # have to get their messages again as well.
+    start = _sizes(stack)
+    time.sleep(5)
+    end = _sizes(stack)
+    assert [name for name in start if end[name] <= start[name]] == []

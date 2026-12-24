@@ -25,7 +25,9 @@ SCRIPT = ROOT / "scripts" / "quiet-session.sh"
 
 UPTIME = r"""
 { read -r load; IFS= read -r -d '' rest; } < "$FAKE/loads"
-[ -z "$rest" ] || printf '%s' "$rest" > "$FAKE/loads"
+# Whole or not at all: the watcher is killed at any moment, also in the middle of this.
+new="$FAKE/loads.$$"
+[ -z "$rest" ] || { printf '%s' "$rest" > "$new" && mv -f "$new" "$FAKE/loads"; }
 if [ -e "$FAKE/linux" ]; then
   echo " 10:00:00 up 1 day,  2 users,  load average: $load, 9.00, 9.00"
 else

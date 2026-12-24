@@ -1,8 +1,10 @@
 """The governor with ``science_floor`` on: what the science reserve means.
 
 The link model is deterministic. Reliable samples wait in a queue that drains at
-the rate the link gives them. As on the real base, the link report averages over
-5 s and the receiver report over 2 s. It checks the governor's rules, not a real link.
+the rate the link gives them. The router takes only a few; the rest wait in the
+science node, and the governor's own copy of a sample waits with them. As on the
+real base, the link report averages over 5 s and the receiver report over 2 s. It
+checks the governor's rules, not a real link.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ RESERVE_KBPS = 275.0
 CONTROL_KBPS = 70.0
 FLOOR = GovernorSettings(science_floor=True)
 STEP_S = 0.1
+ROUTER_SAMPLES = 4
 
 
 def _fixed(capacity_kbps: float) -> CapacityConfig:
@@ -50,6 +53,7 @@ class Link:
         self.tokens_kbit = SAMPLE_KBIT
         self.next_sample_s = 0.0
         self.queue_kbit = 0.0
+        self.blocked: list[float] = []  # send times
         self.arrived: list[tuple[float, float]] = []
         self.samples = 0
         self.video: list[float] = []
@@ -63,6 +67,7 @@ class Link:
         science: bool = True,
         frame_loss: float = 0.0,
         base_heard: bool = True,
+        thumbnails_kbps: float = 0.0,
     ) -> list:
         decisions = []
         for _ in range(seconds):
@@ -70,12 +75,15 @@ class Link:
                 self._step(reliable_kbps, science)
             self.video.append(video_kbps)
             total = self._rx_kbps() + sum(self.video[-5:]) / len(self.video[-5:]) + 14.0
+            total += thumbnails_kbps
             video_rx = sum(self.video[-2:]) / len(self.video[-2:])
             if base_heard and self.core.science is not None:
                 self.core.science.note_arrivals(total, self.now_s)
             decision = self.core.update(
                 SimpleNamespace(
-                    video_rx_kbps=video_rx, total_rx_kbps=video_rx, frame_loss_pct=frame_loss
+                    video_rx_kbps=video_rx,
+                    total_rx_kbps=video_rx + thumbnails_kbps,
+                    frame_loss_pct=frame_loss,
                 ),
                 SimpleNamespace(rtt_p50_ms=100.0, rx_kbps=12.0),
                 self.now_s,
@@ -90,13 +98,19 @@ class Link:
         if science and self.now_s >= self.next_sample_s and self.tokens_kbit >= SAMPLE_KBIT - 1e-6:
             self.tokens_kbit = 0.0
             self.next_sample_s = self.now_s + 1.0
-            self.queue_kbit += SAMPLE_KBIT
+            self.blocked.append(self.now_s)
             self.samples += 1
+        while self.blocked and self.queue_kbit <= (ROUTER_SAMPLES - 1) * SAMPLE_KBIT:
+            sent_s = self.blocked.pop(0)
+            self.queue_kbit += SAMPLE_KBIT
             if self.core.science is not None:
-                self.core.science.note_sample(SAMPLE_BYTES, self.now_s)
+                self.core.science.note_sample(SAMPLE_BYTES, sent_s, self.now_s)
         sent = min(self.queue_kbit, reliable_kbps * STEP_S)
         self.queue_kbit -= sent
         self.arrived.append((self.now_s, sent))
+
+    def waiting_kbit(self) -> float:
+        return self.queue_kbit + len(self.blocked) * SAMPLE_KBIT
 
     def _rx_kbps(self) -> float:
         return sum(kbit for t, kbit in self.arrived if t > self.now_s - 5.0) / 5.0
@@ -159,11 +173,39 @@ def test_floor_shrinks_to_what_the_link_delivers():
     rates, waits_s = [], []
     for _ in range(240):
         rates.append(_science(link.run(1, reliable_kbps=100.0)[0]))
-        waits_s.append(link.queue_kbit / 100.0)
+        waits_s.append(link.waiting_kbit() / 100.0)
     assert 0.6 * 100.0 < sum(rates[60:]) / len(rates[60:]) < 1.4 * 100.0
     # Samples wait, but they do not pile up: at the full reserve the wait would
     # grow by more than 1.5 s every second and pass six minutes here.
     assert max(waits_s) < 25.0
+
+
+@pytest.mark.parametrize("slow_kbps", [40.0, 55.0, 150.0])
+def test_a_queue_built_on_a_slow_link_is_gone_soon_after_it(slow_kbps):
+    """Seen on a stack: 22 s of samples stayed queued for as long as it ran.
+
+    The link got better, but only just fast enough for what science sends.
+    """
+    link = Link(_core())
+    link.run(20)
+    waits_s = []
+    for _ in range(120):
+        link.run(1, reliable_kbps=slow_kbps)
+        waits_s.append(link.waiting_kbit() / slow_kbps)
+    assert max(waits_s) < 45.0
+    link.run(60, reliable_kbps=265.0)
+    assert link.waiting_kbit() < 3 * SAMPLE_KBIT
+
+
+def test_small_pictures_are_not_taken_for_science():
+    """The base counts them too; as science they would hide that samples queue up."""
+    runs = []
+    for thumbnails_kbps in (0.0, 60.0):
+        link = Link(_core())
+        link.run(20, thumbnails_kbps=thumbnails_kbps)
+        slow = link.run(60, reliable_kbps=200.0, thumbnails_kbps=thumbnails_kbps)
+        runs.append([_science(decision) for decision in slow])
+    assert runs[1] == pytest.approx(runs[0])
 
 
 def test_floor_returns_to_the_reserve_when_the_link_recovers():
@@ -202,7 +244,7 @@ def test_a_step_in_the_video_rate_is_not_read_as_lost_science():
     video = [200.0] * 20 + [2000.0] * 20 + [200.0] * 20
     for second in range(len(video)):
         now = float(second)
-        floor.note_sample(SAMPLE_BYTES, now)
+        floor.note_sample(SAMPLE_BYTES, now, now)
         # The link report's window is 5 s, the receiver report's 2 s.
         five = [video[max(0, second - back)] for back in range(5)]
         two = [video[max(0, second - back)] for back in range(2)]
@@ -215,7 +257,7 @@ def test_a_step_in_the_video_rate_is_not_read_as_lost_science():
 @pytest.mark.parametrize("bad", [math.nan, math.inf, -1.0])
 def test_unusable_readings_are_no_measurement(bad):
     floor = ScienceFloor(RESERVE_KBPS)
-    floor.note_sample(SAMPLE_BYTES, 0.0)
+    floor.note_sample(SAMPLE_BYTES, 0.0, 0.0)
     floor.note_arrivals(bad, 0.0)
     assert floor.update(100.0, 0.0, rate_kbps=RESERVE_KBPS).floor_kbps is None
 

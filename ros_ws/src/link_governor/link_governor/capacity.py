@@ -65,6 +65,8 @@ from typing import TYPE_CHECKING
 import yaml
 from rover_link_common.paths import config_dir
 
+from link_governor.congestion import report_loss_pct
+
 if TYPE_CHECKING:
     from link_governor.congestion import LossSignals
 
@@ -283,6 +285,14 @@ class CapacityEstimator:
             return 0.0
         return max(value for _, value in self._delivered)
 
+    def pause(self, now_s: float) -> None:
+        """Keep the estimate over a time without usable measurements.
+
+        Without this, the next update would grow or shrink the estimate for the
+        whole pause at once.
+        """
+        self._last_update_s = float(now_s)
+
     def update(
         self,
         report,
@@ -321,9 +331,9 @@ class CapacityEstimator:
 
         rtt_ms = float(link.rtt_p50_ms)
         rtt_min = self._record_rtt(rtt_ms, now)
-        loss_pct = float(report.frame_loss_pct)
         if signals is None:
-            loss_signal = not math.isnan(loss_pct) and loss_pct > self.loss_threshold_pct
+            # Not a number is not above the threshold either.
+            loss_signal = report_loss_pct(report) > self.loss_threshold_pct
         else:
             loss_signal = signals.loss_rising
         rtt_signal = (

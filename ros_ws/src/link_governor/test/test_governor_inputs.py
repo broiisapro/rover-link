@@ -55,6 +55,7 @@ def test_the_search_covers_every_module():
         "abr.py",
         "capacity.py",
         "congestion.py",
+        "failover.py",
         "governor.py",
         "governor_node.py",
         "settings.py",

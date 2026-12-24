@@ -117,11 +117,16 @@ def _number(value: float) -> str:
     return f"{value:g}"
 
 
+def _percent(fraction: float) -> str:
+    """A probability as tc wants it: a bare number would be read as a percentage."""
+    return f"{_number(fraction * 100)}%"
+
+
 def build_netem_args(params: ConditionParams) -> list[str]:
     """Render the arguments after ``netem`` for ``tc qdisc``.
 
     The order is fixed: ``delay <d>ms [<j>ms distribution normal]
-    loss <p>% | loss gemodel <p> <r> <1-h> <1-k> [rate <r>kbit] [limit <n>]``.
+    loss <p>% | loss gemodel <p>% <r>% <1-h>% <1-k>% [rate <r>kbit] [limit <n>]``.
     The rate is only here when the condition asks for a limit in packets.
     """
     args = ["delay", f"{params.delay_ms}ms"]
@@ -134,10 +139,10 @@ def build_netem_args(params: ConditionParams) -> list[str]:
         args += [
             "loss",
             "gemodel",
-            _number(ge.p),
-            _number(ge.r),
-            _number(1 - ge.h),
-            _number(1 - ge.k),
+            _percent(ge.p),
+            _percent(ge.r),
+            _percent(1 - ge.h),
+            _percent(1 - ge.k),
         ]
     else:
         args += ["loss", f"{_number(params.loss_pct)}%"]
@@ -284,6 +289,17 @@ def _one_line(text: str) -> str:
     return " ".join(text.split())
 
 
+def delete_root_qdisc(exec_in: ContainerExec, side: str, interface: str) -> None:
+    """Remove the root qdisc when one exists; a bare interface is fine."""
+    result = exec_in(side, ["tc", "qdisc", "del", "dev", interface, "root"])
+    if result.returncode == 0:
+        return
+    reason = (result.stderr or result.stdout).lower()
+    if any(marker in reason for marker in _NO_QDISC_MARKERS):
+        return
+    raise ImpairError(f"{side}: tc qdisc del failed: {_one_line(result.stderr or result.stdout)}")
+
+
 class NetemBackend:
     """``ImpairBackend`` that applies ``tc netem`` inside both containers.
 
@@ -346,25 +362,13 @@ class NetemBackend:
             self._exec_in(side, ["tc", "qdisc", "del", "dev", interface, "root"])
         return ProbeResult(available=True, detail="qdisc netem accepted on both sides")
 
-    def _delete_root_qdisc(self, side: str, interface: str) -> None:
-        """Remove the root qdisc when one exists; a bare interface is fine."""
-        result = self._exec_in(side, ["tc", "qdisc", "del", "dev", interface, "root"])
-        if result.returncode == 0:
-            return
-        reason = (result.stderr or result.stdout).lower()
-        if any(marker in reason for marker in _NO_QDISC_MARKERS):
-            return
-        raise ImpairError(
-            f"{side}: tc qdisc del failed: {_one_line(result.stderr or result.stdout)}"
-        )
-
     def apply(self, cond: ConditionParams) -> Readback:
         """Apply the condition to both radio egress paths and verify readback."""
         interfaces = {side: self.interface(side) for side in self._sides}
         for side in self._sides:
             # replace/change keep clauses the new specification omits, so the
             # qdisc is rebuilt from scratch for every condition.
-            self._delete_root_qdisc(side, interfaces[side])
+            delete_root_qdisc(self._exec_in, side, interfaces[side])
             for command in qdisc_commands(interfaces[side], cond):
                 self._run(side, command)
         return self.verify(cond)
@@ -390,4 +394,4 @@ class NetemBackend:
     def clear(self) -> None:
         """Remove the root qdisc on both sides; a missing qdisc is fine."""
         for side in self._sides:
-            self._delete_root_qdisc(side, self.interface(side))
+            delete_root_qdisc(self._exec_in, side, self.interface(side))

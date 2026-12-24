@@ -19,8 +19,10 @@ from rover_link_harness.impair.netem import (
     readback_matches,
 )
 from rover_link_harness.schemas import ConditionParams, GEParams
+from rover_link_harness.sweep import load_matrix
 
 FIXTURES = Path(__file__).parent / "fixtures" / "tc"
+FULL_SWEEP = Path(__file__).resolve().parents[2] / "configs" / "sweeps" / "full.yaml"
 
 IP_ROUTE = "172.24.0.2 dev eth1 src 172.24.0.3 uid 0 \n    cache\n"
 GETENT = "172.24.0.2      base\n"
@@ -137,14 +139,22 @@ def test_gemodel_args():
         "normal",
         "loss",
         "gemodel",
-        "0.01",
-        "0.1",
-        "0.7",
-        "0.001",
+        "1%",
+        "10%",
+        "70%",
+        "0.1%",
         "limit",
         "10000",
     ]
     assert build_queue_args(cond)[:3] == ["tbf", "rate", "2000kbit"]
+
+
+@pytest.mark.parametrize("condition_id", ["ge10_b4_d100_r2000", "ge10_b8_d100_r2000"])
+def test_bursty_sweep_conditions_survive_the_readback(condition_id):
+    matrix = load_matrix(FULL_SWEEP)
+    cond = next(c for c in matrix.conditions if c.id == condition_id).to_params()
+    result = NetemBackend(StatefulTcExec()).apply(cond)
+    assert result.ok
 
 
 def test_gemodel_readback_matches_fixture():
@@ -350,7 +360,10 @@ class StatefulTcExec:
                     index += 3  # jitter, distribution, normal
             elif clause == "loss":
                 if args[index + 1] == "gemodel":
-                    p, r, h, k = (float(value) for value in args[index + 2 : index + 6])
+                    # tc reads a loss number as a percentage, with or without "%".
+                    p, r, h, k = (
+                        float(value.rstrip("%")) / 100.0 for value in args[index + 2 : index + 6]
+                    )
                     options["loss-gemodel"] = {"p": p, "r": r, "1-h": h, "1-k": k}
                     index += 6
                 else:

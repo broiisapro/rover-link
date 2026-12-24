@@ -6,6 +6,7 @@ the frozen column order via ``metrics.summarize_cell``, records the per-topic
 MCAP counts in ``bags.json`` and a ``meta.json`` with the git SHAs, date,
 backends, reps, run count (``run_count``, also kept as ``cell_count``),
 unique condition count, worst load average and a ``docker stats`` summary.
+Cells with two radios also get a row in ``summary_phase2.csv`` (see ``failover``).
 """
 
 from __future__ import annotations
@@ -17,12 +18,19 @@ from typing import Any
 
 import pandas as pd
 
-from rover_link_harness.metrics import BAG_REQUIRED_TOPICS, bag_topic_counts, summarize_cell
+from rover_link_harness.failover import FAILOVER_COLUMNS, FailoverRow, summarize_failover
+from rover_link_harness.metrics import (
+    BAG_REQUIRED_TOPICS,
+    bag_topic_counts,
+    router_restarts,
+    summarize_cell,
+)
 from rover_link_harness.plots import write_plots
 from rover_link_harness.report import REPORT_FILE, render_report
 from rover_link_harness.schemas import SUMMARY_COLUMNS, SummaryRow
 
 SUMMARY_FILE = "summary.csv"
+FAILOVER_FILE = "summary_phase2.csv"
 BAGS_FILE = "bags.json"
 META_FILE = "meta.json"
 DONE_MARKER = "done.marker"
@@ -50,6 +58,14 @@ def bag_report(cell_dir: Path) -> dict[str, dict]:
 def write_summary(path: Path, rows: list[SummaryRow]) -> None:
     frame = pd.DataFrame([row.model_dump() for row in rows], columns=list(SUMMARY_COLUMNS))
     frame.to_csv(path, index=False)
+
+
+def write_failover(path: Path, rows: list[FailoverRow]) -> None:
+    """The table about two radios, or none: an old one would describe other results."""
+    path.unlink(missing_ok=True)
+    if rows:
+        frame = pd.DataFrame([row.model_dump() for row in rows], columns=list(FAILOVER_COLUMNS))
+        frame.to_csv(path, index=False)
 
 
 def build_meta(directory: Path, cells: list[Path], rows: list[SummaryRow]) -> dict[str, Any]:
@@ -90,6 +106,11 @@ def build_meta(directory: Path, cells: list[Path], rows: list[SummaryRow]) -> di
         "git_shas": sorted(git_shas),
         "backends": sorted(backends),
         "max_load_avg": max(loads) if loads else None,
+        "router_restarts": {
+            f"{row.condition_id}/{row.profile}#{row.rep}": count
+            for cell, row in zip(cells, rows, strict=True)
+            if (count := router_restarts(cell))
+        },
         "docker_stats": {
             "max_cpu_pct": max(cpu_pcts) if cpu_pcts else None,
             "max_mem_mib": max(mem_mibs) if mem_mibs else None,
@@ -119,6 +140,10 @@ def analyze(directory: Path) -> dict[str, Any]:
         )
 
     write_summary(directory / SUMMARY_FILE, rows)
+    two_radios = [
+        cell for cell in cells if json.loads((cell / "condition.json").read_text()).get("networks")
+    ]
+    write_failover(directory / FAILOVER_FILE, [summarize_failover(cell) for cell in two_radios])
     (directory / BAGS_FILE).write_text(
         json.dumps({"required_topics": list(BAG_REQUIRED_TOPICS), "cells": bags_cells}, indent=2)
         + "\n"

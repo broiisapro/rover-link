@@ -45,7 +45,7 @@ def wait_until_armed(stack, timeout_s: float = 90.0) -> None:
     assert ready.returncode == 0, ready.stdout + ready.stderr
     state: dict[str, str] = {}
     while time.monotonic() < deadline:
-        state = _rover_state(stack)
+        state = rover_state(stack)
         if state.get("estop_state") == ARMED:
             return
         time.sleep(0.5)
@@ -96,7 +96,7 @@ def _wait_for_event(stack, name: str, after_ns: int, timeout_s: float) -> dict:
     raise AssertionError(f"no {name} within {timeout_s:.0f} s; events: {_estop_events(stack)}")
 
 
-def _rover_state(stack) -> dict[str, str]:
+def rover_state(stack) -> dict[str, str]:
     result = stack.exec(
         "rover", "timeout", "10", "ros2", "topic", "echo", "--once", "/rl/rover/state"
     )
@@ -143,14 +143,14 @@ def test_estop_arrives_by_heartbeat_when_the_command_cannot(stack) -> None:
             f"still driving 500 ms after the stop; it arrived at {delay_ms:.0f} ms"
         )
 
-        state = _rover_state(stack)
+        state = rover_state(stack)
         assert state.get("estop_state") == OPERATOR, state
         assert float(state["v"]) == 0.0 and float(state["w"]) == 0.0, state
 
         # Heartbeats now say "not engaged" again, but may not lift the stop.
         lifted_ns = _operator_sets(stack, False)
         time.sleep(3.0)
-        assert _rover_state(stack).get("estop_state") == OPERATOR
+        assert rover_state(stack).get("estop_state") == OPERATOR
         assert not [e for e in _estop_events(stack) if e["event"] == "operator_clear"]
 
         assert _dropped(stack, "base", devices["base"])["20:"] > 0, "no TCP packet was blocked"

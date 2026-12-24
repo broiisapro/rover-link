@@ -18,6 +18,7 @@ from rover_link_harness.sweep import (
     CellContext,
     CellSpec,
     HostStatsCollector,
+    QuietWait,
     bag_regex,
     expand_cells,
     load_matrix,
@@ -371,13 +372,34 @@ def test_cell_writes_layout_and_metadata(tmp_path):
     assert host_stats["t_end_ns"] == condition["t_end_ns"]
     assert host_stats["load_avg_max"] == 4.0
 
-    run_cell_dir = factory.repo / "runs" / "test-run" / cell.relpath()
-    assert (run_cell_dir / "condition.json").is_file()
     assert factory.backend.applied and factory.backend.cleared >= 1
     assert factory.collectors[0].finished == (
         condition["t_start_ns"],
         condition["t_end_ns"],
     )
+
+
+def test_nothing_in_the_containers_names_the_condition(tmp_path):
+    """They see all of ``runs/``, so neither a path nor a file there may tell."""
+    factory = ContextFactory(tmp_path)
+    ctx = factory.context()
+    cells = expand_cells(load_matrix(QUICK), reps=1)[:3]
+    assert run_cells(ctx, cells) == 3
+
+    ids = {cell.condition_id for cell in cells}
+    seen = [" ".join(map(str, call)) for call in factory.runner.calls]
+    seen += [str(env_value) for env_value in ctx.compose.env.values()]
+    for path in (factory.repo / "runs").rglob("*"):
+        seen.append(str(path.relative_to(factory.repo)))
+        if path.is_file():
+            seen.append(path.read_text())
+    assert [text for text in seen if any(name in text for name in ids)] == []
+    assert not list((factory.repo / "runs").rglob("condition.json"))
+    assert sorted(path.name for path in (factory.repo / "runs/test-run").iterdir()) == [
+        "cell001",
+        "cell002",
+        "cell003",
+    ]
 
 
 def test_each_cell_gets_a_fresh_backend(tmp_path):
@@ -440,8 +462,7 @@ def test_cell_timing_and_bags(tmp_path):
     assert factory.runner.called("exec -d -T rover ros2 bag record -s mcap")
     assert factory.runner.called("exec -d -T base ros2 bag record -s mcap")
     assert factory.runner.called(
-        f"--regex {bag_regex('rover')}"
-        " -o /runs/test-run/c05_l40_d300_r1000/baseline/rep01/bag_rover"
+        f"--regex {bag_regex('rover')} -o /runs/test-run/cell001/bag_rover"
     )
     assert factory.runner.called("exec -T rover pkill -INT -f")
     assert factory.runner.called("exec -T base pkill -INT -f")
@@ -476,6 +497,45 @@ def test_resume_skips_done_cells(tmp_path):
     assert done == 4
     assert factory.backend.applied == []
     assert not factory.collectors
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("image_id", "sha256:rebuilt", "another image"),
+        ("git_sha", "f00d", "another commit"),
+        ("seed", 8, "another seed"),
+        ("warmup_s", 9.0, "different settings"),
+        ("duration_s", 9.0, "different settings"),
+    ],
+)
+def test_resume_never_mixes_two_versions(tmp_path, capsys, field, value, reason):
+    """Else a rebuild with a changed default leaves old and new cells in one table."""
+    factory = ContextFactory(tmp_path)
+    ctx = factory.context()
+    cell = expand_cells(load_matrix(QUICK), reps=1)[0]
+    finish_cell(ctx, cell)
+    ctx.run_id = "second-run"
+    setattr(ctx, field, value)
+    assert run_cells(ctx, [cell], resume=True) == 1
+    assert f"it was measured with {reason}" in capsys.readouterr().out
+    assert run_cells(ctx, [cell], resume=True) == 1
+    assert "SKIP (done)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("waits", [True, False])
+def test_resume_repairs_contended_cells_when_it_waits_for_quiet(tmp_path, capsys, waits):
+    factory = ContextFactory(tmp_path)
+    ctx = factory.context()
+    cell = expand_cells(load_matrix(QUICK), reps=1)[0]
+    stats_path = finish_cell(ctx, cell) / "host_stats.json"
+    stats = json.loads(stats_path.read_text())
+    stats_path.write_text(json.dumps(stats | {"load_avg_max": 9.0}))
+    ctx.run_id = "second-run"
+    # Without the wait it would only measure the same busy machine again.
+    ctx.quiet = QuietWait(max_load=5.0, max_wait_s=0.0) if waits else None
+    assert run_cells(ctx, [cell], resume=True) == 1
+    assert ("the machine was busy" in capsys.readouterr().out) == waits
 
 
 def test_failing_cell_is_recorded_and_sweep_continues(tmp_path, capsys):

@@ -1,0 +1,60 @@
+# The live dashboard in a browser, with Lichtblick. Layered over compose.yaml:
+#   uv run rover-link up --profile tuned --compose docker/compose.foxglove.yaml
+# Then open https://lichtblick-suite.github.io/lichtblick, connect to
+# ws://localhost:8765 and import dashboards/lichtblick-layout.json.
+#
+# An overlay and not part of every stack: two stacks cannot share a port, and
+# the bridge would add load to measurements.
+#
+# The bridge shares the network of `base`, so it is one more local client of the
+# base's router. Two limits keep it harmless:
+#   - It can only read. By default a page in the browser could also publish, and
+#     that includes teleop commands and the emergency stop.
+#   - It offers only topics that `base` receives or sends anyway. Any other one
+#     would be pulled across the radio just to be looked at.
+
+services:
+  base:
+    ports:
+      - "127.0.0.1:${RL_FOXGLOVE_PORT:-8765}:8765"
+
+  foxglove:
+    image: ${RL_IMAGE:-rover-link:dev}
+    platform: linux/arm64
+    init: true
+    network_mode: service:base
+    # It may start before the router does, and then has to try again.
+    restart: on-failure
+    environment:
+      RMW_IMPLEMENTATION: rmw_zenoh_cpp
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-42}
+      RL_CONFIG_DIR: /opt/rl/configs
+      ZENOH_SESSION_CONFIG_URI: /opt/rl/configs/profiles/${RL_PROFILE:-tuned}/zenoh_session.json5
+      ZENOH_CONFIG_OVERRIDE: 'mode="client";connect/endpoints=["tcp/127.0.0.1:7447"];scouting/multicast/enabled=false;scouting/gossip/enabled=false'
+    volumes:
+      - ./configs:/opt/rl/configs:ro
+    command:
+      - ros2
+      - run
+      - foxglove_bridge
+      - foxglove_bridge
+      - --ros-args
+      - -p
+      - port:=8765
+      - -p
+      - capabilities:=[connectionGraph]
+      # On by default: CPU and memory of this machine, which is not rover data.
+      - -p
+      - sysinfo:=false
+      - -p
+      - >-
+        topic_whitelist:=[
+        /rl/rover/state,
+        /rl/video/frames,
+        /rl/video/stats,
+        /rl/video/thumb,
+        /rl/video/mode,
+        /rl/link/quality/rover,
+        /rl/link/quality/base,
+        /rl/link/radio_health,
+        /rl/autonomy/mode]
