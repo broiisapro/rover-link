@@ -10,7 +10,7 @@
 #
 # The socket send buffer is deliberately small: at 800 kbit/s it holds about
 # two 16 KiB video frames, so a saturated best-effort flow cannot build the
-# multi-second kernel queue that defeats priority scheduling (PRD §17 risk 3).
+# multi-second kernel queue in which priorities no longer count.
 # The same 32 KiB bound applies to the reliable TCP link. Raising it to 256 KiB
 # measured no science-delivery gain (the limit is TCP loss recovery, not the
 # window), so the smaller buffer stays and keeps the reliable queue bounded.

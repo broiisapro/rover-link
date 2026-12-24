@@ -30,6 +30,50 @@ wins over everything and is only left by `EStop(engaged=false)`. Re-arming
 needs 1.0 s of continuous healthy heartbeats; a gap wider than the timeout
 restarts that window. While not `ARMED`, commanded velocity is zero.
 
+### Named drives, and how a drive becomes a path
+
+The same file holds named drives under `drives`, for runs where the rover's
+position decides what the link does. `driver_node`'s `teleop_profile` parameter
+picks one at startup; empty, the default, runs the unnamed loop above, which is
+what every published number was measured with. A named drive runs once and then
+commands zero.
+
+| Drive | Nominal path | Length |
+|---|---|---|
+| `out_and_back_600m` | 300 m out along +x at 2 m/s, a 180° turn on the spot, 300 m back | 316 s |
+| `ridge_occlusion` | 160 m out along +x at 2 m/s; the ridge blocks x = 60 to 100 m, crossed in 20 s | 86 s |
+| `crater_descent` | 40 m at 2 m/s, 46 m at 1 m/s through the crater, 40 m at 2 m/s; the floor is x = 60 to 66 m, crossed in 6 s | 92 s |
+
+The blocked stretch and the crater floor are only described in comments: the
+profile is mounted into the containers, and nothing there may tell the nodes
+what the link is about to do.
+
+The path can be computed without ROS, in four steps:
+
+1. Take the drive's `segments` and its own `jitter_duration_s`.
+2. Create one `random.Random(RL_SEED)` and draw `uniform(-jitter, jitter)` once
+   per segment, in order. Add the draw to the segment's `duration_s`, except
+   where `angular_z` is not zero: a turn keeps its length, but its draw is still
+   used up. (The default drive jitters its turns too.) `profile.py::expand` does
+   exactly this.
+3. Start at `x = y = yaw = 0`, the base's own position, facing +x. In every
+   segment a straight of `d` seconds moves the rover `linear_x * d` metres along
+   its heading, and a turn on the spot adds `angular_z * d` to the heading. For
+   a segment that does both, use the closed form in `kinematics.py::step`.
+4. Time zero is the first row of `teleop_tx.jsonl`, or the moment `hold_drive`
+   went from true to false. The driver logs that moment as
+   `hold_drive=False t_ns=…`; `teleop_tx.jsonl` also has the stops sent before it.
+
+`hold_drive` keeps the rover still until a run is ready to measure; releasing it
+starts the drive from its beginning. Without it the drive is already under way
+when a stack reports ready.
+
+The rover follows this plan open loop, so the two differ. Commands go out every
+50 ms, so each segment boundary moves by up to that much: 0.1 m at 2 m/s, or
+0.9° in the turn, which is about 5 m sideways after 300 m. More importantly, the
+drive's clock doesn't stop for the failsafe: a rover that stood still during an
+outage stays behind the plan by the distance it missed.
+
 ## Key decisions and reasoning
 
 - **Exact kinematics.** `step(pose, v, w, dt)` integrates the unicycle model in
@@ -46,6 +90,11 @@ restarts that window. While not `ARMED`, commanded velocity is zero.
   the simulator refuses to act on a command older than 300 ms, logging each
   discard. A command exactly at 300 ms is still accepted; the tests pin that
   boundary independently of the module constant.
+- **Commands expire.** An accepted command drives the rover for 500 ms after it
+  was sent (`cmd_timeout_ms`, 0 for no limit); then the rover stands still until
+  the next one. Heartbeats can arrive while commands don't, and until this rule
+  the rover then kept following its last command. It is not a failsafe: nothing
+  is logged as one and nothing has to be re-armed.
 - **The failsafe engages on startup silence.** Silence is measured from
   `start_ns` until the first heartbeat, so a rover whose heartbeat path is dead
   from the start reports `LINK_LOSS` and never acts on teleop commands. A stack
@@ -56,6 +105,14 @@ restarts that window. While not `ARMED`, commanded velocity is zero.
   state and heartbeats never clear it; leaving it returns to `ARMED` and the
   next tick re-evaluates the link, so a clear during a blackout is immediately
   followed by `failsafe_engaged`.
+- **The operator's stop travels twice.** The e-stop command is reliable, so on
+  a lossy link it can wait behind retransmissions for many seconds, while
+  heartbeats keep arriving and keep the failsafe quiet. Every heartbeat
+  therefore carries the operator's state too, and the rover stops on whichever
+  arrives first. A heartbeat never lifts a stop; that takes the command. Because
+  the two paths overtake each other, `EstopGate` orders messages by the base's
+  send stamp: a heartbeat sent before the last clear can't engage the stop
+  again, and a "not engaged" repeat sent before the stop can't undo it.
 - **Initial latched e-stop.** `heartbeat_node` publishes one `EStop` with
   `reason: initial_state` at startup. Readiness requires one message per
   subscribed topic on a fresh stack, and the command is transient-local, so a
@@ -76,8 +133,8 @@ restarts that window. While not `ARMED`, commanded velocity is zero.
 
 - `/sim_node` parameter `tier_hz` (float, 10/5/2 only, others rejected with a
   reason) and `/science_node` parameter `science_rate_kbps` (float, 0 =
-  unlimited) are the governor's levers (K30); the governor already writes both
-  at runtime.
+  unlimited) are the governor's levers; the governor already writes both at
+  runtime, through a parameter client.
 - `estop_events.jsonl` events (`failsafe_engaged`, `failsafe_rearmed`,
   `operator_estop`, `operator_clear`) are the failsafe evidence for the sweep
   metrics and the bypass check.
@@ -91,10 +148,10 @@ restarts that window. While not `ARMED`, commanded velocity is zero.
 
 ## Deviations from the plan
 
-- PRD §4 names `rover_teleop/receiver_node.py`; the foundation's frozen entry
-  point (and K15's `pub_node` table) calls it `teleop_receiver_node`. Same
-  node, same behaviour.
-- `science_rate_kbps` is a `DOUBLE` (K30), so the literal
+- The plan named this node `rover_teleop/receiver_node.py`; the entry point set
+  up in the foundation, which the rover launch file starts, is
+  `teleop_receiver_node`. Same node, same behaviour.
+- `science_rate_kbps` is declared as a `DOUBLE`, so the literal
   `ros2 param set /science_node science_rate_kbps 64` is rejected
   (`Wrong parameter type, expected 'Type.DOUBLE' got 'Type.INTEGER'`); the
   checkpoint was run as `64.0`.
@@ -109,7 +166,7 @@ restarts that window. While not `ARMED`, commanded velocity is zero.
 
 - Heartbeat delivery is best-effort depth 1 by design. Under a heavily loaded
   host a delivery gap above 500 ms trips the failsafe (one 730 ms gap observed
-  while six agents and CI shared the machine); it re-arms automatically, and
+  while other builds and CI shared the machine); it re-arms automatically, and
   published sweeps run solo.
 - `estop_events.jsonl` can legitimately be empty on a clean start; consumers
   must not require events, only validate those that exist.
