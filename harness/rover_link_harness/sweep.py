@@ -38,14 +38,15 @@ Runs write under ``runs/<run_id>/<condition>/<profile>/rep<NN>/``; the copy
 lands under ``<out>/<condition>/<profile>/rep<NN>/`` with a ``done.marker``.
 A cell's folder is copied under a temporary name and renamed when it is whole,
 so it never holds files from two runs. ``--resume`` skips a cell only when its
-marker is intact and its ``condition.json`` asks for the same settings; anything
-else starts again from nothing. A failing cell is recorded without a marker,
-the sweep continues, and the final line is ``SWEEP COMPLETE: <done>/<total>
-cells`` with a non-zero exit code if any cell failed.
+marker is intact and its ``condition.json`` names the same settings, image, commit
+and seed; anything else starts again from nothing. A failing cell is recorded
+without a marker, the sweep continues, and the final line is ``SWEEP COMPLETE:
+<done>/<total> cells`` with a non-zero exit code if any cell failed.
 
 ``RL_WAIT_QUIET=<load>`` holds each cell back until the 1-minute load average is
 below that value, checking every 30 s. After ``RL_WAIT_QUIET_MAX_S`` seconds
-(1800) the cell runs anyway, and counts as contended by the usual rule.
+(1800) the cell runs anyway, and counts as contended by the usual rule. With this
+set, ``--resume`` measures contended cells again.
 """
 
 from __future__ import annotations
@@ -70,7 +71,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from rover_link_harness.compose import SIDES, Compose, ComposeError, Run, run_command
 from rover_link_harness.impair.base import ImpairBackend
 from rover_link_harness.impair.netem import NetemBackend
-from rover_link_harness.metrics import profile_label
+from rover_link_harness.metrics import is_contended, profile_label
 from rover_link_harness.schemas import ConditionJson, ConditionParams, GEParams
 
 BAG_COMMAND: tuple[str, ...] = (
@@ -556,7 +557,19 @@ def why_not_done(ctx: CellContext, cell: CellSpec) -> str | None:
         and found.t_warm_ns - found.t_start_ns == int(ctx.warmup_s * 1e9)
         and found.t_end_ns - found.t_warm_ns == int(ctx.duration_s * 1e9)
     )
-    return None if same else "it was measured with different settings"
+    if not same:
+        return "it was measured with different settings"
+    # One table has to come from one version of the project.
+    if found.image_id != ctx.image_id:
+        return "it was measured with another image"
+    if found.git_sha != ctx.git_sha:
+        return "it was measured with another commit"
+    if found.seed != ctx.seed:
+        return "it was measured with another seed"
+    # Its numbers don't count. Without the wait, a second try would be no better.
+    if ctx.quiet is not None and is_contended(out_dir):
+        return "the machine was busy when it was measured"
+    return None
 
 
 def run_cell(ctx: CellContext, cell: CellSpec) -> tuple[bool, str]:
