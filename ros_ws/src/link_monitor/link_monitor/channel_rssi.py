@@ -9,7 +9,9 @@ scenario's impairments are computed from::
     mean RSSI (path loss) + shadowing (along the distance driven) + fast fading
 
 The channel settings are inputs of the simulation, given as node parameters.
-Nothing here reads the impairments that are applied to the link.
+Nothing here reads the impairments that are applied to the link, and the random
+numbers are not the scenario's: the RSSI behaves like the scenario's, but one of
+its fades does not mean that the link is losing packets at that moment.
 """
 
 from __future__ import annotations
@@ -78,10 +80,12 @@ class ChannelRssi:
     """Seeded RSSI along the path the rover drives.
 
     Shadowing moves on in fixed steps of distance travelled, a twentieth of the
-    decorrelation distance. How often positions arrive or samples are taken
-    therefore does not change it, and it equals ``shadowing_path_db`` with the
-    same seed at those steps. Fading is drawn once per sample from a random
-    stream of its own.
+    decorrelation distance. How often samples are taken therefore does not change
+    it, and it equals ``shadowing_path_db`` with the same seed at those steps. How
+    often positions arrive changes nothing on a straight line. A curve is measured
+    along the straight lines between positions, so missing ones shorten it, and
+    the two sides of the link can drift apart. Fading is drawn once per sample
+    from a random stream of its own.
     """
 
     source = SOURCE_CHANNEL_MODEL
@@ -112,6 +116,8 @@ class ChannelRssi:
 
     def rssi_dbm(self, distance_m: float) -> float:
         """One sample at a distance from the base, with the current shadowing."""
+        if not math.isfinite(distance_m):
+            return math.nan
         settings = self.settings
         mean = mean_rssi_dbm(
             distance_m,
