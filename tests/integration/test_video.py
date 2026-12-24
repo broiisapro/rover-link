@@ -75,7 +75,7 @@ def _wait_for_window(
 def _kbps(records: list[dict], t_lo_ns: int, t_hi_ns: int) -> float:
     """Encoded byte rate over a window: one access unit per ``frame_seq``.
 
-    The encoder may publish a second copy of a frame (decision K53); that copy
+    The encoder may publish a second copy of a frame; that copy
     is wire load and is counted in the receiver report, not in the encoded
     rate this helper measures.
     """
@@ -130,7 +130,7 @@ def test_bitrate_command_changes_frame_bytes_rate(stack):
     test observes the encoder's own live bitrate control; nothing else in
     the stack depends on it.
 
-    The governor starts conservatively and ramps up (K51), so the test waits
+    The governor starts conservatively and ramps up, so the test waits
     for the target to pass 1500 kbit/s before stopping it; otherwise the
     "before" sample would measure the startup ramp, not the encoder.
     """
@@ -190,6 +190,12 @@ def test_bitrate_command_changes_frame_bytes_rate(stack):
         after = _kbps(records, after_ns - 4_000_000_000, after_ns)
         if after < 0.8 * before and 300.0 <= after <= 500.0:
             break
+    # The rate has to stay there: one that is still falling also passes
+    # through the band. This window shares no frame with the one above.
+    time.sleep(5.0)
+    records = _read_jsonl(video_tx)
+    after_ns = time.time_ns()
+    after = _kbps(records, after_ns - 4_000_000_000, after_ns)
     assert after < 0.8 * before, f"rate did not drop: {before:.1f} -> {after:.1f} kbit/s"
     assert 300.0 <= after <= 500.0, (
         f"rate after the command is {after:.1f} kbit/s, not near {LOW_BITRATE_KBPS} +/- 25%"
@@ -231,6 +237,7 @@ def test_receiver_reports_reach_the_rover(stack):
     assert result is not None and result.returncode == 0, result.stderr if result else "no result"
     output = result.stdout
     assert "frame_loss_pct" in output, output
+    assert re.search(r"packet_loss_pct: \.nan", output), "unknown with whole frames, not 0"
     window_s = re.search(r"window_s: ([0-9.]+)", output)
     loss = re.search(r"frame_loss_pct: ([0-9.]+)", output)
     rx_kbps = re.search(r"video_rx_kbps: ([0-9.]+)", output)

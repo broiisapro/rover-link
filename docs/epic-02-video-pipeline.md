@@ -6,18 +6,19 @@ Give the emulated rover a live camera path with honest accounting (FR-1.10, FR-1
 
 ## How it works
 
-- **Encoder pipeline** (`rover_video/pipeline.py`). `EncoderPipeline` builds `videotestsrc pattern=smpte is-live=true horizontal-speed=16 ! video/x-raw,width=640,height=480,framerate=15/1 ! timeoverlay ! videoconvert ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15 bitrate=<kbps> vbv-buf-capacity=500 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink` (or the `x265enc option-string="frame-threads=4" ! h265parse` variant), runs a GLib main loop in its own daemon thread for bus messages, and hands `(data, keyframe, pts, capture time)` access units to a thread-safe queue. Keyframes come from the buffer's `DELTA_UNIT` flag. Capture time is the first AU's wall clock anchored to the encoder PTS, so frame spacing is exact and the absolute stamp is accurate to the first frame's encode latency. `set_bitrate()` writes the live property; `force_keyframe()` sends an upstream force-key-unit event. `key_int_max` is a parameter so a profile can shorten the keyframe interval.
+- **Encoder pipeline** (`rover_video/pipeline.py`). `EncoderPipeline` builds `videotestsrc pattern=smpte is-live=true horizontal-speed=16 ! video/x-raw,width=640,height=480,framerate=15/1 ! timeoverlay ! videoconvert ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15 bitrate=<kbps> vbv-buf-capacity=500 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink` (or the `x265enc option-string="frame-threads=4" ! h265parse config-interval=-1` variant, which repeats the stream headers at every keyframe so a receiver that missed the first one can still start), runs a GLib main loop in its own daemon thread for bus messages, and hands `(data, keyframe, pts, capture time)` access units to a thread-safe queue. The sender marks keyframes from the buffer's `DELTA_UNIT` flag. Capture time is the first AU's wall clock anchored to the encoder PTS, so frame spacing is exact and the absolute stamp is accurate to the first frame's encode latency. `set_bitrate()` writes the live property; `force_keyframe()` sends an upstream force-key-unit event. `key_int_max` is a parameter so a profile can shorten the keyframe interval.
 - **Encoder node** (`rover_video/encoder_node.py`). A 60 Hz timer drains the queue and publishes one `VideoFrame` per access unit on `/rl/video/frames` (class `video`), appends `video_tx.jsonl`, subscribes to `/rl/video/bitrate_cmd`, applies every command to the running encoder and logs `bitrate.jsonl` with the command's reason. Parameters `codec` (default `h264`) and `bitrate_kbps` (default 2000). Invalid commands (including a zero target) are ignored with one warning per distinct bad value.
-- **Displayability** (`rover_video/displayable.py`). A frame is displayable only if it decoded and no `frame_seq` gap has occurred since the last keyframe; after a gap, frames stay suppressed until the next keyframe. Nothing is displayable before the first keyframe; duplicates and out-of-order frames never clear suppression. This is the classic-bug guard against counting concealed output as delivered.
+- **Displayability** (`rover_video/displayable.py`). A frame is displayable only if it decoded and no `frame_seq` gap has occurred since the last keyframe; after a gap, frames stay suppressed until the next keyframe. The receiver decides what a keyframe is from the encoded bytes (`rover_video/nal.py`: an IDR slice in H.264, a random-access picture in H.265), not from the message's `keyframe` field, so a wrong flag cannot end the suppression early. Nothing is displayable before the first keyframe; duplicates and out-of-order frames never clear suppression. This is the classic-bug guard against counting concealed output as delivered.
 - **Stall accounting** (`rover_video/stall.py`). With `T = 1/15 s`, a stall is a gap between displayable frames above `3T`; stall time is `gap - T` per stall; the 10 s percentage uses a sliding window clamped to the first frame and counts an ongoing gap to the report time. The harness `metrics.stall_stats` implements the same definitions over `video_rx.jsonl` for the sweep.
 - **Decoder** (`rover_video/decoder.py`). `appsrc ! h264parse|h265parse ! avdec_h264|avdec_h265 ! videoconvert ! videoscale ! video/x-raw,width=160,height=120,format=RGB ! appsink`. The caller assigns each pushed AU a PTS; decoded frames carry it back, so a frame maps to its exact `frame_seq` even when other AUs never decode. `thread-type=slice` keeps the decode delay at one frame (libav's default frame threading holds nine), and `discard-corrupted-frames=true` drops corrupt output instead of concealing it.
-- **Receiver node** (`rover_video/video_receiver_node.py`). One `video_rx.jsonl` record per received frame (frame_seq, t_recv_ns, t_decoded_ns, decode_ok, displayable, keyframe). `decode_ok` is "a decoded buffer was produced and the decoder bus reported no warning or error since the previous decoded frame"; an AU that never produces a buffer is reported failed when a later frame decodes or after a 1 s pending timeout. Every 500 ms it publishes `VideoStats` (displayable fps, stall state, 10 s stall percentage) on `/rl/video/stats` and `ReceiverReport` (window_s, video_rx_kbps, total_rx_kbps, frame_loss_pct, max_gap_ms) on `/rl/video/receiver_report`; `frame_loss_pct` comes from `frame_seq` gaps, not from the nominal rate, so a slow encoder is not counted as loss. Thumbnails go to `/rl/video/thumb` at up to 5 Hz, only from cleanly decoded frames.
+- **Receiver node** (`rover_video/video_receiver_node.py`, with the receive path of a stream in `rover_video/stream_receiver.py`). One `video_rx.jsonl` record per received frame (frame_seq, t_recv_ns, t_decoded_ns, decode_ok, displayable, keyframe). `decode_ok` is "a decoded buffer was produced and the decoder bus reported no warning or error since the previous decoded frame"; an AU that never produces a buffer is reported failed when a later frame decodes or after a 1 s pending timeout. Every 500 ms it publishes `VideoStats` (displayable fps, stall state, 10 s stall percentage) on `/rl/video/stats` and `ReceiverReport` (window_s, video_rx_kbps, total_rx_kbps, frame_loss_pct, max_gap_ms, packet_loss_pct) on `/rl/video/receiver_report`; `frame_loss_pct` comes from `frame_seq` gaps, not from the nominal rate, so a slow encoder is not counted as loss. `packet_loss_pct` is NaN unless frames are sent with error correction ([Epic 09](epic-09-video-fec.md)). Thumbnails go to `/rl/video/thumb` at up to 5 Hz, only from cleanly decoded frames.
+- **Thumbnail mode** (`rover_video/sender.py`). A second encoder always makes 160x120 pictures at 2 frames a second, H.264, every one a keyframe. A `VideoMode` message on `/rl/video/mode` picks the stream that is sent: `thumbnail` sends the small pictures on `/rl/video/thumb_stream` and pauses the full stream, `full` goes back and starts with a forced keyframe. Payload never passes 60 kbit/s in any second: a picture that would is held back. Each stream has its own `frame_seq`, decoder and displayable state, and its records carry `stream`. `VideoStats` and the video fields of `ReceiverReport` describe the full stream only, so a pause shows up as a stall. It is not reported as frame loss, and no keyframe is requested meanwhile. `total_rx_kbps` counts both. The dashboard shows the newest picture of either. Not to be confused with `/rl/video/thumb`, which carries decoded pictures to the dashboard. Nothing switches the mode by itself yet.
 - **Stack checks** (`tests/integration/test_video.py`). A real stack must show `/rl/video/frames` at about 15 Hz at base, at least 95 % displayable frames on a clean link, a live `BitrateCommand` lowering the measured frame byte rate, receiver reports reaching the rover, and container CPU/memory within budget.
 
 ## Key decisions and reasoning
 
 - **Live bitrate, no rebuild path.** Both encoders honour the `bitrate` property in PLAYING, measured: switching 2000 -> 400 kbit/s moves the 3–6 s output window from 2049.8 to 408.9 kbit/s for H.264 and from 2204.3 to 430.3 kbit/s for H.265. The rebuild-at-keyframe path from the plan is therefore not implemented; `force_keyframe()` stays available.
-- **The bitrate tests use the production source, not a test-only pattern.** The previous `ball` pattern produced at most about 287 kbit/s even at constant quantizer 0 (measured), so a 400 kbit/s target could not be exercised on it. The source is now scrolling SMPTE bars (decision K36, wave 04), which fill every target in [150, 2500] kbit/s, so `test_bitrate_change_applied_live` runs the pipeline the stack runs and the integration check changes the live target to 400 kbit/s.
+- **The bitrate tests use the production source, not a test-only pattern.** The previous `ball` pattern produced at most about 287 kbit/s even at constant quantizer 0 (measured), so a 400 kbit/s target could not be exercised on it. The source is now scrolling SMPTE bars, which fill every target in [150, 2500] kbit/s, so `test_bitrate_change_applied_live` runs the pipeline the stack runs and the integration check changes the live target to 400 kbit/s.
 - **`vbv-buf-capacity=500`** on x264enc (default 600) so a live change shows up within about half a second, and **`frame-threads=4`** on x265enc because a single frame thread cannot sustain 640x480@15 in the Docker VM.
 - **`thread-type=slice` + `discard-corrupted-frames`** in the decoder, for live latency and honest `decode_ok`.
 - **Decode to the thumbnail size in the pipeline** (160x120 RGB): the dashboard only needs thumbnails, and the GStreamer scale keeps per-frame Python work small.
@@ -32,16 +33,16 @@ Give the emulated rover a live camera path with honest accounting (FR-1.10, FR-1
 
 ## Deviations from the plan
 
-- **`timeoverlay` was missing from the image until wave 04.** The element lives in the pango plugin (Ubuntu package `gstreamer1.0-x`), which the frozen apt list did not install; the encoder included it whenever the element existed and ran without it otherwise. Wave 04 added the one apt line (issue #89), so the element is in the production pipeline and the checkpoint command `gst-inspect-1.0 timeoverlay` succeeds.
+- **`timeoverlay` was missing from the image at first.** The element lives in the pango plugin (Ubuntu package `gstreamer1.0-x`), which the frozen apt list did not install; the encoder included it whenever the element existed and ran without it otherwise. Issue #89 added the one apt line, so the element is in the production pipeline and `gst-inspect-1.0 timeoverlay` succeeds.
 - **H.265 live change verified instead of assumed**, so the rebuild path was dropped (see decisions).
 - **`frame_loss_pct` is gap-based**, not nominal-rate-based, so encoder slowness is not reported as loss; this is the definition the ABR consumes.
-- **The ball pattern capped the video class at about 134 kbit/s** at the default 2000 kbit/s target, so the rate caps could not bite and the ABR never climbed. Wave 04 replaced it with the scrolling SMPTE source (issue #89); the measured table is below.
+- **The ball pattern capped the video class at about 134 kbit/s** at the default 2000 kbit/s target, so the rate caps could not bite and the ABR never climbed. Issue #89 replaced it with the scrolling SMPTE source; the measured table is below.
 
-## Correction note (wave 04): richer moving test source
+## Correction note (issue #89): richer moving test source
 
 Issue #89 replaced `videotestsrc pattern=ball` with `videotestsrc pattern=smpte is-live=true horizontal-speed=16`, and `docker/apt-packages.txt` gained `gstreamer1.0-x` so `timeoverlay` is really in the pipeline. Both are needed for gate G5 and the closed-loop ABR: the ball content never reached 0.9 x target, so the video target sat at the 150 kbit/s floor in every sweep cell.
 
-Steady-state encoder output, one `EncoderPipeline` per row, 6 s window after a 1 s warm-up, 640x480@15 with the production `timeoverlay` chain. Host load average 1.9-2.5 (quiet), image `rover-link:agent-a`, `x264enc` ultrafast/zerolatency, `vbv-buf-capacity=500`.
+Steady-state encoder output, one `EncoderPipeline` per row, 6 s window after a 1 s warm-up, 640x480@15 with the production `timeoverlay` chain. Host load average 1.9-2.5 (quiet), `x264enc` ultrafast/zerolatency, `vbv-buf-capacity=500`.
 
 | Target kbit/s | H.264 measured | ratio | H.265 measured | ratio | H.265 CPU |
 |---|---|---|---|---|---|
@@ -57,19 +58,70 @@ H.264 tracks every target within 3 % and uses 14-15 % of one core at 2500 kbit/s
 ## Known limitations and deferred items
 
 - **H.265 throughput.** With `frame-threads=4`, x265enc sustains about 8.5 fps on the high-entropy smpte pattern and about 15 fps on ball in this VM; a full 15 fps H.265 stream on rich content is not achievable here. H.264 is the default and the measured configuration.
-- **Burned-in timestamp** is in the pipeline since wave 04 (`gstreamer1.0-x`); earlier recordings had none, so stalls were visible only as frozen frames.
+- **Burned-in timestamp** is in the pipeline since issue #89 (`gstreamer1.0-x`); earlier recordings had none, so stalls were visible only as frozen frames.
 - **The SMPTE source is synthetic** and its rate tracks the encoder target by design; it is not evidence that real camera content would compress the same way.
-- **Decoded-tail handling.** The parser holds the last AU until another arrives; with a stream that stops, up to one received frame is reported failed after the 1 s pending timeout. It is suppressed from displayability anyway once a gap follows.
+- **Decoded-tail handling.** The parser holds the last AU until another arrives; with a stream that stops, up to one received frame is reported failed after the 1 s pending timeout (10 s for thumbnails, which are further apart). It is suppressed from displayability anyway once a gap follows.
 - **`decode_ok` attribution is approximate.** A decoder warning is attributed to the frame that follows it in the output stream, not by content hash.
-- **FEC and UDP transport for video are out of scope** for this epic (Phase 2 / Epic 06); packet loss currently amplifies to frame loss (10 % packet loss measured about 24 % frame loss at this frame size).
+- **FEC and UDP transport for video are out of scope** for this epic (`docs/epic-09-video-fec.md` and Epic 06); packet loss currently amplifies to frame loss (10 % packet loss measured about 24 % frame loss at this frame size).
 - The 640x480 `videotestsrc` feed is synthetic; there is no camera, and nothing here is measured on hardware.
 
-## Correction note (wave 04): keyframe requests and the measured 5 % loss behaviour
+## Correction note (issues #119 and #120): keyframe requests and the measured 5 % loss behaviour
 
-Decision K48 added a receiver-driven keyframe request: the base receiver sends `KeyframeRequest` on `/rl/video/keyframe_request` when the first frame arrives and whenever `frame_seq` skips, repeats every 150 ms until a keyframe arrives, and the rover forces a keyframe at most once per 200 ms (logged in `bitrate.jsonl` with reason `keyframe_request`). The rate limit exists because a forced keyframe is the largest frame in the stream and a request storm would make a lossy link worse.
+The receiver now asks for keyframes itself, because waiting for the next regular one kept video frozen for up to a full interval after each lost frame: the base receiver sends `KeyframeRequest` on `/rl/video/keyframe_request` when the first frame arrives and whenever `frame_seq` skips, repeats every 150 ms until a keyframe arrives, and the rover forces a keyframe at most once per 200 ms (logged in `bitrate.jsonl` with reason `keyframe_request`). The rate limit exists because a forced keyframe is the largest frame in the stream and a request storm would make a lossy link worse.
 
 Measured recovery after a 300 ms 100 % blackout of the rover's radio egress (tuned, clean link otherwise, RTT p50 2.7 ms, three runs each): with requests 52-67 ms from the first detected gap to the next displayable frame (median 66 ms); with `force_keyframes: false` 198-736 ms (median 334 ms). In-process, against the real encoder, a forced keyframe lands on the next frame (66.7 ms) where the regular interval took 733.3 ms.
 
 The tuned profile now uses a 10-frame keyframe interval (the `key_int_max` parameter; 0 means the profile default), so a lost request costs at most 10 frames of suppression instead of 15; baseline keeps 15.
 
 Stack check (`tests/integration/test_video_resilience.py`): tuned, 5 % loss on both radio egress paths, 60 s to let the closed loop settle, then a 30 s window. Five runs measured 9.4-16.3 % stall and 12.1-12.8 displayable fps; the test asserts <= 20 % and >= 12 fps. The settle is deliberate: the ABR starts at 2000 kbit/s and needs about 45 s of loss to reach the 150 kbit/s floor, so the first 30 s after the loss step measures that transient (29.4 % stall and 9.8 fps measured), not steady-state resilience. The sweep's 5 s warm-up is the transient definition gate G5 uses.
+
+## Note (2026-12-24): options against frozen video
+
+Several ways to shorten freezes on a lossy link now exist. **None has been chosen yet.** Every one is off by default, and only a comparison on a quiet machine decides which is switched on. Whether any of them lowers the share of frozen video is not known.
+
+**Already in use.** The source is the scrolling SMPTE pattern (correction note for issue #89), and the receiver asks for a keyframe after a gap (correction note for issues #119 and #120).
+
+**Options, all parameters of `encoder_node`:**
+
+| Parameter | What it does | What it costs |
+|---|---|---|
+| `duplicate_max_kbps` | Sends every frame twice, half a frame apart, at or below this bitrate; tuned profiles only | Twice the video traffic, on top of the bitrate target |
+| `low_rate_key_int`, `low_rate_kbps` | A keyframe at least every so many frames, at or below this bitrate | Fewer bits for each picture |
+| `low_res_kbps`, `low_res_width`, `low_res_height` | A smaller picture at or below this bitrate: more bits for each pixel and smaller keyframes, but other frames as large as before | Detail |
+| `intra_refresh` | H.264 only: refreshes the picture band by band, so there are no large frames after the first | Recovery after a loss is slower than with a keyframe: usually 10 to 19 frames |
+| `fec_enabled` | Sends every frame in pieces with spare ones, described in `docs/epic-09-video-fec.md` | Up to a third of the bitrate goes to the spare pieces |
+
+- The 10 to 19 frames follow from the rule at an interval of 10: the receiver waits for a complete refresh that started after the loss. When the decoder holds pictures back it can take up to about 33.
+- The two low-bitrate options may rarely be active. They do nothing while the governor asks for more than their limit, so a comparison has to report how many frames were sent below it.
+
+**Frame duplication was measured, and stays off.** Sweep of 2026-10-27, tuned profile, quick matrix, three repetitions, duplication at or below 400 kbit/s:
+
+| Condition | Stall without | Stall with |
+|---|---|---|
+| c01 (5 % loss) | 70.0 % | 57.9 % |
+| c03 (20 % loss, 2000 kbit/s) | 67.8 % | 42.3 % |
+| c04 (5 % loss, 800 kbit/s) | 29.0 % | 40.0 % |
+
+At c04 it also cut science delivery to 0.39. These numbers need measuring again, for two reasons:
+
+- The emulated queue counted packets that were only waiting out their delay. On a link with a rate limit it dropped small packets that there was room for, which punishes a second copy most. This applies to c03 and c04, not to c01.
+- The recording also pulled the dashboard's pictures from base to rover over the same link. That is the opposite direction to the video, but it can delay keyframe requests and receiver reports.
+
+By how much either changed the result is not known. In a short trial on a busy machine, correcting the queue alone lowered the frozen share at 5 % loss and 800 kbit/s from 39 to 40 % to 25 and 26 %, without any option.
+
+**A fault found on the way.** The H.265 stream carried its headers only in the very first frame. A receiver that missed that frame decoded 0 of the 44 that followed (in-process, real encoder and decoder). The headers now come with every keyframe.
+
+**With H.265, every bitrate change drops about four frames** (in-process, real encoder): the encoder starts again and loses the frames it holds. Options that change the bitrate more often pay this each time.
+
+**Cost of the Python code.** Measured on a busy machine, as CPU time, with recorded 640x480 frames of about 1.8 kB at 15 a second. This is the best of several runs.
+
+| Work for one frame | CPU time | Share of a core |
+|---|---|---|
+| Receiving a whole frame | 10 to 12 µs | 0.02 % |
+| Splitting into 8 + 4 pieces | 3 µs | below 0.01 % |
+| Receiving 8 + 4 pieces | 25 to 36 µs | 0.04 to 0.06 % |
+| The same, with two pieces to repair | 190 µs | 0.28 % |
+| Whole encoder pipeline, H.264 at 1000 kbit/s (container) | | 14.5 % |
+| Whole decoder pipeline, scaling to 160x120 (container) | | 6.4 % |
+
+The first four rows ran on the host without ROS or GStreamer. The Python code is too small a part to be worth making faster. Sending through the middleware is not included.
