@@ -73,11 +73,16 @@ def _number(value: float) -> str:
     return f"{value:g}"
 
 
+def _percent(fraction: float) -> str:
+    """A probability as tc wants it: a bare number would be read as a percentage."""
+    return f"{_number(fraction * 100)}%"
+
+
 def build_netem_args(params: ConditionParams) -> list[str]:
     """Render the arguments after ``netem`` for ``tc qdisc replace``.
 
     The order is fixed: ``delay <d>ms [<j>ms distribution normal]
-    loss <p>% | loss gemodel <p> <r> <1-h> <1-k> rate <r>kbit limit <n>``.
+    loss <p>% | loss gemodel <p>% <r>% <1-h>% <1-k>% rate <r>kbit limit <n>``.
     """
     args = ["delay", f"{params.delay_ms}ms"]
     if params.jitter_ms:
@@ -89,10 +94,10 @@ def build_netem_args(params: ConditionParams) -> list[str]:
         args += [
             "loss",
             "gemodel",
-            _number(ge.p),
-            _number(ge.r),
-            _number(1 - ge.h),
-            _number(1 - ge.k),
+            _percent(ge.p),
+            _percent(ge.r),
+            _percent(1 - ge.h),
+            _percent(1 - ge.k),
         ]
     else:
         args += ["loss", f"{_number(params.loss_pct)}%"]
