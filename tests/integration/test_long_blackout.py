@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 
 import pytest
@@ -20,7 +21,8 @@ def _counters(stack, names):
     return row
 
 
-def test_ninety_seconds_without_radio24(dual):  # noqa: F811
+@pytest.mark.parametrize("dark_s", [20, 95])
+def test_radio24_goes_and_comes_back(dual, dark_s):  # noqa: F811
     for radio in ("radio900", "radio24"):
         dual.wait_for(radio, up=True, since_ns=0, timeout_s=30.0)
     names = {side: dual.stack.radio_interfaces(side) for side in ("rover", "base")}
@@ -38,20 +40,24 @@ def test_ninety_seconds_without_radio24(dual):  # noqa: F811
                 for (side, radio, way, new), (_, _, _, old) in zip(now, before, strict=True)
             ]
             last = {r: (dual.health(r) or [None])[-1] for r in ("radio24", "radio900")}
-            health = {r: (h["up"], round(h["rtt_ms"], 1), round(h["loss_pct"])) for r, h in last.items()}
+            health = {
+                r: (h["up"], round(h["rtt_ms"], 1), round(h["loss_pct"])) for r, h in last.items()
+            }
             print(f"{label} {(time.time_ns() - start) / 1e9:5.0f}s", health, *rates, flush=True)
             before, t0 = now, t1
 
     watch(15, "clean")
     for side in ("rover", "base"):
         done = dual.stack.exec_in(
-            side, ["tc", "qdisc", "add", "dev", names[side]["radio24"], "root", "netem", "loss", "100%"]
+            side,
+            ["tc", "qdisc", "add", "dev", names[side]["radio24"], "root", "netem", "loss", "100%"],
         )
         assert done.returncode == 0, done.stderr
-    watch(95, "dark")
+    watch(dark_s, "dark")
     for side in ("rover", "base"):
         dual.stack.exec_in(side, ["tc", "qdisc", "del", "dev", names[side]["radio24"], "root"])
-    watch(45, "light")
+    lit = (time.time_ns() - start) / 1e9
+    watch(60, "light")
     mode = dual.log.parent / "video_mode.jsonl"
     print("MODES", mode.read_text() if mode.is_file() else None)
     rows = [r for r in dual.health("radio24") if r["t_ns"] > start]
@@ -60,4 +66,7 @@ def test_ninety_seconds_without_radio24(dual):  # noqa: F811
         for a, b in zip(rows, rows[1:], strict=False)
         if a["up"] is not b["up"]
     ]
-    print("CHANGES radio24", changes)
+    print("CHANGES radio24", changes, "cut ended", round(lit, 1))
+    modes = [json.loads(line) for line in mode.read_text().splitlines()]
+    print("MODES AT", [(round((m["t_ns"] - start) / 1e9, 1), m["mode"]) for m in modes])
+    assert modes[-1]["mode"] == "full"
