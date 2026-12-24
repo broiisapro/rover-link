@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from rover_sim.heartbeats import REMEMBERED, HeartbeatFilter
 from rover_sim.watchdog import ARMED, LINK_LOSS, Watchdog
 
@@ -59,3 +60,13 @@ def test_copies_do_not_keep_the_rover_armed() -> None:
     assert watchdog.state == ARMED
     watchdog.update(600 * MS + 1)
     assert watchdog.state == LINK_LOSS
+
+
+@pytest.mark.parametrize(("hz", "trips"), [(5.0, True), (6.0, False), (10.0, False)])
+def test_two_lost_heartbeats_are_survivable_from_6_hz(hz: float, trips: bool) -> None:
+    """Why ``heartbeat_hz`` starts at 6: one arrives, two are lost, one arrives."""
+    watchdog = Watchdog(start_ns=0)
+    watchdog.on_heartbeat(0)
+    watchdog.update(int(3e9 / hz) - 1)
+
+    assert (watchdog.state == LINK_LOSS) is trips

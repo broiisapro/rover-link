@@ -15,7 +15,8 @@ anything else      nobody
 
 The operator's e-stop beats every mode. Whatever is unclear means standing
 still: an unknown mode, a mode manager that stopped repeating its mode, a
-velocity from Nav2 that is old or not a number.
+velocity from Nav2 that is old or not a number, an age that is negative because
+the clock was set back.
 """
 
 from __future__ import annotations
@@ -81,8 +82,8 @@ class DriveSource:
             return STILL
         if self._mode == TELEOP:
             return teleop if estop_state == ARMED else STILL
-        if self._mode != RETURN or now_ns - self._mode_ns > MODE_TIMEOUT_NS:
+        if self._mode != RETURN or not 0 <= now_ns - self._mode_ns <= MODE_TIMEOUT_NS:
             return STILL
-        if self._nav is None or now_ns - self._nav_ns > NAV_TIMEOUT_NS:
+        if self._nav is None or not 0 <= now_ns - self._nav_ns <= NAV_TIMEOUT_NS:
             return STILL
         return self._nav
