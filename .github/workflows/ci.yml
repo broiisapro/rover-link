@@ -1,7 +1,7 @@
 name: CI
 
-# Throwaway branch: the start fix. All stack tests five times, the ordered test
-# without the fix, and the start loop with it.
+# Throwaway branch: connecting TCP before UDP. All stack tests five times, and
+# many starts with the setting and without it.
 on:
   workflow_dispatch:
 
@@ -27,30 +27,38 @@ jobs:
       - run: uv sync --frozen
       - run: make image
       - run: make test-integration
-  without-the-fix:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
-    env:
-      RL_IMAGE: rover-link:ci
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
+      - if: failure()
+        run: sudo chown -R "$(id -u)" runs
+      - if: failure()
+        uses: actions/upload-artifact@v4
         with:
-          version: "0.13.1"
-      - run: uv sync --frozen
-      - run: git fetch -q --depth 1 origin feat/hosted-ci && git show FETCH_HEAD:docker/entrypoint.sh > docker/entrypoint.sh && git diff --stat
-      - run: make image
-      - run: uv run pytest tests/integration/test_topology.py -k test_base_can_start_before_the_rover -m docker -q
-  start-loop:
+          name: stack-tests-${{ matrix.run }}
+          path: runs/**/zenohd.log
+  starts:
     strategy:
       fail-fast: false
       matrix:
-        order: [together, base-first]
+        include:
+          - {label: with-1, fixed: true}
+          - {label: with-2, fixed: true}
+          - {label: without-1, fixed: false}
+          - {label: without-2, fixed: false}
+    name: starts ${{ matrix.label }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
+    timeout-minutes: 45
     env:
       RL_IMAGE: rover-link:ci
     steps:
       - uses: actions/checkout@v7
+      - if: ${{ !matrix.fixed }}
+        run: |
+          sed -i 's/exit_on_failure: { router: true, peer: false/exit_on_failure: { router: false, peer: false/' configs/profiles/tuned/zenoh_router.json5
+          git diff --stat --exit-code && exit 1 || true
       - run: make image
-      - run: ./start_loop.sh ${{ matrix.order }} 45
+      - run: ./start_loop.sh ${{ matrix.label }} 90
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence-${{ matrix.label }}
+          path: evidence
+          if-no-files-found: ignore

@@ -1,40 +1,31 @@
 #!/usr/bin/env bash
-# Start and stop the stack many times in one start order; keep all evidence of a start that fails.
+# Start and stop a tuned stack many times. Notes which router link was up first
+# and keeps the router logs of every start that fails.
 set -uo pipefail
-order="$1"; cycles="$2"; fails=0
+label="$1"; cycles="$2"; fails=0; udp_first=0; broken_map=0
+export RL_PROFILE=tuned RL_RERUN_MODE=off
 mkdir -p evidence
+dc() { docker compose --project-directory . -f docker/compose.yaml "$@"; }
 for i in $(seq 1 "$cycles"); do
-  profile=tuned; [ $((i % 2)) = 0 ] && profile=baseline
-  export RL_PROFILE=$profile RL_RUN_DIR=/runs/loop-$i COMPOSE_PROJECT_NAME=rl-loop-$i RL_RERUN_MODE=off
-  dc() { docker compose --project-directory . -f docker/compose.yaml "$@"; }
+  export RL_RUN_DIR=/runs/loop-$i COMPOSE_PROJECT_NAME=rl-loop-$i
   mkdir -p "runs/loop-$i"
-  case "$order" in
-    together) dc up -d >/dev/null 2>&1 ;;
-    base-first) dc up -d --no-deps base >/dev/null 2>&1; sleep 4; dc up -d --no-deps rover >/dev/null 2>&1 ;;
-    rover-first) dc up -d --no-deps rover >/dev/null 2>&1; sleep 4; dc up -d --no-deps base >/dev/null 2>&1 ;;
-  esac
-  ok=1; t0=$(date +%s)
+  dc up -d >/dev/null 2>&1
+  ok=1
   for side in rover base; do
-    # As the tests do: a session made before the local router listens never connects.
     for _ in $(seq 1 150); do dc exec -T "$side" ss -tln 2>/dev/null | grep -q ':7447' && break; sleep 0.2; done
-    out=$(dc exec -T "$side" /opt/rl/ready.sh --timeout 30 2>&1); rc=$?
-    [ $rc = 0 ] || { ok=0; echo "  $side: $(tail -n 1 <<<"$out")"; }
+    out=$(dc exec -T "$side" /opt/rl/ready.sh --timeout 20 2>&1) || { ok=0; echo "  $side: $(tail -n 1 <<<"$out")"; }
   done
-  echo "$order $i $profile $([ $ok = 1 ] && echo READY || echo FAILED) $(( $(date +%s) - t0 ))s load $(cut -d' ' -f1 /proc/loadavg)"
+  base_log="runs/loop-$i/base/zenohd.log"; rover_log="runs/loop-$i/rover/zenohd.log"
+  first=$(sudo grep -a 'New transport link opened' "$base_log" | head -n 1 | grep -oE 'src: (tcp|udp)' | cut -d' ' -f2)
+  [ "$first" = udp ] && udp_first=$((udp_first + 1))
+  unknown=$(sudo grep -ac 'unknown link mapping' "$rover_log")
+  [ "$unknown" -gt 0 ] && broken_map=$((broken_map + 1))
+  echo "$label $i $([ $ok = 1 ] && echo READY || echo FAILED) first link: ${first:-none}, unknown mapping lines: $unknown"
   if [ $ok = 0 ]; then
-    fails=$((fails + 1)); e=evidence/$order-$i-$profile; mkdir -p "$e"
-    for side in rover base; do
-      dc exec -T "$side" ss -tunap > "$e/$side-ss.txt" 2>&1
-      dc exec -T "$side" getent hosts rover > "$e/$side-dns.txt" 2>&1
-      dc logs --no-color "$side" > "$e/$side-container.txt" 2>&1
-      sudo cp "runs/loop-$i/$side/zenohd.log" "$e/$side-zenohd.log"
-    done
-    docker inspect -f '{{.Name}} {{.State.StartedAt}}' $(dc ps -q) > "$e/started.txt"
-    # Does it ever recover, and does a restart of one router help?
-    dc exec -T rover /opt/rl/ready.sh --timeout 45 2>&1 | grep READY | sed 's/^/  45 s later: /'
-    echo "  routers linked (rover log): $(grep -c 'whatami: router' "$e/rover-zenohd.log"), (base log): $(grep -c 'whatami: router' "$e/base-zenohd.log")"
+    fails=$((fails + 1)); mkdir -p "evidence/$label-$i"
+    sudo cp "$base_log" "evidence/$label-$i/base.log"; sudo cp "$rover_log" "evidence/$label-$i/rover.log"
   fi
   dc down -v -t 2 >/dev/null 2>&1
 done
 sudo chown -R "$(id -u)" evidence
-echo "RESULT $order: $fails of $cycles starts failed"
+echo "RESULT $label: $fails of $cycles starts failed; udp first in $udp_first; unknown mapping in $broken_map"
