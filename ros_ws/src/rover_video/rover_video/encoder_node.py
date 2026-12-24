@@ -33,6 +33,13 @@ the picture is scaled to ``low_res_width`` x ``low_res_height``.
 first with a gradual refresh of the picture. A request then asks for a refresh
 cycle, and the low-bitrate interval is ignored.
 
+With ``fec_enabled`` (off by default) every full-stream frame is sent as data
+and parity shards on ``/rl/video/shard`` instead of on ``/rl/video/frames``, so
+the base can rebuild a frame that lost a few. The bitrate target then covers
+the parity too. How much parity there is follows the loss the link monitor
+measures: ``/rl/link/quality/rover``, or with two radios the video radio's
+``/rl/link/radio_health``. Thumbnails are never split.
+
 Message construction and command handling are plain functions/classes so they
 can be unit-tested without a ROS graph.
 """
@@ -48,29 +55,46 @@ from rover_link_common.classes import TopicClass
 from rover_link_common.events import EventWriter, now_ns, stream_path
 from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
-from rover_link_msgs.msg import BitrateCommand, KeyframeRequest, VideoFrame, VideoMode
+from rover_link_msgs.msg import (
+    BitrateCommand,
+    KeyframeRequest,
+    LinkQuality,
+    RadioHealth,
+    VideoFrame,
+    VideoMode,
+    VideoShard,
+)
 
-from rover_video.duplicate import FrameDuplicator, duplicate_limit_for
+from rover_video.duplicate import TUNED_PROFILES, FrameDuplicator, duplicate_limit_for
 from rover_video.keyframe import ForceKeyframeLimiter
 from rover_video.low_rate import LowRateInterval, SmallPicture
 from rover_video.pipeline import KEY_INT_MAX, AccessUnit, EncoderPipeline
 from rover_video.sender import FULL, THUMBNAIL, VideoSender
+from rover_video.shard_qos import SHARD_TOPIC, shard_qos
+from rover_video.shards import AdaptiveParity, ProtectedEncoder, ShardPacer
 
 FRAMES_TOPIC = "/rl/video/frames"
 BITRATE_TOPIC = "/rl/video/bitrate_cmd"
 KEYFRAME_REQUEST_TOPIC = "/rl/video/keyframe_request"
 THUMB_STREAM_TOPIC = "/rl/video/thumb_stream"
 MODE_TOPIC = "/rl/video/mode"
+LINK_QUALITY_TOPIC = "/rl/link/quality/rover"
+RADIO_HEALTH_TOPIC = "/rl/link/radio_health"
+# With two radios the link quality describes the control radio.
+DUAL_PROFILE = "tuned-dual"
+VIDEO_RADIO = "radio24"
 
 # Keyframe interval per profile. The baseline keeps the stock 15 frames (1 s
 # at 15 fps, every access unit in between needs the keyframe as reference);
 # the tuned profile shortens it so a lost frame is concealed for less time
 # even when a keyframe request is itself lost on the lossy link.
-PROFILE_KEY_INT_MAX = {"baseline": 15, "tuned": 10}
+PROFILE_KEY_INT_MAX = {"baseline": 15} | dict.fromkeys(TUNED_PROFILES, 10)
 
 # 60 Hz drain keeps publish latency low without busy-waiting; the encoder
 # produces at 15 fps, so each tick normally finds 0 or 1 access units.
 DRAIN_PERIOD_S = 1.0 / 60.0
+# Runs only while shards wait to be sent.
+PACER_PERIOD_S = 0.001
 
 # The SMPTE source at 16 px/frame fills every target in [150, 2500] kbit/s
 # within 3 % (measured), so a bitrate command is visible in the stack's byte
@@ -122,6 +146,20 @@ def small_picture_summary(small_picture: SmallPicture) -> str:
     )
 
 
+def loss_source(profile: str) -> tuple[type, str]:
+    """The message type and topic with the loss of the link that carries video."""
+    if profile == DUAL_PROFILE:
+        return RadioHealth, RADIO_HEALTH_TOPIC
+    return LinkQuality, LINK_QUALITY_TOPIC
+
+
+def video_loss_pct(msg: LinkQuality | RadioHealth) -> float | None:
+    """The measured loss, or None when the message is about the other radio."""
+    if isinstance(msg, LinkQuality):
+        return float(msg.probe_loss_pct)
+    return float(msg.loss_pct) if msg.radio == VIDEO_RADIO else None
+
+
 def build_video_frame(
     unit: AccessUnit,
     frame_seq: int,
@@ -141,6 +179,28 @@ def build_video_frame(
     return msg
 
 
+def build_video_shards(
+    unit: AccessUnit,
+    frame_seq: int,
+    codec: str,
+    bitrate_kbps: int,
+    shards: list[dict],
+    t_sent_ns: int,
+) -> list[VideoShard]:
+    """Build the ``VideoShard`` messages for one access unit."""
+    return [
+        VideoShard(
+            t_sent_ns=int(t_sent_ns),
+            frame_seq=int(frame_seq),
+            keyframe=bool(unit.keyframe),
+            codec=codec,
+            bitrate_kbps=int(bitrate_kbps),
+            **fields,
+        )
+        for fields in shards
+    ]
+
+
 def video_tx_record(
     unit: AccessUnit,
     frame_seq: int,
@@ -148,8 +208,14 @@ def video_tx_record(
     bitrate_kbps: int,
     t_sent_ns: int,
     stream: str = FULL,
+    shards: list[dict] | None = None,
 ) -> dict:
-    """The ``video_tx.jsonl`` record for one access unit."""
+    """The ``video_tx.jsonl`` record for one access unit.
+
+    ``shards`` are what the frame was sent as, if it was split. ``bytes`` is the
+    size of the frame itself either way.
+    """
+    fec = {"fec_k": shards[0]["k"], "fec_m": shards[0]["m"]} if shards else {}
     return {
         "frame_seq": int(frame_seq),
         "t_capture_ns": int(unit.capture_ns),
@@ -159,6 +225,7 @@ def video_tx_record(
         "bitrate_kbps": int(bitrate_kbps),
         "codec": codec,
         "stream": stream,
+        **fec,
     }
 
 
@@ -235,6 +302,7 @@ class EncoderNode(Node):
         self.declare_parameter("low_rate_key_int", 0)
         self.declare_parameter("low_rate_kbps", 0)
         self.declare_parameter("intra_refresh", False)
+        self.declare_parameter("fec_enabled", False)
         self.declare_parameter("low_res_kbps", 0)
         self.declare_parameter("low_res_width", 320)
         self.declare_parameter("low_res_height", 240)
@@ -287,6 +355,7 @@ class EncoderNode(Node):
                 profile_for(TopicClass.VIDEO_THUMB, profile, THUMB_STREAM_TOPIC),
             ),
         }
+        self._shard_publisher = self.create_publisher(VideoShard, SHARD_TOPIC, shard_qos(profile))
         self._command_subscription = self.create_subscription(
             BitrateCommand,
             BITRATE_TOPIC,
@@ -328,11 +397,21 @@ class EncoderNode(Node):
         self._pipeline.start()
         self._thumbnail_pipeline = EncoderPipeline.for_thumbnails(self._on_pipeline_warning)
         self._thumbnail_pipeline.start()
-        self._sender = VideoSender(
-            self._pipeline, self._thumbnail_pipeline, duplicator, self._send_frame
-        )
-        self._commands = BitrateCommandHandler(self._pipeline, self._bitrate_writer)
-        self._keyframes = ForcedKeyframeHandler(self._pipeline, self._bitrate_writer)
+        self._protected: ProtectedEncoder | None = None
+        if bool(self.get_parameter("fec_enabled").value):
+            self._protected = ProtectedEncoder(self._pipeline)
+            self._parity = AdaptiveParity(self._protected)
+            self._pacer = ShardPacer(self._shard_publisher.publish)
+            self._pacer_timer = self.create_timer(PACER_PERIOD_S, self._send_shards)
+            self._pacer_timer.cancel()
+            message_type, topic = loss_source(profile)
+            self._loss_subscription = self.create_subscription(
+                message_type, topic, self._on_loss, profile_for(TopicClass.LINK, profile, topic)
+            )
+        encoder = self._protected or self._pipeline
+        self._sender = VideoSender(encoder, self._thumbnail_pipeline, duplicator, self._send_frame)
+        self._commands = BitrateCommandHandler(encoder, self._bitrate_writer)
+        self._keyframes = ForcedKeyframeHandler(encoder, self._bitrate_writer)
         self._bitrate_writer.write(
             {"t_ns": now_ns(), "bitrate_kbps": bitrate_kbps, "reason": "startup"}
         )
@@ -353,22 +432,48 @@ class EncoderNode(Node):
             )
         else:
             self.get_logger().info("video duplication: off")
+        if self._protected is not None:
+            self.get_logger().info(
+                f"error correction: {self._protected.ratio:.0%} parity until the loss is measured"
+            )
+        else:
+            self.get_logger().info("error correction: off")
         self._timer = self.create_timer(DRAIN_PERIOD_S, self._drain)
 
     def _send_frame(
         self, stream: str, unit: AccessUnit, frame_seq: int, codec: str, bitrate_kbps: int
     ) -> int:
         t_sent_ns = now_ns()
-        self._frame_publishers[stream].publish(
-            build_video_frame(unit, frame_seq, codec, bitrate_kbps, t_sent_ns)
-        )
+        shards = None
+        if stream == FULL and self._protected is not None:
+            shards = self._protected.split(frame_seq, unit.data)
+            self._pacer.add(
+                build_video_shards(unit, frame_seq, codec, bitrate_kbps, shards, t_sent_ns),
+                t_sent_ns,
+            )
+            if not self._pacer.idle:
+                self._pacer_timer.reset()
+        else:
+            self._frame_publishers[stream].publish(
+                build_video_frame(unit, frame_seq, codec, bitrate_kbps, t_sent_ns)
+            )
         self._video_writer.write(
-            video_tx_record(unit, frame_seq, codec, bitrate_kbps, t_sent_ns, stream)
+            video_tx_record(unit, frame_seq, codec, bitrate_kbps, t_sent_ns, stream, shards)
         )
         return t_sent_ns
 
+    def _send_shards(self) -> None:
+        self._pacer.send_due(now_ns())
+        if self._pacer.idle:
+            self._pacer_timer.cancel()
+
     def _drain(self) -> None:
         self._sender.drain(now_ns())
+
+    def _on_loss(self, msg: LinkQuality | RadioHealth) -> None:
+        loss_pct = video_loss_pct(msg)
+        if loss_pct is not None:
+            self._parity.on_loss(loss_pct, now_ns())
 
     def _on_mode(self, msg: VideoMode) -> None:
         try:
