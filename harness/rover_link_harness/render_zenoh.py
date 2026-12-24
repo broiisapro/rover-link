@@ -8,6 +8,10 @@ with ``qos.publication`` entries: one per traffic class (all its topics) and
 one per per-topic override, keyed on the rmw_zenoh key expressions
 ``<domain>/<topic>/<type>/<hash>`` matched as ``*/rl/<topic>/**``.
 
+The ``tuned-dual`` profile is ``tuned`` on two radios. Its router file is a copy
+and its session file differs only in the rendered block, so both are written
+from the tuned ones and cannot drift apart.
+
 Everything outside the markers is left byte-identical, so the rest of the
 session file stays reviewable against the stock rmw_zenoh 0.2.11 config and
 later transport tuning survives a re-render. The baseline profile is never
@@ -161,30 +165,37 @@ def render_session_text(template: str, qos: dict, topics: Iterable[dict]) -> str
     return replace_rendered_block(template, render_block(publication_entries(qos, topics)))
 
 
-def load_inputs(repo_root: Path = REPO_ROOT) -> tuple[dict, list[dict]]:
-    qos_path = repo_root / "configs" / "profiles" / "tuned" / "qos_profiles.yaml"
-    qos = yaml.safe_load(qos_path.read_text())
-    topics = yaml.safe_load((repo_root / "configs" / "topics.yaml").read_text())["topics"]
-    return qos, topics
+def load_inputs(repo_root: Path = REPO_ROOT, profile: str = "tuned") -> tuple[dict, list[dict]]:
+    qos_path = repo_root / "configs" / "profiles" / profile / "qos_profiles.yaml"
+    qos = yaml.safe_load(qos_path.read_text(encoding="utf-8"))
+    topics = yaml.safe_load((repo_root / "configs" / "topics.yaml").read_text(encoding="utf-8"))
+    return qos, topics["topics"]
+
+
+def render_files(repo_root: Path = REPO_ROOT) -> dict[Path, str]:
+    """The text of every generated Zenoh file."""
+    profiles = repo_root / "configs" / "profiles"
+    template = (profiles / "tuned" / "zenoh_session.json5").read_text(encoding="utf-8")
+    rendered = {
+        profiles / profile / "zenoh_session.json5": render_session_text(
+            template, *load_inputs(repo_root, profile)
+        )
+        for profile in ("tuned", "tuned-dual")
+    }
+    router = (profiles / "tuned" / "zenoh_router.json5").read_text(encoding="utf-8")
+    rendered[profiles / "tuned-dual" / "zenoh_router.json5"] = router
+    return rendered
 
 
 def main(**options: object) -> int:
     repo_root = Path(str(options.get("repo_root", REPO_ROOT)))
-    qos, topics = load_inputs(repo_root)
-    tuned_path = repo_root / "configs" / "profiles" / "tuned" / "zenoh_session.json5"
+    for path, text in render_files(repo_root).items():
+        changed = not path.is_file() or path.read_text(encoding="utf-8") != text
+        if changed:
+            path.write_text(text, encoding="utf-8")
+        print(f"{'RENDERED' if changed else 'UNCHANGED'}: {path.relative_to(repo_root)}")
+
     baseline_path = repo_root / "configs" / "profiles" / "baseline" / "zenoh_session.json5"
-
-    template = tuned_path.read_text(encoding="utf-8")
-    rendered = render_session_text(template, qos, topics)
-    entries = publication_entries(qos, topics)
-    if rendered != template:
-        tuned_path.write_text(rendered, encoding="utf-8")
-        label = tuned_path.relative_to(repo_root)
-        print(f"RENDERED: {label} ({len(entries)} publication entries)")
-    else:
-        label = tuned_path.relative_to(repo_root)
-        print(f"UNCHANGED: {label} ({len(entries)} publication entries)")
-
     if not baseline_path.is_file():
         raise FileNotFoundError(f"baseline session config not found: {baseline_path}")
     return 0

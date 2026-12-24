@@ -1,0 +1,27 @@
+# Zenoh router endpoints for two radios. Everything else is like `tuned`.
+#
+# Zenoh picks the link of a message by reliability first and then by priority.
+# A TCP link is the reliable one and a UDP link the best-effort one, so each
+# endpoint only names the priorities it carries (`prio=first-last`, 1 is the most
+# urgent). Together with the priorities in qos_profiles.yaml that gives:
+#
+#   radio900  estop, teleop, telemetry, link, video_thumb, the radio900 probe
+#   radio24   science, video, the radio24 probe
+#
+# The order matters: the router connects one endpoint after the other, and its
+# first routing messages use the first one, so radio900 over TCP comes first.
+#
+# An endpoint cannot also say `rel=`. That needs a ';', and ZENOH_CONFIG_OVERRIDE
+# is split at every ';'.
+base_router_connect:
+  - tcp/rover-radio900:7447?prio=1-4#so_sndbuf=32768
+  - udp/rover-radio900:7447?prio=1-5#so_sndbuf=32768
+  - tcp/rover-radio24:7447?prio=5-7#so_sndbuf=32768
+  - udp/rover-radio24:7447?prio=6-7#so_sndbuf=32768
+
+rover_router_listen:
+  - tcp/[::]:7447#so_sndbuf=32768
+  - udp/[::]:7447#so_sndbuf=32768
+
+base_router_listen:
+  - tcp/[::]:7447
