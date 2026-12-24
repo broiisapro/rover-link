@@ -9,13 +9,16 @@ or GStreamer here.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from rover_video import fec
 from rover_video.receiver import RESTART_FRAMES
 
 DATA_SHARDS = 8
+# Until the link has been measured.
 PARITY_SHARDS = 2
+PARITY_PERIOD_NS = 1_000_000_000
 
 # A frame that is not complete two frame intervals (15 fps) after its first
 # shard is given up. Newer frames wait that long at most, because the decoder
@@ -58,6 +61,10 @@ class ProtectedEncoder:
     def codec(self) -> str:
         return self._encoder.codec
 
+    def set_parity(self, m: int) -> None:
+        self.m = m
+        self.set_bitrate(self.bitrate_kbps)
+
     def set_bitrate(self, bitrate_kbps: int) -> None:
         self.bitrate_kbps = int(bitrate_kbps)
         share = self.bitrate_kbps * DATA_SHARDS // (DATA_SHARDS + self.m)
@@ -68,6 +75,35 @@ class ProtectedEncoder:
 
     def drain(self) -> list[Any]:
         return self._encoder.drain()
+
+
+def parity_for_loss(loss_pct: float) -> int:
+    """Parity shards for a measured loss: twice the loss, at most half the data.
+
+    The link monitor counts a probe as lost when it or its echo is, so the
+    number covers both directions and is nearly twice the loss of one. Used as
+    it is, it leaves a margin for bursts and for the few probes it rests on.
+    """
+    return math.ceil(DATA_SHARDS * min(0.5, 2 * loss_pct / 100))
+
+
+class AdaptiveParity:
+    """Lets the parity follow the measured loss, at most once a second."""
+
+    def __init__(self, encoder: ProtectedEncoder) -> None:
+        self._encoder = encoder
+        self._changed_ns: int | None = None
+
+    def on_loss(self, loss_pct: float, now_ns: int) -> None:
+        """Take one measurement; one that comes too soon or is no number is ignored."""
+        if not math.isfinite(loss_pct) or loss_pct < 0:
+            return
+        if self._changed_ns is not None and now_ns - self._changed_ns < PARITY_PERIOD_NS:
+            return
+        m = parity_for_loss(loss_pct)
+        if m != self._encoder.m:
+            self._encoder.set_parity(m)
+            self._changed_ns = now_ns
 
 
 class ShardedFrame:

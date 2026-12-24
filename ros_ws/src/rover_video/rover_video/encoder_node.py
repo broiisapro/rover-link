@@ -36,7 +36,8 @@ cycle, and the low-bitrate interval is ignored.
 With ``fec_enabled`` (off by default) every full-stream frame is sent as data
 and parity shards on ``/rl/video/shard`` instead of on ``/rl/video/frames``, so
 the base can rebuild a frame that lost a few. The bitrate target then covers
-the parity too. Thumbnails are never split.
+the parity too. How much parity there is follows the loss the link monitor
+measures (``/rl/link/quality/rover``). Thumbnails are never split.
 
 Message construction and command handling are plain functions/classes so they
 can be unit-tested without a ROS graph.
@@ -56,6 +57,7 @@ from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import (
     BitrateCommand,
     KeyframeRequest,
+    LinkQuality,
     VideoFrame,
     VideoMode,
     VideoShard,
@@ -67,13 +69,14 @@ from rover_video.low_rate import LowRateInterval, SmallPicture
 from rover_video.pipeline import KEY_INT_MAX, AccessUnit, EncoderPipeline
 from rover_video.sender import FULL, THUMBNAIL, VideoSender
 from rover_video.shard_qos import SHARD_TOPIC, shard_qos
-from rover_video.shards import DATA_SHARDS, ProtectedEncoder, split_frame
+from rover_video.shards import DATA_SHARDS, AdaptiveParity, ProtectedEncoder, split_frame
 
 FRAMES_TOPIC = "/rl/video/frames"
 BITRATE_TOPIC = "/rl/video/bitrate_cmd"
 KEYFRAME_REQUEST_TOPIC = "/rl/video/keyframe_request"
 THUMB_STREAM_TOPIC = "/rl/video/thumb_stream"
 MODE_TOPIC = "/rl/video/mode"
+LINK_QUALITY_TOPIC = "/rl/link/quality/rover"
 
 # Keyframe interval per profile. The baseline keeps the stock 15 frames (1 s
 # at 15 fps, every access unit in between needs the keyframe as reference);
@@ -369,6 +372,13 @@ class EncoderNode(Node):
         self._protected: ProtectedEncoder | None = None
         if bool(self.get_parameter("fec_enabled").value):
             self._protected = ProtectedEncoder(self._pipeline)
+            self._parity = AdaptiveParity(self._protected)
+            self._quality_subscription = self.create_subscription(
+                LinkQuality,
+                LINK_QUALITY_TOPIC,
+                self._on_link_quality,
+                profile_for(TopicClass.LINK, profile, LINK_QUALITY_TOPIC),
+            )
         encoder = self._protected or self._pipeline
         self._sender = VideoSender(encoder, self._thumbnail_pipeline, duplicator, self._send_frame)
         self._commands = BitrateCommandHandler(encoder, self._bitrate_writer)
@@ -395,7 +405,8 @@ class EncoderNode(Node):
             self.get_logger().info("video duplication: off")
         if self._protected is not None:
             self.get_logger().info(
-                f"error correction: {DATA_SHARDS} data and {self._protected.m} parity shards"
+                f"error correction: {DATA_SHARDS} data shards, {self._protected.m} parity "
+                "shards until the loss is measured"
             )
         else:
             self.get_logger().info("error correction: off")
@@ -421,6 +432,9 @@ class EncoderNode(Node):
 
     def _drain(self) -> None:
         self._sender.drain(now_ns())
+
+    def _on_link_quality(self, msg: LinkQuality) -> None:
+        self._parity.on_loss(float(msg.probe_loss_pct), now_ns())
 
     def _on_mode(self, msg: VideoMode) -> None:
         try:

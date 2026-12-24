@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import os
 import random
+from itertools import pairwise
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from rover_video.shards import (
     DATA_SHARDS,
     DEADLINE_NS,
+    PARITY_SHARDS,
+    AdaptiveParity,
     ProtectedEncoder,
     ShardAssembler,
+    parity_for_loss,
     split_frame,
 )
 
@@ -179,3 +185,70 @@ def test_a_protected_encoder_still_acts_like_one() -> None:
     assert protected.drain() == ["unit"]
     assert protected.force_keyframe() is True
     assert encoder.forced == 1
+
+
+@pytest.mark.parametrize(
+    ("loss_pct", "m"),
+    [(0.0, 0), (0.1, 1), (6.25, 1), (6.3, 2), (12.5, 2), (18.7, 3), (19.0, 4), (25.0, 4)]
+    + [(25.1, 4), (60.0, 4), (100.0, 4)],
+)
+def test_parity_is_twice_the_loss_and_at_most_half_the_data(loss_pct: float, m: int) -> None:
+    assert parity_for_loss(loss_pct) == m
+
+
+def test_parity_changes_at_most_once_a_second() -> None:
+    encoder = FakeEncoder()
+    protected = ProtectedEncoder(encoder)
+    parity = AdaptiveParity(protected)
+    changes = []
+    # The measurement comes twice a second and jumps every time.
+    for step in range(20):
+        t_ns = step * 500 * MS
+        before = protected.m
+        parity.on_loss(25.0 if step % 4 < 2 else 0.0, t_ns)
+        if protected.m != before:
+            changes.append(t_ns)
+    assert len(changes) >= 5
+    assert min(b - a for a, b in pairwise(changes)) >= 1000 * MS
+
+
+def test_a_held_back_change_uses_the_newest_measurement() -> None:
+    protected = ProtectedEncoder(FakeEncoder())
+    parity = AdaptiveParity(protected)
+    parity.on_loss(0.0, 0)
+    parity.on_loss(25.0, 400 * MS)
+    parity.on_loss(6.0, 900 * MS)
+    assert protected.m == 0
+    parity.on_loss(6.0, 1000 * MS)
+    assert protected.m == 1
+
+
+def test_parity_stays_as_it_is_until_something_is_measured() -> None:
+    protected = ProtectedEncoder(FakeEncoder())
+    parity = AdaptiveParity(protected)
+    assert protected.m == PARITY_SHARDS
+    for nonsense in (float("nan"), -1.0, float("inf")):
+        parity.on_loss(nonsense, 0)
+    assert protected.m == PARITY_SHARDS
+
+
+def test_the_encoder_gets_what_the_parity_leaves() -> None:
+    encoder = FakeEncoder()
+    protected = ProtectedEncoder(encoder, m=0)
+    assert encoder.bitrate_kbps == 900
+    protected.set_parity(4)
+    assert (protected.bitrate_kbps, encoder.bitrate_kbps) == (900, 600)
+
+
+def test_the_encoder_side_has_no_ground_truth() -> None:
+    """Parity may follow what the link monitor measured, never the emulator."""
+    for key in os.environ:
+        assert not key.startswith("RL_COND_"), f"ground truth env {key}"
+        assert "NETEM" not in key.upper(), f"ground truth env {key}"
+    package = Path(__file__).resolve().parents[1] / "rover_video"
+    sources = sorted(package.rglob("*.py"))
+    assert sources
+    for path in sources:
+        text = path.read_text(encoding="utf-8")
+        for token in ("RL_COND", "NETEM", "condition.json"):
+            assert token not in text, f"{path.name} mentions {token}"
