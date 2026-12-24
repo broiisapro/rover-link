@@ -850,11 +850,15 @@
         config: { congestion_control: "block", priority: "data" },
       },
       {
-        key_exprs: ["*/rl/video/frames/**"],
+        key_exprs: ["*/rl/video/thumb_stream/**"],
+        config: { congestion_control: "drop", priority: "data" },
+      },
+      {
+        key_exprs: ["*/rl/video/frames/**", "*/rl/video/shard/**"],
         config: { congestion_control: "drop", priority: "data_low" },
       },
       {
-        key_exprs: ["*/rl/video/receiver_report/**", "*/rl/video/stats/**", "*/rl/video/bitrate_cmd/**", "*/rl/video/thumb/**", "*/rl/video/keyframe_request/**", "*/rl/link/probe/rover/**", "*/rl/link/probe/base/**", "*/rl/link/echo/rover/**", "*/rl/link/echo/base/**", "*/rl/link/quality/rover/**", "*/rl/link/quality/base/**", "*/rl/budget/allocation/**"],
+        key_exprs: ["*/rl/video/receiver_report/**", "*/rl/video/stats/**", "*/rl/video/bitrate_cmd/**", "*/rl/video/thumb/**", "*/rl/video/keyframe_request/**", "*/rl/link/probe/rover/**", "*/rl/link/probe/base/**", "*/rl/link/echo/rover/**", "*/rl/link/echo/base/**", "*/rl/link/quality/rover/**", "*/rl/link/quality/base/**", "*/rl/budget/allocation/**", "*/rl/link/radio_health/**", "*/rl/video/mode/**", "*/rl/link/probe_radio900/**", "*/rl/link/probe_radio24/**"],
         config: { congestion_control: "drop", priority: "interactive_low" },
       },
       {

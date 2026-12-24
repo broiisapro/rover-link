@@ -1,0 +1,11 @@
+# Runs the rover on the image with Nav2 and starts the autonomy nodes there.
+# Layered over compose.yaml, after `make image-nav`:
+#   uv run rover-link up --profile tuned --compose docker/compose.nav.yaml
+#
+# The base stays on the main image: it needs only the messages, not Nav2.
+
+services:
+  rover:
+    image: ${RL_NAV_IMAGE:-rover-link:nav}
+    environment:
+      RL_EXTRA_LAUNCH: ${RL_EXTRA_LAUNCH:-rover_autonomy autonomy.launch.py}
