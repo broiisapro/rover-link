@@ -190,6 +190,71 @@ def test_failsafes_are_judged_up_to_the_end_of_the_window():
     assert after_the_end.late == [61 * s]
 
 
+def _delivery_by_second(
+    tx: list[dict], rx: list[dict], t_lo_ns: int, t_hi_ns: int, t_grace_ns: int
+) -> str:
+    """Describe telemetry delivery for each second of the window, by send time.
+
+    Each second reads ``delivered/sent@worst delay in seconds``. A stall is a
+    run of seconds with nothing delivered; a slow drain keeps delivering while
+    the delay climbs, or delivers after ``t_grace_ns``, too late to count.
+    """
+    first_recv: dict[int, int] = {}
+    for record in rx:
+        seq, t_recv_ns = record["seq"], record["t_recv_ns"]
+        first_recv[seq] = min(t_recv_ns, first_recv.get(seq, t_recv_ns))
+    seconds = max(1, (t_hi_ns - t_lo_ns) // 1_000_000_000)
+    sent = [0] * seconds
+    delays: list[list[float]] = [[] for _ in range(seconds)]
+    too_late = 0
+    for record in _window(tx, t_lo_ns, t_hi_ns):
+        # The sleep overshoots by a few ms; those sends join the last second.
+        second = min((record["t_sent_ns"] - t_lo_ns) // 1_000_000_000, seconds - 1)
+        sent[second] += 1
+        t_recv_ns = first_recv.get(record["seq"])
+        if t_recv_ns is None:
+            continue
+        if t_recv_ns > t_grace_ns:
+            too_late += 1
+        else:
+            delays[second].append((t_recv_ns - record["t_sent_ns"]) / 1e9)
+
+    longest = run = 0
+    for count, arrived in zip(sent, delays, strict=True):
+        run = run + 1 if count and not arrived else 0
+        longest = max(longest, run)
+    worst = max((max(arrived) for arrived in delays if arrived), default=float("nan"))
+    cells = [
+        f"{len(arrived)}/{count}@{max(arrived):.1f}" if arrived else f"0/{count}@-"
+        for count, arrived in zip(sent, delays, strict=True)
+    ]
+    rows = [
+        f"  {start:2d} s: " + " ".join(cells[start : start + 10]) for start in range(0, seconds, 10)
+    ]
+    header = (
+        "telemetry by second sent (delivered/sent@worst delay in s): longest run "
+        f"with nothing delivered {longest} s, worst delay {worst:.1f} s, "
+        f"{too_late} arrived too late to count"
+    )
+    return "\n".join([header, *rows])
+
+
+def test_delivery_by_second_tells_a_stall_from_a_slow_drain():
+    s = 1_000_000_000
+    tx = [{"seq": i, "t_sent_ns": i * s // 2} for i in range(8)]
+
+    def describe(delays: dict[int, float]) -> str:
+        rx = [{"seq": i, "t_recv_ns": tx[i]["t_sent_ns"] + int(d * s)} for i, d in delays.items()]
+        return _delivery_by_second(tx, rx, 0, 4 * s, 5 * s)
+
+    stalled = describe({0: 0.1, 1: 0.1, 6: 0.1})
+    assert "nothing delivered 2 s, worst delay 0.1 s, 0 arrived" in stalled
+    assert stalled.endswith("2/2@0.1 0/2@- 0/2@- 1/2@0.1")
+    draining = describe({i: 0.5 * i for i in range(8)})
+    assert "nothing delivered 1 s, worst delay 2.5 s, 2 arrived" in draining
+    assert draining.endswith("2/2@0.5 2/2@1.5 2/2@2.5 0/2@-")
+
+
 @pytest.mark.docker
 def test_tuned_session_survives_loaded_lossy_link():
     env, host_run_dir = _make_env()
@@ -237,6 +302,7 @@ def test_tuned_session_survives_loaded_lossy_link():
     t_grace_ns = t_hi_ns + int(GRACE_S * 1e9)
     on_time = [record for record in telemetry_rx if record["t_recv_ns"] <= t_grace_ns]
     delivered = metrics.delivery_ratio(telemetry_tx, on_time, t_lo_ns, t_hi_ns)
+    by_second = _delivery_by_second(telemetry_tx, telemetry_rx, t_lo_ns, t_hi_ns, t_grace_ns)
     failsafes = _judge_failsafes(estop, t_apply_ns, t_hi_ns, t_stop_ns)
     in_window_losses = [record for record in losses if record["t_ns"] >= t_apply_ns]
 
@@ -244,7 +310,8 @@ def test_tuned_session_survives_loaded_lossy_link():
         f"session stability: telemetry {len(sent)} sent, delivery {delivered:.3f}, "
         f"video frames {len(video_rx)}, session_lost {len(losses)}, "
         f"failsafe engagements {len(failsafes.judged)} "
-        f"(+{len(failsafes.late)} after the window, not judged)"
+        f"(+{len(failsafes.late)} after the window, not judged)\n"
+        f"{by_second}"
     )
 
     assert not in_window_losses, (
@@ -257,7 +324,8 @@ def test_tuned_session_survives_loaded_lossy_link():
     )
     assert len(sent) > 0, "the rover published no telemetry during the window"
     assert delivered >= TELEMETRY_MIN, (
-        f"telemetry delivery {delivered:.3f} is below {TELEMETRY_MIN} over {WINDOW_S:.0f} s"
+        f"telemetry delivery {delivered:.3f} is below {TELEMETRY_MIN} over {WINDOW_S:.0f} s\n"
+        f"{by_second}"
     )
     assert not failsafes.stuck, (
         f"the heartbeat watchdog engaged and never re-armed: {failsafes.stuck}"
