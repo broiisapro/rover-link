@@ -22,7 +22,7 @@ Matrix YAML schema, documented at the top of every file in
         delay_ms: int
         jitter_ms: int = 0
         rate_kbit: int | null  # null = no cap
-        limit_pkts: int | null # null = derived from the rate
+        limit_pkts: int | null # null = 100 ms of bytes, see impair/netem.py
     profiles: [baseline, tuned]
     variants:                  # optional: a profile with some settings changed
       - {name: key3, profile: tuned, params: {encoder_node: {key_int_max: 3}}}

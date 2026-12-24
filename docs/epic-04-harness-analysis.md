@@ -72,8 +72,9 @@ Appended after the quiet-machine audits of 20–23 October 2026 and the harness 
 
 ## Queue note (24 December 2026)
 
-Until this change a rate-capped condition also dropped packets that it did not ask for. netem's `limit` counts packets, and among them those that only wait out their delay. The default limit was computed from the rate alone, so with 300 ms of delay a cap of 1000 kbit/s passed 33 packets a second, whatever their size. In the emulated link, 120 packets of 150 bytes a second, 15 % of that rate, lost 73 %.
+Until this change a rate-capped condition also dropped packets that it did not ask for. netem's `limit` counts packets, and among them those that only wait out their delay. The default limit was computed from the rate alone, so with 300 ms of delay a cap of 1000 kbit/s passed 33 packets a second, whatever their size. With nothing else on the link, every rate-capped condition of the quick and full sweeps lost 48 to 94 % of a stream of small packets at half its rate.
 
-- netem now applies delay and loss only. The rate limit is a `tbf` below it, whose queue counts the bytes that wait for the link. Its size follows the old rule: 100 ms, at least ten full packets.
+- netem now applies delay and loss only. The rate limit is a `tbf` below it, whose queue counts the bytes that wait for the link. Its size follows the old rule: 100 ms, at least ten full packets. `tc` reports it back, so every `condition.json` records it (`tbf`, `lat` in microseconds).
+- At half its rate a capped condition now loses nothing. Above the rate, packets first wait for about 100 ms and then drop. `tests/integration/test_netem_apply.py` checks both for every capped condition with the real `tc`.
 - An explicit `limit_pkts` still means netem's own rate and limit.
 - **Numbers measured before this change don't compare with later ones** at any condition with a rate cap, the October audits above included. Both profiles were affected. `readback_ok` is false for such cells when they are analysed again.
