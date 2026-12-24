@@ -1,0 +1,61 @@
+# Replays a schedule of link conditions while a stack runs. Layered over
+# compose.yaml; RL_SCHEDULE_DIR is the folder with schedule.jsonl:
+#   RL_SCHEDULE_DIR=./schedules/<run> docker compose --project-directory . \
+#     -f docker/compose.yaml -f docker/compose.trace.yaml up -d
+#
+# impair-rover and impair-base each share the network of their side, so the
+# netem queue they change is the one that side sends through. They wait for
+# /schedule/start.json (the time of step 0), write /schedule/player_log_<side>.jsonl
+# and remove the queue when they are stopped.
+#
+# The nodes must not be able to read what is about to happen to the link:
+# - RL_SCHEDULE_DIR must be outside runs/ and configs/, which rover and base
+#   mount as a whole.
+# - configs/scenarios says when a scenario's outage comes, so it is covered by an
+#   empty folder there.
+
+x-hide-scenarios: &hide-scenarios
+  volumes:
+    - type: tmpfs
+      target: /opt/rl/configs/scenarios
+      read_only: true
+
+x-player: &player
+  image: ${RL_IMAGE:-rover-link:dev}
+  platform: linux/arm64
+  init: true
+  cap_add:
+    - NET_ADMIN
+  volumes:
+    - type: bind
+      source: ${RL_SCHEDULE_DIR:?set it to the folder with schedule.jsonl, outside runs/}
+      target: /schedule
+      bind:
+        create_host_path: false
+
+services:
+  rover:
+    <<: *hide-scenarios
+
+  base:
+    <<: *hide-scenarios
+
+  impair-rover:
+    <<: *player
+    network_mode: service:rover
+    entrypoint:
+      - rl-trace-player
+      - /schedule/schedule.jsonl
+      - --start-file=/schedule/start.json
+      - --log=/schedule/player_log_rover.jsonl
+      - --peer=base
+
+  impair-base:
+    <<: *player
+    network_mode: service:base
+    entrypoint:
+      - rl-trace-player
+      - /schedule/schedule.jsonl
+      - --start-file=/schedule/start.json
+      - --log=/schedule/player_log_base.jsonl
+      - --peer=rover
