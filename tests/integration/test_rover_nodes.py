@@ -175,25 +175,69 @@ def test_streams_validate_against_frozen_schemas(stack):
                 model.model_validate(record)
 
 
-def _wait_for_motion(stack, moving: bool, timeout_s: float = 20.0) -> dict[str, str]:
+def _set_param(stack, name: str, value: str) -> str:
+    result = stack.exec("base", "ros2", "param", "set", "/driver_node", name, value, timeout=60.0)
+    return result.stdout + result.stderr
+
+
+def _wait_for_motion(stack, moving: bool, timeout_s: float) -> dict[str, str]:
+    """Rover state once it drives, or once it stands still."""
     deadline = time.monotonic() + timeout_s
     fields: dict[str, str] = {}
     while time.monotonic() < deadline:
         fields = _state_fields(stack, "rover")
-        if "v" in fields and moving == (float(fields["v"]) != 0.0 or float(fields["w"]) != 0.0):
+        still = float(fields.get("v", "nan")) == 0.0 and float(fields.get("w", "nan")) == 0.0
+        if fields.get("estop_state") == "0" and still is not moving:
             return fields
-    raise AssertionError(f"expected moving={moving}; the rover says {fields}")
+        time.sleep(0.5)
+    raise AssertionError(f"rover is not {'moving' if moving else 'still'}: {fields}")
+
+
+@pytest.mark.docker
+def test_held_drive_stands_still_until_released(stack):
+    """Longer than the default drive's longest stop, so a pause can't pass as a hold."""
+    _wait_for_estop_state(stack, "rover", expected=0, timeout_s=20.0)
+
+    assert "successful" in _set_param(stack, "hold_drive", "true")
+    held = _wait_for_motion(stack, moving=False, timeout_s=15.0)
+    time.sleep(5.0)
+    later = _state_fields(stack, "rover")
+    assert (later["x"], later["y"], later["yaw"]) == (held["x"], held["y"], held["yaw"])
+
+    assert "successful" in _set_param(stack, "hold_drive", "false")
+    _wait_for_motion(stack, moving=True, timeout_s=15.0)
+
+
+@pytest.mark.docker
+def test_drive_is_chosen_at_startup_only(stack):
+    assert "read once at startup" in _set_param(stack, "teleop_profile", "ridge_occlusion")
+
+    unknown = stack.exec(
+        "base",
+        "ros2",
+        "run",
+        "rover_teleop",
+        "driver_node",
+        "--ros-args",
+        "-r",
+        "__node:=driver_node_unknown_drive",
+        "-p",
+        "teleop_profile:=nowhere",
+        timeout=60.0,
+    )
+    assert unknown.returncode != 0
+    assert "unknown drive 'nowhere'" in unknown.stdout + unknown.stderr
 
 
 @pytest.mark.docker
 def test_rover_stands_still_without_commands_while_heartbeats_arrive(stack):
     _wait_for_estop_state(stack, "rover", expected=0, timeout_s=20.0)
-    _wait_for_motion(stack, moving=True)
+    _wait_for_motion(stack, moving=True, timeout_s=20.0)
 
     paused = stack.exec("base", "pkill", "-STOP", "-f", "driver_node")
     assert paused.returncode == 0, paused.stderr
     try:
-        _wait_for_motion(stack, moving=False)
+        _wait_for_motion(stack, moving=False, timeout_s=20.0)
         for _ in range(4):
             fields = _state_fields(stack, "rover")
             assert float(fields["v"]) == float(fields["w"]) == 0.0, fields
@@ -201,7 +245,7 @@ def test_rover_stands_still_without_commands_while_heartbeats_arrive(stack):
     finally:
         stack.exec("base", "pkill", "-CONT", "-f", "driver_node")
 
-    _wait_for_motion(stack, moving=True)
+    _wait_for_motion(stack, moving=True, timeout_s=20.0)
 
 
 @pytest.mark.docker
