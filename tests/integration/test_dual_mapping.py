@@ -90,6 +90,7 @@ def _traffic_of(stack: Compose, side: str, nodes: tuple[str, ...]) -> dict[str, 
 
 
 VIDEO = ("encoder_node",)
+SCIENCE = ("science_node",)
 
 
 @pytest.mark.docker
@@ -98,9 +99,9 @@ VIDEO = ("encoder_node",)
     [
         ("rover", VIDEO, (), "radio24", 20_000),
         ("base", ("driver_node", "heartbeat_node"), (), "radio900", 1_000),
-        # The video rate goes up and down by more than these two send.
-        ("rover", ("science_node",), VIDEO, "radio24", 1_000),
-        ("rover", ("sim_node",), VIDEO, "radio900", 500),
+        # Video, and one science sample more or less, would hide what these send.
+        ("rover", SCIENCE, VIDEO, "radio24", 1_000),
+        ("rover", ("sim_node",), VIDEO + SCIENCE, "radio900", 500),
     ],
     ids=["video", "teleop-and-heartbeats", "science", "telemetry"],
 )
