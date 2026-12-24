@@ -67,6 +67,43 @@ print(";".join(parts))
 PY
 )"
 
+# Wait until every peer name the router connects to resolves. Both containers
+# start at the same moment, so the base can be ahead of the rover's DNS entry.
+# Zenoh retries a tcp/ address whose name does not resolve yet, but for a udp/
+# address it gives up and the router exits, which leaves the side without a
+# router for good.
+python3 - "$endpoints_config" "$side" <<'PY'
+import re
+import socket
+import sys
+import time
+
+import yaml
+
+TIMEOUT_S = 30.0
+
+path, side = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as handle:
+    endpoints = yaml.safe_load(handle).get(f"{side}_router_connect") or []
+# "udp/rover:7447?rel=0#so_sndbuf=32768" -> "rover"
+addresses = [re.split(r"[?#]", url.split("/", 1)[1])[0] for url in endpoints]
+hosts = {address.rpartition(":")[0].strip("[]") for address in addresses}
+started = time.monotonic()
+for host in sorted(hosts):
+    waited = False
+    while True:
+        try:
+            socket.getaddrinfo(host, None)
+            break
+        except socket.gaierror as error:
+            if time.monotonic() - started >= TIMEOUT_S:
+                sys.exit(f"entrypoint: {host!r} did not resolve within {TIMEOUT_S:.0f} s: {error}")
+            waited = True
+            time.sleep(0.1)
+    if waited:
+        print(f"entrypoint: waited {time.monotonic() - started:.1f} s for the name {host!r}")
+PY
+
 # The router runs in its own session so signals reach the whole ros2-run
 # process group. RUST_LOG at zenoh_transport=debug is what makes the router
 # log the transport open/close lines the scraper below matches.

@@ -263,6 +263,39 @@ def profile_stack(request) -> ProfileStack:
 
 
 @pytest.mark.docker
+@pytest.mark.parametrize("profile", ["baseline", "tuned"])
+def test_base_can_start_before_the_rover(profile):
+    """Compose starts both at once, so either can be first by a moment.
+
+    Without the wait in the entrypoint, the router of a tuned base that is
+    first exits, because it looks up ``rover`` before that name exists.
+    """
+    run_name = f"it-order-{uuid.uuid4().hex[:8]}"
+    run_dir = REPO_ROOT / "runs" / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.update(
+        COMPOSE_PROJECT_NAME=f"rl-it-order-{random.randrange(0, 1 << 32):08x}",
+        RL_PROFILE=profile,
+        RL_RUN_DIR=f"/runs/{run_name}",
+        RL_RERUN_MODE="off",
+    )
+    stack = ProfileStack(profile=profile, env=env, run_dir=run_dir)
+    try:
+        for side in ("base", "rover"):
+            up = stack.compose("up", "-d", "--no-deps", side, timeout=300.0)
+            assert up.returncode == 0, up.stderr
+            time.sleep(3.0)
+        try:
+            stack.wait_for_ready()
+        except AssertionError as error:
+            logs = stack.compose("logs", "--no-color", "--tail", "20", "base").stdout
+            raise AssertionError(f"{error}\nbase container:\n{logs}") from error
+    finally:
+        stack.compose("down", "-v", "--remove-orphans", timeout=300.0)
+
+
+@pytest.mark.docker
 def test_rover_topics_visible_from_base(profile_stack):
     deadline = time.monotonic() + 15.0
     listed: set[str] = set()
