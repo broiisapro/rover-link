@@ -8,11 +8,16 @@ import re
 import shutil
 from pathlib import Path
 
+import pytest
 import yaml
 from rover_link_harness import render_zenoh
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-STOCK_SESSION_SHA256 = "33cece505c521dfaf4c882f406e76ec0f7b14efe65b948ac9cdd984c8e6f1483"
+STOCK_VERSION = "0.2.13"
+STOCK_SHA256 = {
+    "zenoh_router.json5": "90bbf30c39f71dea03edced999ebe990dde4f182c08f1cbf4aca085c3f04d62e",
+    "zenoh_session.json5": "23a4e30012675a42a0fcceb7bafb906328f162565d731dcae85e0202c5b1f48b",
+}
 
 
 def _inputs() -> tuple[dict, list[dict]]:
@@ -143,12 +148,22 @@ def test_rendered_block_is_the_only_qos_override():
     assert generated == block
 
 
-def test_baseline_session_is_the_untouched_stock_copy():
-    baseline = render_zenoh.BASELINE_SESSION_PATH.read_bytes()
-    assert hashlib.sha256(baseline).hexdigest() == STOCK_SESSION_SHA256
+@pytest.mark.parametrize("name", sorted(STOCK_SHA256))
+def test_baseline_is_the_untouched_stock_copy(name):
+    baseline = render_zenoh.BASELINE_SESSION_PATH.with_name(name).read_bytes()
+    assert hashlib.sha256(baseline).hexdigest() == STOCK_SHA256[name]
     text = baseline.decode("utf-8")
     assert render_zenoh.BEGIN_MARKER not in text
     assert render_zenoh.END_MARKER not in text
+
+
+def test_image_pins_the_zenoh_version_of_the_stock_copy():
+    packages = (REPO_ROOT / "docker" / "apt-packages.txt").read_text(encoding="utf-8").split()
+    zenoh = {name for name in packages if "zenoh" in name}
+    assert zenoh == {
+        f"ros-jazzy-rmw-zenoh-cpp={STOCK_VERSION}-*",
+        f"ros-jazzy-zenoh-cpp-vendor={STOCK_VERSION}-*",
+    }
 
 
 def test_main_renders_the_tuned_profiles_only(tmp_path):

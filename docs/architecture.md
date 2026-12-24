@@ -85,7 +85,15 @@ Defined like the topics above, with nothing publishing them yet and `wait_ready:
 - The telemetry class is best effort and keeps only the newest message, so a single `LinkMode` can be lost. Its publisher has to repeat the current mode.
 - Their logs are `mode_events.jsonl` and `breadcrumbs.jsonl`, both in `OPTIONAL_STREAMS`.
 
-## Zenoh configuration facts (verified at kickoff against the rmw_zenoh 0.2.11 default configs)
+## Zenoh version
+
+The image installs exactly rmw_zenoh 0.2.13 (Zenoh 1.10.1), and `configs/profiles/baseline/zenoh_*.json5` are that version's stock files, byte for byte. A test in the image compares them with the files the package installed. The tuned files are the same stock files with the changes marked `Tuned:`.
+
+The measurements from October 2026 used rmw_zenoh 0.2.11 (Zenoh 1.8.0). Do not compare them with numbers from a newer image.
+
+The ROS repository keeps only the newest version of a package. When it moves past 0.2.13 the image build fails instead of quietly installing something else. Then either install the pinned version from a dated copy on `snapshots.ros.org` that has it, or move on purpose: change the version in `docker/apt-packages.txt`, copy the new stock files to the baseline, carry the tuned changes over, and measure both profiles again.
+
+## Zenoh configuration facts (checked against the rmw_zenoh 0.2.13 default configs)
 
 - Per-key overrides live under `qos.publication[]` with `key_exprs: [...]` and `config: {congestion_control, priority, express, reliability, allowed_destination}`. They apply to publications made by the session that loads the config, so they belong in the **session** config used by the nodes.
 - rmw_zenoh key expressions have the form `<domain_id>/<topic>/<type>/<type_hash>`, so a class is matched with `*/rl/<topic>/**`.

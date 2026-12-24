@@ -43,3 +43,7 @@ Create every shared file and freeze every contract before parallel work starts, 
 ## Later note (24 December 2026): where CI runs
 
 The self-hosted macOS runners are gone. `host-tests`, `ros-build-test` and `integration-smoke` now run on GitHub's `ubuntu-24.04-arm` machines for every pull request that is ready for review, for every push to `main`, and by hand. They run side by side, and a fourth job, `required`, passes only when all three did. `runs/` is kept in the repository because Docker on Linux creates a missing mount source as root, and the harness could then not write into it.
+
+## Note, 24 December 2026
+
+The image now pins rmw_zenoh 0.2.13 (Zenoh 1.10.1). Until then the version was not pinned, so new images had already moved on from the 0.2.11 named above while the baseline profile still held the stock files of 0.2.11. The October measurements were made with 0.2.11.

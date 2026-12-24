@@ -13,7 +13,7 @@ and its session file differs only in the rendered block, so both are written
 from the tuned ones and cannot drift apart.
 
 Everything outside the markers is left byte-identical, so the rest of the
-session file stays reviewable against the stock rmw_zenoh 0.2.11 config and
+session file stays reviewable against the stock rmw_zenoh 0.2.13 config and
 later transport tuning survives a re-render. The baseline profile is never
 touched. The block is valid JSON5 and is deterministic:
 classes follow ``qos_profiles.yaml`` order, topics follow ``topics.yaml``
