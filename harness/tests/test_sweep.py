@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 from rover_link_harness import sweep
 from rover_link_harness.compose import Compose
 from rover_link_harness.impair.base import ImpairError
+from rover_link_harness.metrics import BAG_REQUIRED_TOPICS
 from rover_link_harness.schemas import ConditionParams, GEParams, Readback
 from rover_link_harness.sweep import (
     CellContext,
     CellSpec,
     HostStatsCollector,
+    bag_regex,
     expand_cells,
     load_matrix,
     run_cell,
@@ -436,10 +440,26 @@ def test_cell_timing_and_bags(tmp_path):
     assert factory.runner.called("exec -d -T rover ros2 bag record -s mcap")
     assert factory.runner.called("exec -d -T base ros2 bag record -s mcap")
     assert factory.runner.called(
-        "--regex /rl/.* -o /runs/test-run/c05_l40_d300_r1000/baseline/rep01/bag_rover"
+        f"--regex {bag_regex('rover')}"
+        " -o /runs/test-run/c05_l40_d300_r1000/baseline/rep01/bag_rover"
     )
     assert factory.runner.called("exec -T rover pkill -INT -f")
     assert factory.runner.called("exec -T base pkill -INT -f")
+
+
+def test_a_side_records_only_what_it_sends_or_uses():
+    """Recording a topic is subscribing to it, so it would cross the measured link."""
+    topics = yaml.safe_load((REPO_ROOT / "configs" / "topics.yaml").read_text())["topics"]
+    for side in ("rover", "base"):
+        recorded = {t["name"] for t in topics if re.search(bag_regex(side), t["name"])}
+        assert recorded == {t["name"] for t in topics if side == t["pub"] or side in t["sub"]}
+        assert set(BAG_REQUIRED_TOPICS) <= recorded
+    # The decoded pictures for the dashboard: 58 kB each, made and used on the base.
+    assert not re.search(bag_regex("rover"), "/rl/video/thumb")
+    assert re.search(bag_regex("base"), "/rl/video/thumb")
+    # A name that only starts or ends like a recorded one is not recorded.
+    assert not re.search(bag_regex("base"), "/rl/video/thumb_other")
+    assert not re.search(bag_regex("base"), "/other/rl/video/thumb")
 
 
 def test_resume_skips_done_cells(tmp_path):

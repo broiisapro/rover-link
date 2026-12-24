@@ -2,10 +2,11 @@
 
 One cell is one (condition, profile, repetition). For each cell the runner
 starts a fresh stack with ``RL_PROFILE`` and a per-cell ``RL_RUN_DIR``, waits
-for readiness, starts ``ros2 bag record -s mcap --regex '/rl/.*'`` detached
-in both containers, applies the condition, measures, waits the grace period,
-stops the bags with SIGINT, clears the impairment, writes ``condition.json``
-and ``host_stats.json``, copies the cell to the output layout and writes
+for readiness, starts ``ros2 bag record -s mcap`` detached in both containers
+(each side records the topics it sends or uses, see ``bag_regex``), applies the
+condition, measures, waits the grace period, stops the bags with SIGINT, clears
+the impairment, writes ``condition.json`` and ``host_stats.json``, copies the
+cell to the output layout and writes
 ``done.marker``. The analysis depends on this layout and timing.
 
 Matrix YAML schema, documented at the top of every file in
@@ -85,6 +86,7 @@ from rover_link_harness.impair.base import ImpairBackend, ImpairError
 from rover_link_harness.impair.dual import RADIOS, DualNetemBackend
 from rover_link_harness.impair.netem import NetemBackend
 from rover_link_harness.metrics import profile_label
+from rover_link_harness.render_zenoh import TOPICS_PATH
 from rover_link_harness.schemas import (
     ConditionJson,
     ConditionParams,
@@ -99,8 +101,6 @@ BAG_COMMAND: tuple[str, ...] = (
     "record",
     "-s",
     "mcap",
-    "--regex",
-    "/rl/.*",
 )
 BAG_STOP_TIMEOUT_S = 10.0
 DONE_MARKER = "done.marker"
@@ -586,6 +586,18 @@ def check_params(
     return reported
 
 
+def bag_regex(side: str) -> str:
+    """The topics to record on one side: those it publishes or subscribes to.
+
+    A recorder is a subscriber. A topic that only the other side needs would
+    cross the impaired link just to be recorded: the base's decoded pictures for
+    the dashboard, 58 kB each, took the bandwidth that teleop needed.
+    """
+    table = yaml.safe_load(TOPICS_PATH.read_text(encoding="utf-8"))
+    names = [t["name"] for t in table["topics"] if side == t["pub"] or side in t["sub"]]
+    return f"^({'|'.join(names)})$"
+
+
 def start_bags(compose: Compose, cell_dir: str) -> None:
     for side in SIDES:
         result = compose.compose_output(
@@ -594,6 +606,8 @@ def start_bags(compose: Compose, cell_dir: str) -> None:
             "-T",
             side,
             *BAG_COMMAND,
+            "--regex",
+            bag_regex(side),
             "-o",
             f"{cell_dir}/bag_{side}",
         )
