@@ -20,6 +20,12 @@ actually takes effect for each codec (so no rebuild path is needed).
 The keyframe interval is different: both encoders refuse a new ``key-int-max``
 in PLAYING. The shorter interval for low bitrates is therefore kept by asking
 for individual keyframes, just before the due frame enters the encoder.
+
+With ``intra_refresh`` (H.264 only) x264 sends no keyframe after the first. A
+band of intra blocks crosses the picture once per ``key-int-max`` frames
+instead, and a forced keyframe asks for the next pass. x264 lets a running pass
+finish first, so with an interval of up to 39 frames, where the next pass
+follows at once anyway, asking gains nothing.
 """
 
 from __future__ import annotations
@@ -38,6 +44,7 @@ gi.require_version("GstVideo", "1.0")
 from gi.repository import GLib, Gst, GstApp, GstVideo  # noqa: E402
 
 from rover_video.low_rate import KeyframeCounter, LowRateInterval  # noqa: E402
+from rover_video.nal import is_keyframe  # noqa: E402
 
 Gst.init(None)
 
@@ -55,6 +62,12 @@ VBV_BUF_CAPACITY_MS = 500
 # 640x480@15 in the Docker VM; four frame threads were measured to roughly
 # double the throughput. The bitrate property stays live-changeable with it.
 X265_OPTION_STRING = "frame-threads=4"
+
+# x264 keeps motion vectors behind the refresh band from pointing at the part
+# that is not refreshed yet, but its early skip decision does not check this.
+# On content moving left, damage then survived the refresh. Without the early
+# decision the picture was exact where the stream says it is.
+X264_INTRA_REFRESH = 'intra-refresh=true option-string="fast-pskip=0" '
 
 DEFAULT_PATTERN = "smpte"
 # Pixels per frame that the test pattern scrolls. The SMPTE bars carry enough
@@ -115,6 +128,7 @@ def build_pipeline_description(
     height: int = HEIGHT,
     fps: int = FPS,
     overlay: bool | None = None,
+    intra_refresh: bool = False,
     encoder_name: str = "enc",
     appsink_name: str = "sink",
 ) -> str:
@@ -128,6 +142,8 @@ def build_pipeline_description(
         raise ValueError("bitrate_kbps must be positive")
     if key_int_max < 1:
         raise ValueError("key_int_max must be positive")
+    if intra_refresh and codec != "h264":
+        raise ValueError("intra_refresh needs h264")
     if overlay is None:
         overlay = timeoverlay_available()
 
@@ -141,10 +157,11 @@ def build_pipeline_description(
     head += "videoconvert ! "
 
     if codec == "h264":
+        refresh = X264_INTRA_REFRESH if intra_refresh else ""
         encoder = (
             f"x264enc name={encoder_name} tune=zerolatency speed-preset=ultrafast "
             f"key-int-max={key_int_max} bitrate={bitrate_kbps} "
-            f"vbv-buf-capacity={VBV_BUF_CAPACITY_MS} ! "
+            f"vbv-buf-capacity={VBV_BUF_CAPACITY_MS} {refresh}! "
             f"video/x-h264,stream-format=byte-stream,alignment=au ! "
         )
     else:
@@ -170,7 +187,8 @@ class EncoderPipeline:
     The caller drains access units with :meth:`get_au` or :meth:`drain` and
     controls the encoder with :meth:`set_bitrate` and :meth:`force_keyframe`.
     ``low_rate`` shortens the keyframe interval while the target is low; it has
-    no effect unless its interval is below ``key_int_max``.
+    no effect unless its interval is below ``key_int_max``, and none with
+    ``intra_refresh``, where the encoder makes no keyframes on request.
     """
 
     def __init__(
@@ -186,6 +204,7 @@ class EncoderPipeline:
         fps: int = FPS,
         overlay: bool | None = None,
         low_rate: LowRateInterval | None = None,
+        intra_refresh: bool = False,
         on_warning: Callable[[str], None] | None = None,
     ) -> None:
         if codec not in CODECS:
@@ -194,6 +213,8 @@ class EncoderPipeline:
             raise ValueError("bitrate_kbps must be positive")
         if key_int_max < 1:
             raise ValueError("key_int_max must be positive")
+        if intra_refresh and codec != "h264":
+            raise ValueError("intra_refresh needs h264")
         self.codec = codec
         self.pattern = pattern
         self.horizontal_speed = int(horizontal_speed)
@@ -203,7 +224,10 @@ class EncoderPipeline:
         self.fps = int(fps)
         self.overlay = timeoverlay_available() if overlay is None else overlay
         self.bitrate_kbps = int(bitrate_kbps)
-        self._low_rate = low_rate if low_rate is not None else LowRateInterval()
+        self.intra_refresh = bool(intra_refresh)
+        if low_rate is None or intra_refresh:
+            low_rate = LowRateInterval()
+        self._low_rate = low_rate
         self._keyframe_counter = KeyframeCounter()
         self._on_warning = on_warning
 
@@ -255,6 +279,7 @@ class EncoderPipeline:
             height=self.height,
             fps=self.fps,
             overlay=self.overlay,
+            intra_refresh=self.intra_refresh,
         )
         pipeline = Gst.parse_launch(description)
         if pipeline is None:
@@ -391,6 +416,9 @@ class EncoderPipeline:
         buffer = sample.get_buffer()
         data = bytes(buffer.extract_dup(0, buffer.get_size()))
         keyframe = not bool(buffer.get_flags() & Gst.BufferFlags.DELTA_UNIT)
+        if self.intra_refresh:
+            # The flag is also missing on the start of every refresh cycle.
+            keyframe = is_keyframe(self.codec, data)
         pts_ns = buffer.pts
         if pts_ns is None or pts_ns == Gst.CLOCK_TIME_NONE:
             interval = Gst.SECOND // self.fps
