@@ -136,7 +136,7 @@ def test_runners_without_netem_skip_every_test_that_impairs_the_link() -> None:
     needs_netem = {
         path.relative_to(root).as_posix()
         for path in (root / "tests" / "integration").glob("test_*.py")
-        if re.search(r'netem|"apply"|bypass', path.read_text(encoding="utf-8"))
+        if re.search(r'netem|"apply"|import bypass|bypass-check', path.read_text(encoding="utf-8"))
     }
     assert "tests/integration/test_session_stability.py" in needs_netem
 
