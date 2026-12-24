@@ -18,6 +18,13 @@ gates:
         column: teleop_p95_ms
         op: "<"
         other_profile: baseline
+      # The delay counts only commands that arrive, so losing most of them must
+      # not pass as fast. With 20 % loss and no resending about 80 % arrive.
+      - condition: c03_l20_d100_r2000
+        profile: tuned
+        column: teleop_delivery
+        op: ">="
+        value: 0.6
 
   # 800 kbit/s: less than the video wants. The tuned profile lowers its bitrate
   # and has to keep the picture moving more of the time than the baseline.
@@ -41,7 +48,7 @@ gates:
         value: true
 
   - id: W4
-    title: every bag closed and populated
+    title: every recording readable and not empty
     checks:
       - scope: every_row
         column: bag_ok
