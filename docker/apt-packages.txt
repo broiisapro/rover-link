@@ -17,3 +17,4 @@ procps
 python3-numpy
 python3-yaml
 python3-pytest
+ros-jazzy-foxglove-bridge
