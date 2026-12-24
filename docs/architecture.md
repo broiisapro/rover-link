@@ -68,7 +68,15 @@ These are defined but nothing publishes them yet.
 - `configs/topics.yaml` has two optional fields. `radio` (`radio900` or `radio24`) pins a topic to one radio on a two-radio profile, whatever its class says; single-radio profiles ignore it. `wait_ready: false` marks a topic a healthy stack may stay silent on, so `ready.sh` does not wait for it; every topic in this table has it, and so does `/rl/video/keyframe_request`.
 - `schemas.py` lists the logs every cell has in `STREAMS`, and those a cell has only when the feature that writes them ran in `OPTIONAL_STREAMS`: `radio_health.jsonl` and `video_mode.jsonl`. `video_tx` and `video_rx` records may carry `stream` (`full`, the default, or `thumbnail`) and error-correction counts; `condition.json` may carry `variant`, `params_override`, `networks` and `events`.
 
-## Zenoh configuration facts (verified at kickoff against the rmw_zenoh 0.2.11 default configs)
+## Zenoh version
+
+The image installs exactly rmw_zenoh 0.2.13 (Zenoh 1.10.1), and `configs/profiles/baseline/zenoh_*.json5` are that version's stock files, byte for byte. A test in the image compares them with the files the package installed. The tuned files are the same stock files with the changes marked `Tuned:`.
+
+The measurements from October 2026 used rmw_zenoh 0.2.11 (Zenoh 1.8.0). Do not compare them with numbers from a newer image.
+
+The ROS repository keeps only the newest version of a package. When it moves past 0.2.13 the image build fails instead of quietly installing something else. Then either install the pinned version from a dated copy on `snapshots.ros.org` that has it, or move on purpose: change the version in `docker/apt-packages.txt`, copy the new stock files to the baseline, carry the tuned changes over, and measure both profiles again.
+
+## Zenoh configuration facts (checked against the rmw_zenoh 0.2.13 default configs)
 
 - Per-key overrides live under `qos.publication[]` with `key_exprs: [...]` and `config: {congestion_control, priority, express, reliability, allowed_destination}`. They apply to publications made by the session that loads the config, so they belong in the **session** config used by the nodes.
 - rmw_zenoh key expressions have the form `<domain_id>/<topic>/<type>/<type_hash>`, so a class is matched with `*/rl/<topic>/**`.

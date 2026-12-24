@@ -39,3 +39,7 @@ Create every shared file and freeze every contract before parallel work starts, 
 - The Zenoh session-event log patterns used by the entrypoint are provisional and are re-checked in Epic 06.
 - The tuned profile's Zenoh files are still stock copies; Epic 06 tunes them.
 - Probe result on the development machine (Apple M5, Docker Desktop, kernel 6.12.76-linuxkit): **netem available**. A 100 ms egress delay raised ping RTT from about 0.5 ms to about 104 ms; Gilbert–Elliott loss and normal-distribution jitter were accepted.
+
+## Note, 24 December 2026
+
+The image now pins rmw_zenoh 0.2.13 (Zenoh 1.10.1). Until then the version was not pinned, so new images had already moved on from the 0.2.11 named above while the baseline profile still held the stock files of 0.2.11. The October measurements were made with 0.2.11.
