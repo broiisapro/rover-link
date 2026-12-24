@@ -17,6 +17,7 @@ from collections.abc import Callable
 from typing import Any
 
 from rover_video import fec
+from rover_video.clock import elapsed
 from rover_video.receiver import DEFAULT_REPORT_WINDOW_S, is_restart
 
 # A shard this long still fits one 1500-byte packet with its headers. More and
@@ -32,6 +33,9 @@ MAX_RATIO = 0.5
 # Until the link has been measured.
 INITIAL_RATIO = 0.25
 RATIO_PERIOD_NS = 1_000_000_000
+# One lost probe among some thirty already asks for a step more. Coming down at
+# once would let the parity, and the encoder with it, jump all the time.
+LOWER_AFTER_NS = 10_000_000_000
 # The link monitor counts a probe as lost only after two seconds and reports no
 # loss until then, so its first reports say nothing.
 FIRST_REPORTS_NS = 2_500_000_000
@@ -149,15 +153,21 @@ class ShardPacer:
 
     def add(self, shards: list[Any], now_ns: int) -> None:
         spacing_ns = min(SHARD_SPACING_NS, SPREAD_NS // len(shards))
+        if self.idle:
+            self._next_ns = max(self._next_ns, now_ns)
         self._waiting.extend((shard, spacing_ns) for shard in shards)
         self.send_due(now_ns)
 
     def send_due(self, now_ns: int) -> None:
         """Send the next shard if it is time; a late call doesn't send two at once."""
-        if self._waiting and now_ns >= self._next_ns:
+        # A longer wait than any spacing means that the clock was set back.
+        if self._waiting and not 0 < self._next_ns - now_ns <= SHARD_SPACING_NS:
             shard, spacing_ns = self._waiting.popleft()
             self._send(shard)
-            self._next_ns = now_ns + spacing_ns
+            # Counted from when it was due, or a coarse timer adds up; but never
+            # so soon that both end up in one packet.
+            due_ns = min(self._next_ns, now_ns)
+            self._next_ns = max(due_ns + spacing_ns, now_ns + spacing_ns // 2)
 
 
 def ratio_for_loss(loss_pct: float) -> float:
@@ -171,12 +181,19 @@ def ratio_for_loss(loss_pct: float) -> float:
 
 
 class AdaptiveParity:
-    """Lets the parity follow the measured loss, at most once a second."""
+    """Lets the parity follow the measured loss.
+
+    It rises at most once a second. It falls when less was enough for
+    ``LOWER_AFTER_NS``, and then to the most that was needed in that time.
+    """
 
     def __init__(self, encoder: ProtectedEncoder) -> None:
         self._encoder = encoder
         self._first_ns: int | None = None
         self._changed_ns: int | None = None
+        self._measured = False
+        self._less_since_ns: int | None = None
+        self._most_needed = 0.0
 
     def on_loss(self, loss_pct: float, now_ns: int) -> None:
         """Take one measurement; one that comes too soon or is no number is ignored."""
@@ -184,14 +201,30 @@ class AdaptiveParity:
             return
         if self._first_ns is None:
             self._first_ns = now_ns
-        if now_ns - self._first_ns < FIRST_REPORTS_NS:
-            return
-        if self._changed_ns is not None and now_ns - self._changed_ns < RATIO_PERIOD_NS:
+        if not self._measured and not elapsed(now_ns, self._first_ns, FIRST_REPORTS_NS):
             return
         ratio = ratio_for_loss(loss_pct)
+        # What it starts with is a guess, so the first measurement replaces it.
+        if self._measured and ratio < self._encoder.ratio:
+            if self._less_since_ns is None:
+                self._less_since_ns, self._most_needed = now_ns, ratio
+            self._most_needed = max(self._most_needed, ratio)
+            if not elapsed(now_ns, self._less_since_ns, LOWER_AFTER_NS):
+                return
+            ratio = self._most_needed
+        self._less_since_ns = None
+        if self._changed_ns is not None and not elapsed(now_ns, self._changed_ns, RATIO_PERIOD_NS):
+            return
+        self._measured = True
         if ratio != self._encoder.ratio:
             self._encoder.set_ratio(ratio)
             self._changed_ns = now_ns
+
+
+def is_possible(shard: Any) -> bool:
+    """Whether the numbers of a shard make sense; anyone can publish the defaults."""
+    k, m = int(shard.k), int(shard.m)
+    return k >= 1 and int(shard.shard_index) < k + m and int(shard.frame_bytes) >= 1
 
 
 class ShardedFrame:
@@ -205,7 +238,7 @@ class ShardedFrame:
         self.data: bytes | None = None
         self.released = False
         self._shards: dict[int, bytes] = {}
-        self._deadline_ns = t_ns + DEADLINE_NS
+        self.first_ns = t_ns
 
     @property
     def shards_rx(self) -> int:
@@ -221,7 +254,7 @@ class ShardedFrame:
             self.data = fec.decode(self._shards, self.k, self.m, self.frame_bytes)
 
     def expired(self, now_ns: int) -> bool:
-        return now_ns >= self._deadline_ns
+        return elapsed(now_ns, self.first_ns, DEADLINE_NS)
 
     def settled(self, now_ns: int) -> bool:
         """True once ``shards_rx`` cannot change any more."""
@@ -287,7 +320,7 @@ class _Arrived:
         self.first_ns = t_ns
 
     def settled(self, now_ns: int) -> bool:
-        return len(self.indices) == self.count or now_ns >= self.first_ns + DEADLINE_NS
+        return len(self.indices) == self.count or elapsed(now_ns, self.first_ns, DEADLINE_NS)
 
 
 class ShardLoss:
@@ -316,7 +349,7 @@ class ShardLoss:
         self._frames = {
             k: frame
             for k, frame in self._frames.items()
-            if frame.first_ns >= t_ns - self._window_ns
+            if abs(t_ns - frame.first_ns) <= self._window_ns
         }
         count = int(shard.k) + int(shard.m)
         frame = self._frames.setdefault(key, _Arrived(count, t_ns))
@@ -328,7 +361,7 @@ class ShardLoss:
         frames = {
             key: frame
             for key, frame in self._frames.items()
-            if frame.first_ns >= now_ns - self._window_ns
+            if abs(now_ns - frame.first_ns) <= self._window_ns
         }
         if not frames:
             return math.nan if self._newest is None or paused else 100.0

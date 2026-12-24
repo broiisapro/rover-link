@@ -23,6 +23,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
+from rover_video.clock import elapsed
 from rover_video.duplicate import DuplicateCopy, FrameDuplicator
 from rover_video.nal import recovery_frame_cnt
 
@@ -44,7 +45,7 @@ class ByteRateLimit:
         self._sent: deque[tuple[int, int]] = deque()
 
     def allow(self, nbytes: int, now_ns: int) -> bool:
-        while self._sent and self._sent[0][0] <= now_ns - RATE_WINDOW_NS:
+        while self._sent and elapsed(now_ns, self._sent[0][0], RATE_WINDOW_NS):
             self._sent.popleft()
         if sum(size for _, size in self._sent) + nbytes > self._max_bytes:
             return False

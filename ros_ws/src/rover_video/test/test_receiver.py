@@ -165,3 +165,39 @@ def test_duplicate_filter_starts_every_stream_as_new() -> None:
     assert dedupe.highest is None
     assert dedupe.is_new(0, 0) is True
     assert dedupe.is_new(0, 0) is False
+
+
+def test_nothing_is_lost_before_the_first_frame_can_be_whole() -> None:
+    """As shards a frame takes up to 45 ms, and a report may fall into that."""
+    stats = ReceiverStats()
+    stats.note_bytes(0, 1200)
+    assert stats.report(20_000_000).frame_loss_pct == 0.0
+    # Still none after three frame intervals: now something is wrong.
+    assert stats.report(200_000_000).frame_loss_pct == 100.0
+
+
+def test_a_restart_keeps_the_bytes_of_its_first_frame() -> None:
+    stats = ReceiverStats()
+    for index in range(5):
+        stats.note_bytes(index * T_NS, 1_000_000)
+        stats.note_frame(50 + index, index * T_NS, 0)
+    start_ns = 10 * T_NS
+    for index in range(4):
+        stats.note_bytes(start_ns + index, 1125)
+    stats.restart(start_ns)
+    stats.note_frame(1, start_ns + 4, 0)
+    report = stats.report(start_ns + 100_000_000)
+    assert report.video_rx_kbps == pytest.approx(4500 * 8 / 1000 / report.window_s)
+    assert report.frame_loss_pct == 0.0
+
+
+def test_a_pause_is_no_gap_between_frames() -> None:
+    stats = ReceiverStats()
+    for index in range(10):
+        stats.note_frame(1 + index, index * T_NS, 1000)
+    for index in range(1, 10):
+        stats.report(10 * T_NS + index * 500_000_000, paused=True)
+    resumed_ns = 10 * T_NS + 5_000_000_000
+    for index in range(10):
+        stats.note_frame(12 + index, resumed_ns + index * T_NS, 1000)
+    assert stats.report(resumed_ns + 9 * T_NS).max_gap_ms == pytest.approx(T_NS / 1e6)
