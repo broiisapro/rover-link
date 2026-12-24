@@ -223,7 +223,12 @@ def _check_target_drop(bitrate: list[dict], first_capped_ns: int, capped_ns: int
     return dropped
 
 
-def _check_target_recovery(bitrate: list[dict], cleared_ns: int) -> None:
+def _check_target_recovery(bitrate: list[dict], first_cleared_ns: int, cleared_ns: int) -> None:
+    # A target that ignores the cap would "recover" before the cap is even gone.
+    capped = _target_at(bitrate, first_cleared_ns)
+    assert capped is not None and capped["bitrate_kbps"] <= RECOVERY_TARGET_KBPS, (
+        f"target was not held down until the cap was removed: {capped}"
+    )
     found = _first_target(bitrate, cleared_ns, lambda kbps: kbps > RECOVERY_TARGET_KBPS)
     failure = (
         f"bitrate target did not climb above {RECOVERY_TARGET_KBPS} kbit/s within "
@@ -448,12 +453,12 @@ def test_abr_closed_loop_under_rate_cap(stack, request):
     finally:
         cap_backend.clear()
 
-    _, cleared_ns = tc.span_ns("del")
+    first_cleared_ns, cleared_ns = tc.span_ns("del")
     _poll(
         lambda: _first_target(bitrate(), cleared_ns, lambda kbps: kbps > RECOVERY_TARGET_KBPS),
         RECOVERY_DEADLINE_S + POLL_SLACK_S,
     )
-    _check_target_recovery(bitrate(), cleared_ns)
+    _check_target_recovery(bitrate(), first_cleared_ns, cleared_ns)
 
     baseline_stack = request.getfixturevalue("baseline_stack")
     _wait_for_ready(baseline_stack.env)
@@ -483,8 +488,8 @@ def test_abr_closed_loop_under_rate_cap(stack, request):
     # The measured window ends 20 s into the cap. Frames arrive again once the
     # cap is gone, so waiting for one tells a frozen stream from a dead receiver.
     end_ns = baseline_capped_ns + int(BASELINE_SETTLE_S * 1e9)
-    first_cleared_ns, _ = baseline_tc.span_ns("del")
-    assert end_ns <= first_cleared_ns, "the cap was removed before the baseline window ended"
+    baseline_cleared_ns, _ = baseline_tc.span_ns("del")
+    assert end_ns <= baseline_cleared_ns, "the cap was removed before the baseline window ended"
     run_dir = baseline_stack.run_dir
 
     def frame_after_window() -> dict | None:

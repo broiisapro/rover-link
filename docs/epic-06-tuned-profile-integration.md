@@ -82,3 +82,17 @@ The same cells for the pre-#120 configuration measured 25.3 % at c04 and 76.2 % 
 Still above G5's 10 %: the ABR's 2000 kbit/s start and 3 s hold after each decrease mean the 30 s window is dominated by the transient (frames at 2000 kbit/s are 12-15 network packets, so 5 % packet loss becomes about 50 % frame loss until the target falls). At the settled 150-200 kbit/s floor, 5 % loss measured 9.4-16.3 % stall and 12.1-12.8 displayable fps. G5's absolute target remains red; per K47 it goes to Moksh as a scope decision (pull FEC forward from Phase 2, or change the target).
 
 The variants behind the final configuration and the per-rep numbers are in PR #138.
+
+## Later note (24 December 2026): the session now outlives a slow reliable push
+
+"How it works" above gives the values as they were first tuned. Two of them changed on 23 October, in both tuned Zenoh files:
+
+- **The transport waits 60 s for a blocked reliable message** (`wait_before_close: 60000000`, in microseconds) before it closes the session. The stock router waits 5 s. With real video at 20 % loss and a 2000 kbit/s cap, a science sample could sit in the link queue for longer than that; the router then closed the session, and every class lost data until it had reconnected.
+- **The link lease is 60 s with four keep-alives per lease**, one every 15 s. It was 10 s. With the shorter lease the peer could declare the link dead before the longer wait above had run out.
+
+`tests/integration/test_session_stability.py` guards this: 60 s of that load without a lost session, at least 75 % of telemetry delivered, and every failsafe re-armed within 3 s. The failsafe itself does not depend on the lease: the rover stops after 500 ms without a heartbeat.
+
+Two limits follow from this:
+
+- "TCP head-of-line blocking cannot stall control traffic" above holds for teleop and the heartbeat, which use UDP. **It does not hold for an operator's e-stop.** `/rl/estop/cmd` is reliable, so it uses TCP and can wait behind a stalled stream while heartbeats still arrive and keep the failsafe from engaging. In recordings from October at 20 % loss, the e-stop state that the base repeats every second was missing for up to 19.8 s that way.
+- No lost session in a 30 s measurement no longer shows that the link was healthy, because neither timer can run out in that time.

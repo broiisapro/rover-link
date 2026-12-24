@@ -1,8 +1,12 @@
 """The topic table contract."""
 
+import math
+
 import pytest
+from rclpy.serialization import deserialize_message, serialize_message
 from rover_link_common import topics
 from rover_link_common.classes import TopicClass
+from rover_link_msgs.msg import ReceiverReport, VideoFrame, VideoShard
 
 PUBLISHER_NODES = {
     "rover_sim/sim_node",
@@ -106,6 +110,21 @@ def test_radio_probes_reach_both_sides():
         assert set(table[name].sub) == {"rover", "base"}
 
 
+def test_messages_have_the_fields_error_correction_needs():
+    report = ReceiverReport.get_fields_and_field_types()
+    assert report["packet_loss_pct"] == "float"
+    # With error correction no VideoFrame is sent, so the shards carry the target.
+    frame = VideoFrame.get_fields_and_field_types()
+    shard = VideoShard.get_fields_and_field_types()
+    assert shard["bitrate_kbps"] == frame["bitrate_kbps"] == "uint32"
+
+
+def test_unknown_packet_loss_can_be_sent_as_nan():
+    report = ReceiverReport(packet_loss_pct=math.nan)
+    copy = deserialize_message(serialize_message(report), ReceiverReport)
+    assert math.isnan(copy.packet_loss_pct)
+
+
 def _write_table(tmp_path, **fields):
     entry = {
         "name": "/rl/x",
@@ -139,3 +158,9 @@ def test_optional_fields_have_defaults(tmp_path):
 def test_bad_optional_fields_raise(tmp_path, fields, message):
     with pytest.raises(ValueError, match=message):
         topics.load(_write_table(tmp_path, **fields))
+
+
+def test_heartbeat_carries_the_estop_state():
+    # Off by default, so a sender that does not know the field yet stops nothing.
+    heartbeat = topics.msg_class(topics.by_name()["/rl/estop/heartbeat"])()
+    assert heartbeat.estop_engaged is False
