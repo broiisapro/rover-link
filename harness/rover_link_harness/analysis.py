@@ -18,14 +18,18 @@ from typing import Any
 
 import pandas as pd
 
-from rover_link_harness.failover import FAILOVER_COLUMNS, FailoverRow, summarize_failover
+from rover_link_harness.failover import (
+    FAILOVER_COLUMNS,
+    FAILOVER_FILE,
+    FailoverRow,
+    summarize_failover,
+)
 from rover_link_harness.metrics import BAG_REQUIRED_TOPICS, bag_topic_counts, summarize_cell
 from rover_link_harness.plots import write_plots
 from rover_link_harness.report import REPORT_FILE, render_report
 from rover_link_harness.schemas import SUMMARY_COLUMNS, SummaryRow
 
 SUMMARY_FILE = "summary.csv"
-FAILOVER_FILE = "summary_phase2.csv"
 BAGS_FILE = "bags.json"
 META_FILE = "meta.json"
 DONE_MARKER = "done.marker"
