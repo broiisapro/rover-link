@@ -24,6 +24,10 @@ change fills its bucket again. Ten changes a second let 57 % too much through at
 200 kbit/s and 9 % at 1000 kbit/s (packets of 150 bytes); with ``htb`` it was
 less than 1 %.
 
+Changing the link keeps the packets that wait in it: at ten changes a second none
+were lost and none changed places. A shorter delay is the exception, because netem
+sends by due time: packets that come after it overtake those before.
+
 Exit codes: 0 when stopped without a failure, 1 when anything failed while
 running, even a single tc call, and 2 for bad input. Being late is no failure:
 only ``player_ok`` in the summary says whether the run can be used.
