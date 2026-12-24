@@ -1,4 +1,4 @@
-"""Receiver-driven keyframe requests (decision K48).
+"""Receiver-driven keyframe requests.
 
 A lost access unit makes every following frame non-displayable until the next
 keyframe (FR-1.11), and the encoder only emits a keyframe every
