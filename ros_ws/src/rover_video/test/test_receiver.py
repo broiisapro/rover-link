@@ -60,7 +60,7 @@ def test_report_counts_duplicate_bytes_without_counting_duplicate_frames() -> No
     stats = ReceiverStats(window_s=2.0)
     stats.note_frame(1, 0, 1000)
     stats.note_frame(2, T_NS, 1000)
-    stats.note_frame(2, T_NS + 1000, 1000)  # duplicate copy (decision K53)
+    stats.note_frame(2, T_NS + 1000, 1000)  # duplicate copy
     stats.note_frame(3, 2 * T_NS, 1000)
     report = stats.report(200_000_000)
     # The duplicated frame is one frame for loss and gap purposes ...

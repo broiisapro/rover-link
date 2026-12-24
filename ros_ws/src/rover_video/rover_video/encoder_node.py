@@ -9,12 +9,12 @@ the live encoder and logged to ``bitrate.jsonl`` with the command's reason.
 keyframe (at most one per 200 ms) and are logged to the same stream with
 reason ``keyframe_request``.
 
-On the tuned profile the node can also publish each access unit twice
-(decision K53): when the current target is at or below ``duplicate_max_kbps``
-the same ``frame_seq`` is sent again half a frame interval later, so one
-random loss burst rarely takes both copies. The receiver keeps the first
-copy and drops the duplicate. The parameter defaults to 0 (off) and the
-baseline profile never duplicates.
+On the tuned profile the node can also publish each access unit twice: when
+the current target is at or below ``duplicate_max_kbps`` the same
+``frame_seq`` is sent again half a frame interval later, so one random loss
+burst rarely takes both copies. The receiver keeps the first copy and drops
+the duplicate. The parameter defaults to 0 (off) and the baseline profile
+never duplicates.
 
 Message construction and command handling are plain functions/classes so they
 can be unit-tested without a ROS graph.
@@ -65,7 +65,7 @@ MAX_PENDING_DUPLICATES = 30
 
 
 def duplicate_limit_for(profile: str, requested: int) -> int:
-    """The effective duplication threshold: tuned only, 0 disables (K53).
+    """The effective duplication threshold: tuned only, 0 disables.
 
     The baseline profile never duplicates, even when the shared parameter file
     carries a limit for the tuned profile.
@@ -129,7 +129,7 @@ def video_tx_record(
 
 @dataclass(frozen=True)
 class DuplicateCopy:
-    """One scheduled re-publication of an access unit (decision K53)."""
+    """One scheduled re-publication of an access unit."""
 
     unit: AccessUnit
     frame_seq: int
@@ -231,8 +231,8 @@ class ForcedKeyframeHandler:
 
     A forced keyframe is logged to ``bitrate.jsonl`` with reason
     ``keyframe_request`` and the unchanged target bitrate, so the event is in
-    the same stream as the bitrate changes it is interleaved with (the K16
-    stream list does not grow). Rejected requests are only counted.
+    the same stream as the bitrate changes it is interleaved with and
+    needs no log file of its own. Rejected requests are only counted.
     """
 
     def __init__(
@@ -275,7 +275,7 @@ class EncoderNode(Node):
             self.get_logger().error("RL_PROFILE is not set")
             raise SystemExit(2)
 
-        # Decision K53: duplication is a tuned-profile measure. The baseline
+        # Duplication is a tuned-profile measure. The baseline
         # stays the stock single-copy stream even when the parameter file
         # carries a limit for the tuned profile.
         try:

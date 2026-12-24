@@ -5,13 +5,13 @@
     # 500 kbit/s start on tuned, then its measured budget), so this value only
     # covers the few hundred milliseconds before that command arrives. 500
     # keeps the tuned stream from opening at the old 2000 kbit/s default and
-    # filling the netem queue before the first receiver report exists (K51).
+    # filling the netem queue before the first receiver report exists.
     bitrate_kbps: 500
     # Keyframe interval in frames. 0 means the profile default: 15 frames
     # (1 s at 15 fps) on baseline and 10 frames (0.67 s) on tuned (issue #120).
     # A positive value overrides both.
     key_int_max: 0
-    # Adaptive frame duplication (decision K53): while the current target is
+    # Adaptive frame duplication: while the current target is
     # at or below this many kbit/s, each access unit is published twice, 33 ms
     # apart. 0 disables it, and the node never duplicates on the baseline
     # profile. Measured 2026-10-27 (tuned, quick matrix, 3 reps): at 400 it
@@ -19,6 +19,7 @@
     # (the 800 kbit/s gate cell) 29.0 -> 40.0 % and dropped c04 science
     # delivery to 0.39; at 200 c04 still rose to 35.5 %. The 10-packet netem
     # queue at the 800 kbit/s cap cannot absorb a second copy without pushing
-    # out the reliable class, so the tuned profile keeps it off (K53's keep
-    # rule) until the budget path is revisited.
+    # out the reliable class. A second copy has to lower the c04 stall without
+    # costing science delivery to be worth sending, so it stays off until the
+    # budget path is revisited.
     duplicate_max_kbps: 0

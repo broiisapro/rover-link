@@ -20,7 +20,7 @@ DEFAULT_REPORT_WINDOW_S = 2.0
 
 @dataclass(frozen=True)
 class FrameRecord:
-    """One line of ``video_rx.jsonl`` (PRD section 9)."""
+    """One line of ``video_rx.jsonl``."""
 
     frame_seq: int
     t_recv_ns: int
@@ -107,8 +107,8 @@ class ReceiverStats:
             self._frames[0][0] if self._frames and self._frames[0][0] < window_start else None
         )
 
-        # Every received byte counts, including a duplicate copy of a frame
-        # (decision K53): the governor must see the real load the stream puts
+        # Every received byte counts, including a duplicate copy of a frame:
+        # the governor must see the real load the stream puts
         # on the link, not the unique-frame rate.
         rx_bytes = sum(
             nbytes for t_recv_ns, _seq, nbytes in self._frames if t_recv_ns >= window_start
@@ -142,7 +142,7 @@ class ReceiverStats:
 class DuplicateFilter:
     """Keep the first copy of each ``frame_seq`` and drop the rest.
 
-    Decision K53 publishes a frame twice while the target is small, so the
+    The encoder can publish a frame twice while the target is small, so the
     receiver must not feed the copy to the decoder: a second decode of the
     same access unit would add an extra ``video_rx`` record at a 33 ms
     spacing, which would fake displayable frames and hide stalls. Send order
