@@ -366,6 +366,7 @@ def _check_baseline_stalls_more(
         {**record, "t_recv_ns": record["t_sent_ns"], "displayable": True} for record in video_tx
     ]
     encoder_pct = _stall_pct(sent, end_ns)
+    print(f"SPREAD baseline {received_pct - encoder_pct:.1f}", flush=True)
     assert received_pct - encoder_pct > tuned_stall_pct, (
         f"baseline stall {received_pct:.1f} % less its encoder's own {encoder_pct:.1f} % is not "
         f"above the tuned {tuned_stall_pct:.1f} % under the same cap"
@@ -471,6 +472,7 @@ def test_abr_closed_loop_under_rate_cap(stack, request):
             VIDEO_WINDOW_S + POLL_SLACK_S,
         )
         tuned_stall_pct = _stall_pct(video_rx(), settled_end_ns)
+        print(f"SPREAD tuned old {_stall_pct(video_rx(), watchable_end_ns):.1f} new {tuned_stall_pct:.1f} watchable after {(watchable_end_ns - dropped_ns) / 1e9:.0f} s", flush=True)
     finally:
         cap_backend.clear()
 
