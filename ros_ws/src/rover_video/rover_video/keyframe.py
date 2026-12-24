@@ -30,6 +30,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from rover_video.clock import elapsed
+
 # Receiver repeat period while waiting for a keyframe, and the smallest
 # spacing the encoder accepts between forced keyframes.
 REQUEST_INTERVAL_S = 0.15
@@ -114,7 +116,9 @@ class KeyframeRequester:
         """Repeat the pending request on the interval, or return None."""
         if not self._waiting:
             return None
-        if self._last_request_ns is not None and t_ns - self._last_request_ns < self._interval_ns:
+        if self._last_request_ns is not None and not elapsed(
+            t_ns, self._last_request_ns, self._interval_ns
+        ):
             return None
         return self._request(int(t_ns), RETRY_REASON)
 
@@ -147,7 +151,7 @@ class ForceKeyframeLimiter:
     def allow(self, t_ns: int) -> bool:
         """Record and allow a forced keyframe at ``t_ns``, or reject it."""
         now = int(t_ns)
-        if self._last_ns is not None and now - self._last_ns < self._min_interval_ns:
+        if self._last_ns is not None and not elapsed(now, self._last_ns, self._min_interval_ns):
             self.rejected_count += 1
             return False
         self._last_ns = now

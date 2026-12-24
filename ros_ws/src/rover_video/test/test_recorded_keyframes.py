@@ -63,8 +63,9 @@ def test_real_decoder_recovers_on_the_next_frame_after_one_loss(codec: str) -> N
         for seq, frame in enumerate(load(codec, 1), start=1):
             if seq == 4:
                 continue
-            msg = SimpleNamespace(frame_seq=seq, codec=codec, data=frame.data)
-            receiver.on_frame(msg, START_NS + seq * T_NS)
+            t_ns = START_NS + seq * T_NS
+            msg = SimpleNamespace(frame_seq=seq, codec=codec, data=frame.data, t_sent_ns=t_ns)
+            receiver.on_frame(msg, t_ns)
         # The parser may hold the last access unit until another arrives.
         deadline = time.monotonic() + 20.0
         while len(records) < 7 and time.monotonic() < deadline:
