@@ -1,6 +1,6 @@
-"""End-to-end sweep cell on the real stack (FR-1.14 / FR-1.18).
+"""End-to-end sweep cell on the real stack.
 
-One short cell through ``run-condition`` must produce the full K26 layout
+One short cell through ``run-condition`` must produce the full cell layout
 (condition metadata, both sides' event streams, readable MCAP bags in both
 containers, readback for both sides) and leave no stack running. The
 measurement window is 8 s so the whole test stays well inside the 3 minute
