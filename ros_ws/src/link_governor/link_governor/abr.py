@@ -12,7 +12,7 @@ without waiting for receiver evidence and ends on the first congestion
 signal. From then on the "receiver kept up" gate applies; without the slow
 start a source that undershoots its target by more than 10 % could never pass
 that gate from the floor. The RTT trigger also needs an absolute rise of at
-least 20 ms, so scheduler jitter on the 1-2 ms loopback is not read as a
+least 50 ms, so scheduler jitter on the 1-2 ms loopback is not read as a
 queue while the 100-600 ms gate conditions keep the 50 % rule.
 
 The additive step is 200 kbit/s per second. The receiver report averages over
