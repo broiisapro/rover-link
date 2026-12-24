@@ -34,18 +34,18 @@ SHADOWING_STEPS_PER_D_CORR = 20
 class RssiSettings:
     """Each field is a ROS parameter of the node with the same name and default.
 
-    The path-loss defaults are the channel model's own. The model has none for
-    shadowing and fading; those here are round textbook values for open terrain
-    and describe no real site or radio.
+    The names and defaults are those of the mobility scenarios. The path-loss
+    values are also the channel model's own defaults. None of them describes a
+    real site or radio.
     """
 
     rssi_source: str = LEGACY
-    channel_rssi_d0_dbm: float = -40.0
-    channel_d0_m: float = 1.0
-    channel_path_loss_exponent: float = 2.7
-    channel_shadowing_sigma_db: float = 4.0
-    channel_shadowing_d_corr_m: float = 20.0
-    channel_rician_k: float = 5.0
+    rssi_d0_dbm: float = -40.0
+    d0_m: float = 1.0
+    path_loss_exponent: float = 2.7
+    shadowing_sigma_db: float = 4.0
+    shadowing_d_corr_m: float = 20.0
+    rician_k: float = 4.0
 
     def __post_init__(self) -> None:
         if self.rssi_source not in SOURCES:
@@ -62,13 +62,13 @@ class RssiSettings:
                 or not math.isfinite(value)
             ):
                 raise ValueError(f"{field.name} must be a finite number, got {value!r}")
-        for name in ("channel_d0_m", "channel_shadowing_d_corr_m"):
+        for name in ("d0_m", "shadowing_d_corr_m"):
             if not getattr(self, name) > 0.0:
                 raise ValueError(f"{name} must be above 0, got {getattr(self, name)!r}")
         for name in (
-            "channel_path_loss_exponent",
-            "channel_shadowing_sigma_db",
-            "channel_rician_k",
+            "path_loss_exponent",
+            "shadowing_sigma_db",
+            "rician_k",
         ):
             if getattr(self, name) < 0.0:
                 raise ValueError(f"{name} must not be negative, got {getattr(self, name)!r}")
@@ -89,10 +89,10 @@ class ChannelRssi:
     def __init__(self, settings: RssiSettings, seed: int) -> None:
         self.settings = settings
         self._shadowing = CorrelatedShadowing(
-            settings.channel_shadowing_sigma_db, settings.channel_shadowing_d_corr_m, seed
+            settings.shadowing_sigma_db, settings.shadowing_d_corr_m, seed
         )
         self._fading_rng = np.random.default_rng([seed, 1])
-        self._step_m = settings.channel_shadowing_d_corr_m / SHADOWING_STEPS_PER_D_CORR
+        self._step_m = settings.shadowing_d_corr_m / SHADOWING_STEPS_PER_D_CORR
         self._steps = 0
         self._travelled_m = 0.0
         self._position: tuple[float, float] | None = None
@@ -115,11 +115,11 @@ class ChannelRssi:
         settings = self.settings
         mean = mean_rssi_dbm(
             distance_m,
-            settings.channel_rssi_d0_dbm,
-            settings.channel_d0_m,
-            settings.channel_path_loss_exponent,
+            settings.rssi_d0_dbm,
+            settings.d0_m,
+            settings.path_loss_exponent,
         )
-        fading = rician_fading_db(settings.channel_rician_k, 1, self._fading_rng)[0]
+        fading = rician_fading_db(settings.rician_k, 1, self._fading_rng)[0]
         return float(mean + self._shadowing.value_db + fading)
 
 

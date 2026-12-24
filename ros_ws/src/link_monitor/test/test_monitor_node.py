@@ -104,10 +104,10 @@ def test_message_and_log_carry_the_label(ros, source, label):
 
 
 def test_channel_settings_reach_the_model(ros):
-    ros.overrides = {"rssi_source": "channel-model", "channel_path_loss_exponent": 3.5}
+    ros.overrides = {"rssi_source": "channel-model", "path_loss_exponent": 3.5}
     node = monitor_node.MonitorNode()
     assert isinstance(node.core.rssi, ChannelRssi)
-    assert node.core.rssi.settings == RssiSettings("channel-model", channel_path_loss_exponent=3.5)
+    assert node.core.rssi.settings == RssiSettings("channel-model", path_loss_exponent=3.5)
 
 
 @pytest.mark.parametrize(
@@ -115,8 +115,8 @@ def test_channel_settings_reach_the_model(ros):
     [
         ("rssi_source", "gps"),
         ("rssi_source", 3),
-        ("channel_rician_k", -1.0),
-        ("channel_rician_k", 5),
+        ("rician_k", -1.0),
+        ("rician_k", 5),
         ("radio_outage_ms", 0),
         ("radio_outage_ms", 600.0),
     ],
