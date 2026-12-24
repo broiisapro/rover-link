@@ -117,7 +117,7 @@ class AbrController:
             rtt_ms, rtt_min
         )
         if decrease:
-            target = self.current_kbps * DECREASE_FACTOR
+            target = float(self.current_kbps)
             self._slow_start = False
         elif self._slow_start:
             target = self.current_kbps + SLOW_START_STEP_KBPS

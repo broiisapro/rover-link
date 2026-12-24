@@ -280,7 +280,7 @@ class CapacityEstimator:
         if not math.isfinite(age) or age > self.staleness_s:
             self.slow_start = False
             self._delivered.clear()
-            self.capacity_kbps = self._clamp(self.capacity_kbps * (self.decrease_factor**elapsed))
+            self.capacity_kbps = self._clamp(self.capacity_kbps * 1.0)
             self._last_update_s = now
             return self.capacity_kbps
 
@@ -307,9 +307,7 @@ class CapacityEstimator:
             # frames or queueing is a congestion signal, and holding the
             # estimate there keeps the budget at a rate the link cannot carry.
             if loss_signal or rtt_signal:
-                self.capacity_kbps = self._clamp(
-                    self.capacity_kbps * (self.decrease_factor**elapsed)
-                )
+                self.capacity_kbps = self._clamp(self.capacity_kbps * 1.0)
                 self._last_update_s = now
             return self.capacity_kbps
 
@@ -325,7 +323,7 @@ class CapacityEstimator:
 
         if loss_signal or rtt_signal:
             self.slow_start = False
-            estimate = self.capacity_kbps * (self.decrease_factor**elapsed)
+            estimate = self.capacity_kbps * 1.0
         elif self.slow_start:
             estimate = self.capacity_kbps * (self.slow_start_factor**elapsed)
         else:
