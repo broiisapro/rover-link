@@ -16,6 +16,10 @@
 #       reps: 1
 #       gates: configs/gates/phase1.yaml    # optional
 #       compose: [docker/compose.more.yaml] # optional, passed on to the sweep
+#     - name: tables
+#       command: uv run python scripts/some_tables.py "$RESULTS_DIR"
+#       minutes: 1
+#       reads: [quick]                      # sweeps before it whose results it uses
 #
 # Commands run with bash in the root of the clone and stop at the first step
 # that fails. $RESULTS_DIR holds one folder per block, named like the block;
@@ -26,9 +30,11 @@
 #   work folder (default: a new one in ~/rover-link-quiet), which can be deleted
 #   when the session is over.
 # --resume continues a stopped session, on the same commit and image. Blocks
-#   that ended are not repeated, whatever their result, with one exception: a
-#   sweep with missing cells measures those cells again. A block that did not run
-#   because the machine was busy gets another chance.
+#   that ended are not repeated, whatever their result, with two exceptions. A
+#   sweep with missing cells measures those cells again. A command with "reads"
+#   runs again when one of those sweeps has changed or was measured again; its
+#   own folder in $RESULTS_DIR is emptied first. A block that did not run because
+#   the machine was busy gets another chance.
 # --dry-run checks the list against this checkout, prints the plan and changes
 #   nothing.
 #
@@ -283,6 +289,9 @@ notes_on() { # notes_on <block>: everything about its last attempt that needs a 
   if [ "$result" != ok ] || [ "$note" != - ]; then
     printf -- '- %s: %s: %s\n' "$1" "$result" "$note"
   fi
+  if is_outdated "$1"; then
+    printf -- '- %s: its results are older than those of a sweep it reads\n' "$1"
+  fi
   if grep -qxF -- "$1" "$OUT/logs/stack-left" 2>/dev/null; then
     printf -- '- %s: its stack could not be brought down\n' "$1"
   fi
@@ -297,6 +306,22 @@ notes_on() { # notes_on <block>: everything about its last attempt that needs a 
 }
 
 # ---------------------------------------------------------------------- blocks
+
+# What a command with "reads" was made from: the attempts at each sweep, and its
+# table. Prints nothing for other blocks.
+sweeps_read() { # sweeps_read <block>
+  local sweep
+  if [ ! -f "$PLAN/reads/$1" ]; then return 0; fi
+  while read -r sweep; do
+    printf '%s %s %s\n' "$sweep" \
+      "$(awk -F '\t' -v name="$sweep" '$1 == name && $3 != "not run" { n++ } END { print n + 0 }' "$HISTORY")" \
+      "$(cat "$WORK/results/$sweep/summary.csv" 2>/dev/null | cksum)"
+  done <"$PLAN/reads/$1"
+}
+
+is_outdated() { # is_outdated <block>: it ended, but a sweep it reads is no longer the same
+  [ -e "$WORK/state/done/$1" ] && [ "$(cat "$WORK/state/done/$1")" != "$(sweeps_read "$1")" ]
+}
 
 ready_to_measure() { # sets NOTE when it is not
   if [ "$(git -C "$CLONE" rev-parse HEAD 2>/dev/null)" != "$COMMIT" ]; then
@@ -393,6 +418,8 @@ run_gates() { # run_gates <results folder>: a failed gate is a result, no result
 }
 
 run_command() { # sets RESULT
+  # Results of an earlier attempt must not pass for results of this one.
+  if [ -f "$PLAN/reads/$NAME" ]; then rm -rf "${WORK:?}/results/$NAME"; fi
   mkdir -p "$WORK/results/$NAME"
   run_child "$CLONE" "$LOG" "$LOG" $((UNIT * 3 + 600)) \
     env RESULTS_DIR="$WORK/results" bash "$PLAN/commands/$NAME.sh"
@@ -435,7 +462,7 @@ run_block() {
   # Before the stack comes down, which takes a while: a stop during that time
   # must not make a command run twice.
   record "$RESULT" "$NOTE"
-  if [ -n "$ended" ]; then : >"$WORK/state/done/$NAME"; fi
+  if [ -n "$ended" ]; then sweeps_read "$NAME" >"$WORK/state/done/$NAME"; fi
   if ! compose_down; then
     say "WARNING: the stack of $NAME could not be brought down"
     echo "$NAME" >>"$OUT/logs/stack-left"
@@ -524,7 +551,9 @@ main() {
   write_summary "running"
 
   while IFS='|' read -r NAME KIND _ UNIT CELLS MATRIX REPS GATES OVERLAYS <&3; do
-    if [ -e "$WORK/state/done/$NAME" ]; then
+    if is_outdated "$NAME"; then
+      say "$NAME: runs again, because a sweep it reads has changed"
+    elif [ -e "$WORK/state/done/$NAME" ]; then
       say "$NAME: ended earlier, skipped"
       continue
     fi

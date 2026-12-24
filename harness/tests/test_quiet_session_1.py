@@ -116,8 +116,10 @@ def test_the_list_runs_every_sweep_three_times_and_the_check_of_each_heartbeat_s
         }
         (file,) = re.findall(r"> (runs/\S+\.yaml)", command)
         assert f"RL_PARAMS_OVERRIDE=/{file} " in command
-    # The last block reads what the others wrote.
+    # The last block reads what the others wrote, and is made again when they change.
     assert blocks()[-1]["name"] == "details"
+    sweeps = [block["name"] for block in blocks() if "sweep" in block]
+    assert blocks()[-1]["reads"] == sweeps
 
 
 @pytest.fixture

@@ -44,7 +44,9 @@ blocks:
       printf 'heartbeat_node:\n  ros__parameters:\n    heartbeat_hz: 20.0\n    heartbeat_burst: true\n' > runs/session-1/hz20_burst.yaml
       RL_PARAMS_OVERRIDE=/runs/session-1/hz20_burst.yaml uv run rover-link bypass-check --out "$RESULTS_DIR/bypass-hz20-burst/bypass.json"
     minutes: 1
-  # Numbers that summary.csv does not have, and the median of the repeats.
+  # Numbers that summary.csv does not have, and the median of the repeats. Made
+  # again by --resume when one of the sweeps has changed.
   - name: details
     command: uv run python scripts/quiet_session_details.py "$RESULTS_DIR"
     minutes: 1
+    reads: [quick, c03, c04, c01, c02]
