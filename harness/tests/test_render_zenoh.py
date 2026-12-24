@@ -1,4 +1,4 @@
-"""Tests for the tuned Zenoh session renderer (FR-1.3/FR-1.4)."""
+"""Tests for the tuned Zenoh session renderer."""
 
 from __future__ import annotations
 

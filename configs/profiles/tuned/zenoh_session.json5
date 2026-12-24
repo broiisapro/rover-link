@@ -579,8 +579,8 @@
       /// ROS setting: increase the value to support a large number of Nodes starting all together
       max_sessions: 10000,
       /// Maximum number of incoming links that are admitted per transport
-      /// Tuned: one reliable TCP and one best-effort UDP link to the peer
-      /// (FR-1.4); the stock default of 1 admits only one.
+      /// Tuned: one reliable TCP and one best-effort UDP link to the peer;
+      /// the stock default of 1 admits only one.
       max_links: 4,
       /// Enables the LowLatency transport
       /// This option does not make LowLatency transport mandatory, the actual implementation of transport

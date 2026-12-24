@@ -3,8 +3,8 @@
 # them: `integration-tests.sh <part> <parts> [--without-netem]`.
 #
 # The files are dealt out like cards, in alphabetical order. A new file joins by
-# itself, and every file is in exactly one part. A file is never split, because
-# its tests may share a running stack.
+# itself, also in a subfolder, and every file is in exactly one part. A file is
+# never split, because its tests may share a running stack.
 #
 # --without-netem leaves out the tests that shape the link.
 set -euo pipefail
@@ -15,7 +15,9 @@ mode=${3:-}
 
 files=()
 position=0
-for file in tests/integration/test_*.py; do
+# The names pytest itself looks for.
+found=$(find -L tests/integration -name 'test_*.py' -o -name '*_test.py' | LC_ALL=C sort)
+for file in $found; do
   position=$((position + 1))
   [ $(((position - 1) % parts + 1)) -eq "$part" ] || continue
   # Every file that shapes the link says so in one of these words.
