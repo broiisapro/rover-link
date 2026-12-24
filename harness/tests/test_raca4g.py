@@ -50,6 +50,12 @@ def test_time_comes_from_the_timestamps(tmp_path):
     assert series.held.tolist() == [False, False, True, True, False, False]
 
 
+def test_a_long_gap_is_not_filled_in(tmp_path):
+    assert len(load(tmp_path, row(0), row(30)).dl_kbps) == 31
+    with pytest.raises(ValueError, match="line 3: no samples for 31 s"):
+        load(tmp_path, row(0), row(31))
+
+
 def test_two_samples_in_one_second_are_averaged(tmp_path):
     series = load(tmp_path, row(0, dl=100, snr="-"), row(0, dl=300, snr="4"), row(1, dl=500))
     assert series.dl_kbps.tolist() == [200.0, 500.0]

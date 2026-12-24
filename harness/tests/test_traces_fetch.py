@@ -1,5 +1,6 @@
 """``traces fetch``: every file is checked, and nothing here uses the network."""
 
+import http.client
 import io
 import zipfile
 
@@ -111,9 +112,19 @@ def test_missing_member_and_network_error_are_reported(tmp_path, capsys):
     broken = manifest(member="Dataset/car/other.csv")
     assert fetch.main(False, data_dir=tmp_path, manifest=broken, download=web) == 1
     out = capsys.readouterr().out
-    assert "ERROR: plain: no route" in out
+    assert "ERROR: plain: download failed: OSError('no route')" in out
     assert "ERROR: zipped: Dataset/car/other.csv is not in the archive" in out
     assert "TRACES FAILED: 1/3 verified" in out
+
+
+def test_a_cut_off_download_is_reported_and_asked_for_once(tmp_path, capsys):
+    web = FakeWeb(**{"all.zip": http.client.IncompleteRead(b"half", 100)})
+    assert fetch.main(False, data_dir=tmp_path, manifest=manifest(), download=web) == 1
+    out = capsys.readouterr().out
+    assert "ERROR: zipped: download failed: IncompleteRead" in out
+    assert "ERROR: zipped-again: download failed: IncompleteRead" in out
+    assert "TRACES FAILED: 1/3 verified" in out
+    assert len(web.asked) == 2
 
 
 def test_offline_uses_sample(tmp_path, capsys):
