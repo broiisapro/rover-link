@@ -306,7 +306,8 @@ def test_governor_passive_on_baseline_profile(baseline_stack):
         assert capacity and float(capacity.group(1)) == 0.0, block
         kbps = [float(value) for value in re.findall(r"^- ([0-9.]+)$", block, re.MULTILINE)]
         classes = re.findall(r"^- ([a-z_]+)$", block, re.MULTILINE)
-        assert classes and len(kbps) == len(classes), block
+        assert set(classes) >= {"estop", "teleop", "telemetry", "science", "video", "link"}, block
+        assert len(kbps) == len(classes), block
         assert all(value == 0.0 for value in kbps), block
 
     commands = _observe_topic(env, "/rl/video/bitrate_cmd")
