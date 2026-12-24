@@ -15,6 +15,7 @@ import time
 from pathlib import Path, PurePosixPath
 
 import pytest
+from rover_link_harness.impair.netem import default_limit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SIDES = ("rover", "base")
@@ -187,8 +188,18 @@ def test_the_link_follows_the_schedule_on_both_sides(trace_stack):
     for side in SIDES:
         shown = netem(env, side)
         assert shown.count("qdisc netem") == 1, shown
-        for part in (f"delay {last['delay_ms']}ms", f"loss {last['loss_pct']}%", "rate 1900Kbit"):
+        for part in (f"delay {last['delay_ms']}ms", f"loss {last['loss_pct']}%"):
             assert part in shown, shown
+        shaper = compose(
+            env,
+            "exec",
+            "-T",
+            side,
+            "sh",
+            "-c",
+            'for i in /sys/class/net/*; do tc class show dev "${i##*/}"; done',
+        ).stdout
+        assert re.findall(r"^class htb .* rate (\S+)", shaper, re.MULTILINE) == ["1900Kbit"], shaper
         sent, dropped = map(
             int, re.search(r"Sent \d+ bytes (\d+) pkt \(dropped (\d+)", shown).groups()
         )
@@ -207,6 +218,7 @@ def test_the_link_follows_the_schedule_on_both_sides(trace_stack):
         for step, line in zip(steps, lines, strict=True):
             assert line["ok"], line
             wanted = {key: step[key] for key in ("delay_ms", "loss_pct", "rate_kbit")}
+            wanted["queue_bytes"] = 1514 * default_limit(step["rate_kbit"])
             assert {key: line["applied"][key] for key in wanted} == pytest.approx(wanted), line
         print(f"{side}: {summary}")
         assert (summary["steps_applied"], summary["failed"], summary["overdue"]) == (10, 0, 0)
