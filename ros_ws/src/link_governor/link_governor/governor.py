@@ -221,7 +221,7 @@ class GovernorCore:
         hold = None
         if self.science is not None:
             hold = self.science.update(
-                float(report.video_rx_kbps), now_s, self._science_rate_kbps, report_age_s
+                float(report.total_rx_kbps), now_s, self._science_rate_kbps, report_age_s
             )
         allocation = self._allocate(capacity_kbps, hold)
         self._video_share_kbps = allocation[TopicClass.VIDEO]
