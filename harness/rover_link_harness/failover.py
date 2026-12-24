@@ -46,6 +46,7 @@ from rover_link_harness.schemas import ConditionJson
 
 VIDEO_RADIO = "radio24"
 CONTROL_RADIO = "radio900"
+FAILOVER_FILE = "summary_phase2.csv"
 EVENTS_FILE = "network_events.jsonl"
 INTERFACE_BYTES = "interface_bytes_{side}.jsonl"
 # The gate asks for 95 %, so the leak has to be known to within 2 %.

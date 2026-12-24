@@ -17,6 +17,7 @@ from typing import Annotated
 import yaml
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 from rover_link_harness import sweep
+from rover_link_harness.failover import FAILOVER_COLUMNS
 from rover_link_harness.schemas import SUMMARY_COLUMNS
 
 # Starting and stopping the stack around one cell, measured on the Mac.
@@ -151,12 +152,15 @@ def check_gate(gate: object, block: SweepBlock, cells: list[sweep.CellSpec]) -> 
     checks = gate.get("checks")
     if not isinstance(checks, list) or not checks:
         raise wrong("needs 'checks' or 'bypass'")
+    columns = {*SUMMARY_COLUMNS}
+    if all(cell.networks for cell in cells):
+        columns |= {*FAILOVER_COLUMNS}
     measured = {(cell.condition_id, cell.profile_label()) for cell in cells}
     notes = []
     for check in checks:
         other = check.get("other_profile") if isinstance(check, dict) else None
         check_op(check, needs_value=other is None)
-        if check.get("column") not in SUMMARY_COLUMNS:
+        if check.get("column") not in columns:
             raise wrong(f"{check.get('column')!r} is not a column of summary.csv")
         if check.get("scope", "reps") not in ("reps", "every_row"):
             raise wrong(f"unknown scope {check['scope']!r}")
