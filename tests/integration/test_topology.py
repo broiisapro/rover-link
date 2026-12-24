@@ -267,8 +267,8 @@ def profile_stack(request) -> ProfileStack:
 def test_base_can_start_before_the_rover(profile):
     """Compose starts both at once, so either can be first by a moment.
 
-    Without the wait in the entrypoint, the router of a tuned base that is
-    first exits, because it looks up ``rover`` before that name exists.
+    A tuned base router that connects TCP and UDP side by side exits when it
+    looks up ``rover`` before that name exists. It has to connect TCP first.
     """
     run_name = f"it-order-{uuid.uuid4().hex[:8]}"
     run_dir = REPO_ROOT / "runs" / run_name
@@ -291,6 +291,12 @@ def test_base_can_start_before_the_rover(profile):
         except AssertionError as error:
             logs = stack.compose("logs", "--no-color", "--tail", "20", "base").stdout
             raise AssertionError(f"{error}\nbase container:\n{logs}") from error
+        opened = [
+            "udp" if "src: udp/" in line else "tcp"
+            for line in _router_log(stack, "base").splitlines()
+            if "New transport link opened" in line
+        ]
+        assert opened == (["tcp", "udp"] if profile == "tuned" else ["tcp"])
     finally:
         stack.compose("down", "-v", "--remove-orphans", timeout=300.0)
 
