@@ -69,6 +69,28 @@ def test_only_the_full_stream_is_sent_by_default() -> None:
     ]
 
 
+def test_a_waiting_copy_leaves_before_the_next_frame() -> None:
+    """The base ignores a copy that a newer frame has overtaken."""
+    rig = Rig(duplicate_max_kbps=400)
+    early = FRAME_NS // 4
+    assert rig.tick(0, full=[_unit(True)]) == [("full", 1)]
+    assert rig.tick(early, full=[_unit()]) == [("full", 1), ("full", 2)]
+    assert rig.tick(2 * early) == [], "no copy goes out a third time"
+    assert rig.tick(4 * early, full=[_unit()]) == [("full", 2), ("full", 3)]
+
+
+def test_thumbnails_made_before_the_switch_are_not_sent_after_it() -> None:
+    rig = Rig()
+    for index in range(4):
+        rig.tick(index * THUMB_NS, full=[_unit(True)], thumbnails=[_unit(True)])
+    rig.sender.set_mode("thumbnail")
+    assert rig.tick(2 * S_NS, thumbnails=[_unit(True)]) == [("thumbnail", 1)]
+
+
+def test_the_thumbnail_limit_leaves_room_on_the_control_radio() -> None:
+    assert THUMBNAIL_MAX_KBPS <= 60
+
+
 def test_thumbnail_mode_sends_no_full_frame() -> None:
     rig = Rig()
     rig.tick(0, full=[_unit(True)])
