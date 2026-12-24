@@ -218,3 +218,48 @@ def test_readme_block_matches_the_published_results(tmp_path: Path) -> None:
         "README results block is stale; run "
         "`uv run python -m rover_link_harness.publish readme results/published README.md`"
     )
+
+
+LATER_PHASES = {
+    "Dual radio and failover": "published-failover",
+    "Video error correction": "published-fec",
+    "Autonomy handoff": "published-handoff",
+    "Realism": "published-realism",
+}
+MEASURED_RE = re.compile(r"\d\s?(?:%|(?:ms|s|m|dB|points|[kM]bit/s)\b)|\bMAPE\b[^.]*\d")
+
+
+def result_numbers(section: str) -> list[str]:
+    """Sentences with a measured quantity that do not call it a target."""
+    prose = re.sub(r"```.*?```", "", section, flags=re.DOTALL)
+    sentences = re.split(r"(?<=[.:])\s+", " ".join(prose.replace("**", "").split()))
+    return [s for s in sentences if MEASURED_RE.search(s) and "target" not in s.lower()]
+
+
+def readme_section(title: str) -> str:
+    text = README.read_text(encoding="utf-8")
+    return re.split(r"^#{2,3} ", text.split(f"\n### {title}\n")[1], flags=re.MULTILINE)[0]
+
+
+@pytest.mark.parametrize(
+    ("text", "caught"),
+    [
+        ("Small pictures came after 940 ms.", True),
+        ("Stalls fell by 40% at best.", True),
+        ("The MAPE is 31 for the tuned profile.", True),
+        ("The rover stood 0.4 m off. The target is 1.0 m.", True),
+        ("The target is to stand within 1.0 m in 60 s.", False),
+        ("Published at MMSys 2018 for ROS 2.\n```bash\nsweep --reps 3 # 60 s\n```", False),
+    ],
+)
+def test_result_numbers_are_told_from_targets(text: str, caught: bool) -> None:
+    assert bool(result_numbers(text)) is caught
+
+
+@pytest.mark.parametrize(("title", "folder"), LATER_PHASES.items())
+def test_a_later_phase_has_no_result_numbers_until_it_is_published(title: str, folder: str) -> None:
+    section = readme_section(title)
+    is_published = (PUBLISHED.parent / folder).exists()
+
+    assert ("not measured yet" in " ".join(section.lower().split())) is not is_published
+    assert is_published or result_numbers(section) == []
