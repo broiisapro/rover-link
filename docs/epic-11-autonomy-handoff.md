@@ -13,15 +13,16 @@ stateDiagram-v2
     [*] --> TELEOP
     TELEOP --> LINK_DEGRADED: failsafe trips, or no answer from the base for 2.5 s
     LINK_DEGRADED --> TELEOP: link healthy again
-    LINK_DEGRADED --> AUTONOMY_RETURN: still lost after 2 s
-    LINK_DEGRADED --> AUTONOMY_HOLD: still lost after 2 s, no breadcrumb or operator stop
+    LINK_DEGRADED --> AUTONOMY_RETURN: no answer either after 2 s
+    LINK_DEGRADED --> AUTONOMY_HOLD: the same, but no breadcrumb or operator stop
     AUTONOMY_RETURN --> AUTONOMY_HOLD: arrived, return failed, or operator stop
     AUTONOMY_RETURN --> TELEOP: operator resumes
     AUTONOMY_HOLD --> TELEOP: operator resumes
 ```
 
 - **Healthy** means that both directions work: the failsafe is not tripped, so heartbeats arrive, and the base has answered a probe within the last second. A link that has failed only on the way back counts as lost, because the operator then sees nothing.
-- **A link that never worked is not a blackout.** Until it was healthy once, the rover stays in `TELEOP`, and the failsafe holds it.
+- **Two seconds without heartbeats are not enough to leave the operator.** The base must also have stopped answering probes. If only heartbeats are missing, the failsafe holds the rover in `LINK_DEGRADED` and it doesn't drive back.
+- **A link that never worked is not a blackout.** Until it was healthy once since the mode manager started, the rover stays in `TELEOP`. The failsafe holds it only if no heartbeats arrive. If just the way back to the base is broken, the operator can drive without seeing anything.
 - **Resuming** counts only if it was sent after the link came back and arrives when the link has been healthy for 2 s. A refused resume is forgotten, and one that took more than 4 s to arrive is refused. Otherwise control would change hands at a moment the operator didn't choose.
 - `blackout_ms` and `healthy_ms` in `rover_autonomy/config/params.yaml` set the two waits of 2 s.
 
@@ -31,12 +32,13 @@ stateDiagram-v2
 
 | Mode | Who drives |
 |---|---|
-| no mode manager running | the operator, as without this epic |
+| none announced yet | the operator, as without this epic |
 | `TELEOP` | the operator, unless the link-loss failsafe holds the rover |
 | `AUTONOMY_RETURN` | Nav2 through `/cmd_vel_nav`, with or without a link |
 | `LINK_DEGRADED`, `AUTONOMY_HOLD`, anything unknown | nobody |
 
-- The operator's e-stop beats every mode, and only the operator lifts it.
+- The operator's e-stop beats every mode, and only the operator lifts it. **But it has to reach the rover, and it travels only over the radio.** In a total blackout, which is when Nav2 drives, the operator cannot stop the return.
+- **If the mode manager dies**, the last mode counts. After `TELEOP` the operator goes on driving, without the protection of this epic. After any other mode nobody can drive, even with the link back, until it is started again. Nothing restarts it by itself, and `resume_node` then only says that the rover announces no mode.
 - Everything runs out: an operator command after 500 ms, Nav2's after 300 ms, an announced mode other than `TELEOP` after 3 s. An age that is negative, because the clock was set back, counts as too old.
 - **Old commands.** When control goes back to the operator, the simulator forgets every earlier command and accepts only commands sent after that moment. So a queue that built up during the blackout can't move the rover.
 
@@ -137,10 +139,10 @@ The image with Nav2 is about twice the size of the main one (6.4 GB against 3.2 
 
 ## Limits
 
-- **A restarted mode manager forgets.** If it restarts during an outage it begins in `TELEOP`. The failsafe still holds the rover, but once the link is back the operator's commands work without a resume, and the breadcrumbs are gone.
+- **A restarted mode manager forgets.** If it is started again during an outage it begins in `TELEOP`. The failsafe still holds the rover, but once the link is back the operator's commands work without a resume, and the breadcrumbs are gone.
 - **The base doesn't see it happen.** Modes and breadcrumbs sent while the link is down are lost. The base learns the current mode when the link is back; the rest is only in the rover's logs.
 - **An empty, exact world.** The rover knows its position perfectly and there is nothing to run into. A real rover would need localisation and a sensor.
-- **More traffic at startup.** The base also sees Nav2's nodes, so their announcements cross the link: about 100 to 135 kB more in the first 30 s, in two pairs of runs. They are sent again after an outage of more than 60 s, when the routers have given up their session, and not after a shorter one.
-- **An outage of about a minute or more can leave the link dead.** The routers give up their session after 60 s without contact. When the link returned just then, nothing got through afterwards in 4 of 41 outages: two were still dead after more than three minutes, one recovered after about a minute. A longer outage is not safe either: after 95 s, 1 of 4 links came back with only part of its traffic. The cause is not known, and there is no fix. The rover then keeps standing at its breadcrumb and no resume reaches it. The scenario normally restores the link earlier, after 34 to 42 s so far, but its deadline of 60 s allows a return that ends close to this point.
-- **After a long outage the operator has to wait.** A resume is a reliable message and travels over TCP. TCP pauses longer after every failed try, so after an outage of about 35 s it usually moved again only 53 to 55 s after the link died, while heartbeats and telemetry over UDP are back at once. Until then `resume_node` says `NOT RESUMED` and has to be run again. Lifting an operator's e-stop waits the same way; the stop itself also travels in every heartbeat.
+- **More traffic at startup.** The base also sees Nav2's nodes, so their announcements cross the link: about 100 to 135 kB more in the first 30 s, in two pairs of runs on a busy development machine. They are sent again after an outage of more than 60 s, when the routers have given up their session, and not after a shorter one.
+- **An outage of about a minute or more can leave the link dead.** The counts here come from test runs on shared machines; they show that it happens, not how often. The routers give up their session after 60 s without contact. When the link returned just then, nothing got through afterwards in 4 of 41 outages: two were still dead after more than three minutes, one recovered after about a minute. A longer outage is not safe either: after 95 s, 1 of 4 links came back with only part of its traffic. The cause is not known, and there is no fix. The rover then keeps standing at its breadcrumb and no resume reaches it. The scenario normally restores the link earlier, after 34 to 42 s so far, but its deadline of 60 s allows a return that ends close to this point.
+- **After a long outage the operator has to wait.** A resume is a reliable message and travels over TCP. TCP pauses longer after every failed try, so after an outage of about 35 s it usually moved again only 53 to 55 s after the link died, measured on a busy development machine. Heartbeats and telemetry over UDP are usually back within a second, but in three early runs they fell silent again for 11 to 17 s. Until then `resume_node` says `NOT RESUMED` and has to be run again. Lifting an operator's e-stop waits the same way; the stop itself also travels in every heartbeat.
 - **Not tried:** a link that fades instead of dying at once, a return of hundreds of metres, and other signal seeds on the real stack.
