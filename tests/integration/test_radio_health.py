@@ -25,6 +25,8 @@ DOWN_WITHIN_S = 1.0
 # Three answers in a row, 100 ms apart, and the next report.
 UP_WITHIN_S = 2.0
 OUTAGE_S = 5.0
+# The router gives up a silent link after 60 s.
+LINK_DROPPED_S = 85.0
 
 
 class DualStack:
@@ -56,9 +58,9 @@ class DualStack:
             )
             time.sleep(0.2)
 
-    def tc(self, *argv: str) -> int:
-        """Run tc on the rover and return the container's time right after it."""
-        done = self.stack.exec_in("rover", ["sh", "-c", f"tc {' '.join(argv)} && date +%s%N"])
+    def tc(self, *argv: str, side: str = "rover") -> int:
+        """Run tc and return the container's time right after it."""
+        done = self.stack.exec_in(side, ["sh", "-c", f"tc {' '.join(argv)} && date +%s%N"])
         assert done.returncode == 0, done.stderr
         return int(done.stdout.split()[-1])
 
@@ -103,3 +105,25 @@ def test_a_blackout_takes_down_only_its_radio(dual):
     control = [row for row in dual.health("radio900", since_ns=dark_ns) if row["t_ns"] <= up_ns]
     assert len(control) > 20
     assert all(row["up"] for row in control), "the outage reached the control radio"
+
+
+def test_a_radio_without_a_link_stays_down(dual):
+    """After 60 s the router drops the dead link and uses the other radio.
+
+    The probes of the dead radio are then answered again, which must not count.
+    This is the last test in the file: the link may not come back afterwards.
+    """
+    dual.wait_for("radio24", up=True, since_ns=time.time_ns(), timeout_s=30.0)
+    interfaces = {side: dual.stack.radio_interfaces(side)["radio24"] for side in ("rover", "base")}
+    for side, interface in interfaces.items():
+        dark_ns = dual.tc(
+            "qdisc", "add", "dev", interface, "root", "netem", "loss", "100%", side=side
+        )
+    dual.wait_for("radio24", up=False, since_ns=dark_ns, timeout_s=15.0)
+    time.sleep(LINK_DROPPED_S)
+    rows = dual.health("radio24", since_ns=dark_ns + int(DOWN_WITHIN_S * 1e9))
+    assert (rows[-1]["t_ns"] - dark_ns) / 1e9 > LINK_DROPPED_S - 5.0
+    wrong = [round((row["t_ns"] - dark_ns) / 1e9, 1) for row in rows if row["up"]]
+    assert not wrong, f"radio24 read as up without a link, {wrong[:5]} s into the outage"
+    control = dual.health("radio900", since_ns=dark_ns)
+    assert all(row["up"] for row in control[-20:])

@@ -8,6 +8,9 @@ A radio is down once no answer has come for ``radio_outage_ms``, and up again
 once three probes in a row were answered. One answer is not enough to come back:
 at the edge of coverage single packets get through long before video could. A
 radio starts as down, because nothing has been heard over it yet.
+
+The node passes on only answers that this radio really carried, see
+``radio_interface.py``.
 """
 
 from __future__ import annotations

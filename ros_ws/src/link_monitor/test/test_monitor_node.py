@@ -17,6 +17,7 @@ import yaml
 from link_monitor import monitor_node
 from link_monitor.channel_rssi import ChannelRssi, RssiSettings
 from link_monitor.radio_health import RadioSettings
+from link_monitor.radio_interface import RadioInterface
 from link_monitor.rssi_model import RssiModel
 from rclpy.exceptions import ParameterException
 from rclpy.node import Node
@@ -145,6 +146,20 @@ def dual(ros, monkeypatch):
     """The two-radio profile."""
     monkeypatch.setenv("RL_PROFILE", "tuned-dual")
     ros.health_log = ros.log.with_name("radio_health.jsonl")
+    # Counters that move by 1000 bytes per reading, except on a dead radio.
+    ros.dead = set()
+    counters = {}
+
+    def read(interface):
+        if interface not in ros.dead:
+            counters[interface] = counters.get(interface, 0) + 1000
+        return counters.get(interface, 0), counters.get(interface, 0)
+
+    monkeypatch.setattr(
+        monitor_node,
+        "RadioInterface",
+        lambda host, log: RadioInterface(host, log, find=lambda name: name, read=read),
+    )
     return ros
 
 
@@ -187,6 +202,22 @@ def test_the_rover_probes_both_radios_and_reports_their_health(dual):
         ("radio900", False),
         ("radio24", True),
     ]
+
+
+def test_answers_that_took_the_other_radio_do_not_count(dual):
+    dual.dead.add("rover-radio24")
+    node = monitor_node.MonitorNode()
+    for _ in range(5):
+        node._probe_radios()
+        for topic, message in dual.sent[-2:]:
+            dual.heard[topic](_probe("base", message.seq, message.t_sent_ns))
+    node._publish_health()
+    node.close()
+    health = [message for topic, message in dual.sent if topic == "/rl/link/radio_health"]
+    assert {message.radio: message.up for message in health} == {
+        "radio900": True,
+        "radio24": False,
+    }
 
 
 def test_the_base_answers_the_rover_over_the_same_radio(dual):
