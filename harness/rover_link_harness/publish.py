@@ -9,7 +9,9 @@ Two module entry points, run with ``python -m rover_link_harness.publish``
 ``publish`` copies ``summary.csv``, ``report.md``, ``meta.json``, the three
 plots and (when the sweep ran the bypass check) ``bypass.json`` into the
 published directory. Before copying it refuses a set that could not back the
-resume line: any row marked ``contended``, a sweep that does not cover the
+resume line: any row marked ``contended``, any whose impairment was not read
+back as asked or whose recording is incomplete, a set from more than one commit
+or backend, a sweep that does not cover the
 whole matrix in ``configs/sweeps/full.yaml`` (same conditions, profiles and
 repetitions for every cell), fewer than ``MIN_REPS`` repetitions per cell, or
 run counts in ``meta.json`` that are missing or disagree with ``summary.csv``.
@@ -112,13 +114,23 @@ def check_publication(
         return []
 
     problems: list[str] = []
-    contended = [_label(row) for row in rows if _is_true(row.get("contended"))]
-    if contended:
-        problems.append(
-            f"{len(contended)} contended cells (load average over 8 while they ran): "
-            + ", ".join(contended[:5])
-            + (" ..." if len(contended) > 5 else "")
-        )
+    for column, spoiled, what in (
+        ("contended", True, "contended cells (load average over 8 while they ran)"),
+        ("readback_ok", False, "cells whose link was not impaired as asked"),
+        ("bag_ok", False, "cells without a complete recording"),
+    ):
+        cells = [_label(row) for row in rows if _is_true(row.get(column)) is spoiled]
+        if cells:
+            problems.append(
+                f"{len(cells)} {what}: " + ", ".join(cells[:5]) + (" ..." if len(cells) > 5 else "")
+            )
+    for key, mixed in (
+        ("git_shas", "measured from {} commits"),
+        ("backends", "measured with {} backends"),
+    ):
+        values = meta.get(key) or []
+        if len(values) > 1:
+            problems.append(f"{mixed.format(len(values))}: {', '.join(values)}")
 
     expected = {(cell.condition_id, cell.profile_label()) for cell in expand_cells(matrix)}
     counts = Counter((str(row.get("condition_id")), str(row.get("profile"))) for row in rows)
