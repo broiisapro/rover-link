@@ -142,12 +142,8 @@ def test_the_shipped_file_lists_every_setting_with_its_default():
 
 @pytest.fixture
 def dual(ros, monkeypatch):
-    """The two-radio profile, with its class rules taken from the tuned one."""
-    real = monitor_node.profile_for
+    """The two-radio profile."""
     monkeypatch.setenv("RL_PROFILE", "tuned-dual")
-    monkeypatch.setattr(
-        monitor_node, "profile_for", lambda cls, _profile, name: real(cls, "tuned", name)
-    )
     ros.health_log = ros.log.with_name("radio_health.jsonl")
     return ros
 
