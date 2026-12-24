@@ -88,8 +88,8 @@ kept unchanged for history.
   tuned stream never runs at the old 2000 kbit/s default while the link is
   still unknown. A TCP-style slow start then doubles the estimate per second
   and adds 400 kbit/s per second to the target until the first congestion
-  signal; the budget clamps every command. The RTT trigger also needs a
-  100 ms absolute rise, so scheduler jitter on the 1-2 ms loopback is not read
+  signal; the budget clamps every command. The ABR's RTT trigger also needs
+  a 50 ms absolute rise, so scheduler jitter on the 1-2 ms loopback is not read
   as a queue. Measured on `c00_clean_d50`: the first 10 s of `video_tx.jsonl`
   fell from 2.60 MB (2078 kbit/s mean) to 0.92 MB (734 kbit/s mean), and the
   target still reached the 2155 kbit/s ceiling at 44.7 s on the recorded run
@@ -106,3 +106,55 @@ kept unchanged for history.
   repaired or the governor leaves room for the reserved classes. The system on
   `main` keeps the plain 5 % loss rule until then; the measurements and the
   before/after table are in the PR.
+
+## Status (24 December 2026)
+
+How the governor on the tuned profile behaves now, what is optional, and what is
+still open. Where this differs from the text above, this is right.
+
+**Behaviour**
+
+- It probes upward while nothing points to congestion: doubling at first, then
+  100 kbit/s per second for the capacity estimate and 200 for the bitrate.
+- It starts at 500 kbit/s, and it backs off once receiver reports have been
+  missing for 2 s.
+- More than 5 % frame loss counts as congestion. So does a round trip more than
+  half above its 10 s minimum, if it rose by at least 20 ms for the capacity
+  estimate or 50 ms for the bitrate. Without the 20 ms, a busy machine was
+  enough: on a link of 3.5 ms, 2.4 ms more had cut the estimate twice.
+
+**Optional, both off by default** (`link_governor/config/params.yaml`)
+
+- `loss_aware`: loss that a link always has is not congestion. Video may then use
+  the capacity minus the other classes' reserves and minus
+  `reliable_headroom_frac` (0.15), which reliable traffic needs to send lost
+  packets again. It replaces draft PR #155, which had no such limit.
+- `science_floor`: video never gets the science reserve while science has samples
+  to send. Science slows down when samples queue up, which the governor sees from
+  two things: less arrives than is sent, or a sample takes more than a second to
+  reach the governor itself, because it waits behind a full router.
+
+With both off, steady random loss is still read as congestion, and science is
+still the first class to be cut.
+
+**Checked**
+
+- All tests that the requirements name for the budget, the bitrate controller and
+  the link monitor exist and pass.
+- The controller's code reads no impairment settings, and no environment variable
+  carries them into the containers.
+
+**Open**
+
+- Whether `loss_aware`, `science_floor` or both become the tuned default. That
+  needs repeated runs on a quiet machine at 10 % and 20 % loss and at 5 % loss
+  with 800 kbit/s.
+- Earlier sweeps also recorded dashboard pictures over the measured link, which
+  raised the round-trip time the governor reacts to (fixed in PR #215). With a
+  rate limit they also dropped small packets that the limit should have let
+  through (fixed in PR #237). Their numbers for the governor have to be measured
+  again.
+- The containers mount the whole `runs` folder. A sweep writes `condition.json`
+  only after a cell is finished, but those of earlier cells are readable on the
+  rover, and the folder of the current run is named after its condition. Nothing
+  on the rover reads either. The requirement asks that they are not there at all.
