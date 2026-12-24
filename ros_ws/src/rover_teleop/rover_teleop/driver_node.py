@@ -1,9 +1,13 @@
 """Base-side scripted teleop driver (FR-1.6).
 
-Publishes ``TeleopCommand`` at 20 Hz on ``/rl/teleop/cmd`` from the seeded
-loop of ``configs/teleop_profile.yaml`` and appends every sent command to
+Publishes ``TeleopCommand`` at 20 Hz on ``/rl/teleop/cmd`` from a seeded drive
+of ``configs/teleop_profile.yaml`` and appends every sent command to
 ``teleop_tx.jsonl``. One wall-clock-based timer does both, so the publish
 stream and the log cannot drift apart.
+
+The ``teleop_profile`` parameter names the drive; empty, the default, runs the
+unnamed one. While ``hold_drive`` is true the commands are zero, and setting it
+to false starts the drive from its beginning.
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ from __future__ import annotations
 import os
 
 import rclpy
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.executors import ExternalShutdownException
 from rover_link_common import events
 from rover_link_common.classes import TopicClass
@@ -18,7 +23,7 @@ from rover_link_common.lifecycle import try_shutdown
 from rover_link_common.qos import profile_for
 from rover_link_msgs.msg import TeleopCommand
 
-from rover_teleop.profile import command_at, expand, load_profile, loop_duration
+from rover_teleop.profile import DriveClock, expand, load_profile, loop_duration
 
 RATE_HZ = 20.0
 TOPIC = "/rl/teleop/cmd"
@@ -35,18 +40,31 @@ def main() -> None:
             raise SystemExit(2)
 
         seed = int(os.environ.get("RL_SEED", "42"))
-        segments = expand(load_profile(), seed)
+        node.declare_parameter("teleop_profile", "")
+        node.declare_parameter("hold_drive", False)
+        drive = str(node.get_parameter("teleop_profile").value)
+        try:
+            spec = load_profile(drive=drive)
+        except ValueError as exc:
+            node.get_logger().error(str(exc))
+            raise SystemExit(2) from exc
+        segments = expand(spec, seed)
         writer = events.EventWriter(events.stream_path("teleop_tx"))
         publisher = node.create_publisher(
             TeleopCommand, TOPIC, profile_for(TopicClass.TELEOP, profile, TOPIC)
         )
 
-        start_ns = events.now_ns()
+        clock = DriveClock(
+            segments,
+            loop=spec.loop,
+            start_ns=events.now_ns(),
+            held=bool(node.get_parameter("hold_drive").value),
+        )
         counters = {"seq": 0}
 
         def publish() -> None:
             stamp_ns = events.now_ns()
-            command = command_at(segments, (stamp_ns - start_ns) / 1e9)
+            command = clock.command(stamp_ns)
             seq = counters["seq"]
             counters["seq"] = seq + 1
             publisher.publish(
@@ -59,9 +77,22 @@ def main() -> None:
             )
             writer.write({"seq": seq, "t_sent_ns": stamp_ns})
 
+        def on_set_parameters(params: list) -> SetParametersResult:
+            for parameter in params:
+                if parameter.name == "teleop_profile" and str(parameter.value) != drive:
+                    return SetParametersResult(
+                        successful=False, reason="teleop_profile is read once at startup"
+                    )
+            for parameter in params:
+                if parameter.name == "hold_drive":
+                    clock.set_held(bool(parameter.value), events.now_ns())
+            return SetParametersResult(successful=True)
+
+        node.add_on_set_parameters_callback(on_set_parameters)
         node.create_timer(1.0 / RATE_HZ, publish)
         node.get_logger().info(
-            f"teleop profile: {len(segments)} segments, {loop_duration(segments):.1f} s loop"
+            f"teleop profile: {drive or 'default'}, {len(segments)} segments, "
+            f"{loop_duration(segments):.1f} s {'loop' if spec.loop else 'once'}"
         )
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
