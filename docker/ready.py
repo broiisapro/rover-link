@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Readiness check: wait until every topic this side subscribes to has
-delivered at least one message. Prints READY: n/n topics or
+delivered at least one message, except those marked `wait_ready: false` in the
+topic table, which a healthy stack may stay silent on. Prints READY: n/n topics or
 NOT READY: missing: <topics> and exits 0 or 1.
 """
 
@@ -15,13 +16,6 @@ import time
 import rclpy
 from rover_link_common import topics
 from rover_link_common.qos import profile_for
-
-# Event-driven topics carry a message only when something happens: the
-# keyframe request is sent on a frame gap (and once at stream start), so a
-# healthy stack can legitimately publish nothing while this probe listens.
-# Readiness must not wait for them; the video stack tests cover the request
-# path itself.
-EVENT_DRIVEN = frozenset({"/rl/video/keyframe_request"})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -38,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
         print("NOT READY: RL_PROFILE is not set", flush=True)
         return 1
 
-    specs = [spec for spec in topics.load() if side in spec.sub and spec.name not in EVENT_DRIVEN]
+    specs = [spec for spec in topics.load() if side in spec.sub and spec.wait_ready]
     if not specs:
         print("NOT READY: no topics for this side", flush=True)
         return 1

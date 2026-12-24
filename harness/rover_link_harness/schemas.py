@@ -1,6 +1,9 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+Radio = Literal["radio900", "radio24"]
+VideoStream = Literal["full", "thumbnail"]
 
 
 class TeleopTx(BaseModel):
@@ -71,6 +74,9 @@ class VideoTx(BaseModel):
     keyframe: bool
     bitrate_kbps: int
     codec: str
+    stream: VideoStream = "full"
+    fec_k: int | None = None
+    fec_m: int | None = None
 
 
 class VideoRx(BaseModel):
@@ -82,6 +88,10 @@ class VideoRx(BaseModel):
     decode_ok: bool
     displayable: bool
     keyframe: bool
+    stream: VideoStream = "full"
+    fec_k: int | None = None
+    fec_m: int | None = None
+    shards_rx: int | None = None
 
 
 class BitrateEvent(BaseModel):
@@ -119,6 +129,27 @@ class ZenohEvent(BaseModel):
     t_ns: int
 
 
+class RadioHealthEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    t_ns: int
+    radio: Radio
+    up: bool
+    loss_pct: float
+    rtt_ms: float
+    rx_kbps: float
+    last_reply_ns: int
+
+
+class VideoModeEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    t_ns: int
+    mode: VideoStream
+    reason: str
+
+
+# Logs every cell has.
 STREAMS: dict[str, type[BaseModel]] = {
     "teleop_tx.jsonl": TeleopTx,
     "teleop_rx.jsonl": TeleopRx,
@@ -133,6 +164,12 @@ STREAMS: dict[str, type[BaseModel]] = {
     "link_quality.jsonl": LinkQualityEvent,
     "estop_events.jsonl": EstopEvent,
     "zenoh_events.jsonl": ZenohEvent,
+}
+
+# Logs a cell has only when the feature that writes them ran.
+OPTIONAL_STREAMS: dict[str, type[BaseModel]] = {
+    "radio_health.jsonl": RadioHealthEvent,
+    "video_mode.jsonl": VideoModeEvent,
 }
 
 
@@ -157,6 +194,23 @@ class ConditionParams(BaseModel):
     limit_pkts: int | None = None
 
 
+class NetworkEvent(BaseModel):
+    """A change to one radio during a cell, timed from the start of measuring."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    t_s: float = Field(ge=0)
+    network: Radio
+    action: Literal["blackout", "restore", "apply"]
+    params: ConditionParams | None = None
+
+    @model_validator(mode="after")
+    def _only_apply_has_params(self) -> "NetworkEvent":
+        if (self.action == "apply") != (self.params is not None):
+            raise ValueError("params goes with action 'apply', and only with it")
+        return self
+
+
 class ConditionJson(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -164,6 +218,7 @@ class ConditionJson(BaseModel):
     profile: str
     rep: int
     params: ConditionParams
+    # Keyed by side; on two-radio runs each side is keyed by radio in turn.
     readback: dict[str, dict[str, Any] | list[Any]]
     t_start_ns: int
     t_warm_ns: int
@@ -172,6 +227,10 @@ class ConditionJson(BaseModel):
     git_sha: str
     image_id: str
     seed: int
+    variant: str | None = None
+    params_override: dict[str, dict[str, Any]] | None = None
+    networks: dict[Radio, ConditionParams] | None = None
+    events: list[NetworkEvent] | None = None
 
 
 class ProbeResult(BaseModel):
