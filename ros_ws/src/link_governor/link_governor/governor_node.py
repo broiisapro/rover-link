@@ -10,13 +10,19 @@ science rate to ``/science_node`` through an rclpy parameter client; absent
 nodes are logged once and retried on later ticks. On the baseline profile the
 governor stays passive: no allocation, no bitrate commands, no parameter
 writes.
+
+The fields of ``GovernorSettings`` are this node's parameters, set in
+``config/params.yaml``.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import os
 
 import rclpy
+from rcl_interfaces.msg import ParameterDescriptor
+from rclpy.exceptions import ParameterException
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.parameter import Parameter
@@ -30,6 +36,7 @@ from rover_link_msgs.msg import BitrateCommand, BudgetAllocation, LinkQuality, R
 
 from link_governor.capacity import load_capacity_config
 from link_governor.governor import GovernorCore, GovernorRunner
+from link_governor.settings import GovernorSettings
 
 ALLOCATION_TOPIC = "/rl/budget/allocation"
 BITRATE_TOPIC = "/rl/video/bitrate_cmd"
@@ -127,6 +134,22 @@ class RosParameterSink:
             self._logged_failure = True
 
 
+def declare_settings(node: Node) -> GovernorSettings:
+    """Declare every governor setting as a parameter and validate the values.
+
+    The parameters are read-only because the controllers are built from them
+    once: a change at run time is refused instead of silently ignored. Raises
+    ``ParameterException`` for a wrong type and ``ValueError`` for a wrong value.
+    """
+    values = {
+        field.name: node.declare_parameter(
+            field.name, field.default, ParameterDescriptor(read_only=True)
+        ).value
+        for field in dataclasses.fields(GovernorSettings)
+    }
+    return GovernorSettings(**values)
+
+
 class GovernorNode(Node):
     """The ROS wrapper around :class:`GovernorRunner`."""
 
@@ -140,9 +163,10 @@ class GovernorNode(Node):
             raise SystemExit(2)
 
         try:
+            settings = declare_settings(self)
             cfg = load_budget(profile)
             capacity_cfg = load_capacity_config(profile)
-        except ValueError as exc:
+        except (ParameterException, ValueError) as exc:
             self.get_logger().error(str(exc))
             self.destroy_node()
             rclpy.shutdown()
@@ -150,7 +174,7 @@ class GovernorNode(Node):
 
         logger = self.get_logger()
         self.runner = GovernorRunner(
-            GovernorCore(cfg, capacity_cfg=capacity_cfg),
+            GovernorCore(cfg, capacity_cfg=capacity_cfg, settings=settings),
             RosGovernorPublisher(self, profile),
             RosParameterSink(self, SIM_NODE, logger.warning),
             RosParameterSink(self, SCIENCE_NODE, logger.warning),
@@ -177,6 +201,11 @@ class GovernorNode(Node):
 
         if cfg.enabled:
             logger.info("governor active with the tuned budget")
+            if settings.loss_aware:
+                logger.info(
+                    "loss-aware mode on, video leaves "
+                    f"{settings.reliable_headroom_frac:.0%} of the capacity free"
+                )
         else:
             logger.info("budget disabled (baseline): governor stays passive")
 

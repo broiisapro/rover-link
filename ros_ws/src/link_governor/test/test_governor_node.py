@@ -1,0 +1,100 @@
+"""How the governor's settings reach the node as ROS parameters.
+
+The middleware calls of ``rclpy.node.Node`` are replaced, so the test needs no
+router; the parameter names, defaults and types are the ones the node uses.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import rclpy
+import yaml
+from link_governor import governor_node
+from link_governor.settings import GovernorSettings
+from rclpy.exceptions import ParameterException
+from rclpy.node import Node
+
+PARAMS = Path(__file__).resolve().parents[1] / "config" / "params.yaml"
+
+
+@pytest.fixture
+def ros(monkeypatch):
+    """A node without middleware; ``overrides`` plays the parameter file."""
+    state = SimpleNamespace(overrides={}, declared={}, errors=[], infos=[], published=[])
+
+    def declare_parameter(_self, name, default, descriptor):
+        value = state.overrides.get(name, default)
+        if type(value) is not type(default):
+            raise ParameterException("wrong parameter type", name)
+        state.declared[name] = SimpleNamespace(default=default, descriptor=descriptor)
+        return SimpleNamespace(value=value)
+
+    logger = SimpleNamespace(
+        error=state.errors.append, info=state.infos.append, warning=state.infos.append
+    )
+    publisher = SimpleNamespace(publish=state.published.append)
+    monkeypatch.setenv("RL_PROFILE", "tuned")
+    monkeypatch.setattr(Node, "__init__", lambda _self, _name: None)
+    monkeypatch.setattr(Node, "declare_parameter", declare_parameter)
+    monkeypatch.setattr(Node, "get_logger", lambda _self: logger)
+    monkeypatch.setattr(Node, "destroy_node", lambda _self: None)
+    monkeypatch.setattr(Node, "create_publisher", lambda *_args: publisher)
+    monkeypatch.setattr(Node, "create_subscription", lambda *_args: None)
+    monkeypatch.setattr(Node, "create_timer", lambda *_args: None)
+    monkeypatch.setattr(governor_node, "AsyncParameterClient", lambda *_args: None)
+    monkeypatch.setattr(rclpy, "shutdown", lambda: None)
+    return state
+
+
+def test_every_setting_is_a_declared_read_only_parameter(ros):
+    node = governor_node.GovernorNode()
+    assert {name: entry.default for name, entry in ros.declared.items()} == dataclasses.asdict(
+        GovernorSettings()
+    )
+    # The node reads them once, so a later change must be refused, not ignored.
+    assert all(entry.descriptor.read_only for entry in ros.declared.values())
+    assert node.runner.core.settings == GovernorSettings()
+    assert ros.errors == []
+
+
+def test_parameter_values_reach_the_decisions(ros):
+    ros.overrides = {"loss_aware": True, "reliable_headroom_frac": 0.3}
+    node = governor_node.GovernorNode()
+    assert node.runner.core.settings == GovernorSettings(True, 0.3)
+    assert any("loss-aware" in line for line in ros.infos)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("reliable_headroom_frac", 1.0),
+        ("reliable_headroom_frac", -0.1),
+        ("reliable_headroom_frac", float("nan")),
+        ("reliable_headroom_frac", 1),
+        ("loss_aware", "yes"),
+    ],
+)
+def test_a_bad_value_stops_the_node_and_names_the_parameter(ros, name, value):
+    ros.overrides = {name: value}
+    with pytest.raises(SystemExit) as stopped:
+        governor_node.GovernorNode()
+    assert stopped.value.code == 2
+    assert len(ros.errors) == 1
+    assert name in ros.errors[0]
+    assert ros.published == []
+
+
+def test_parameter_file_ships_every_setting_at_its_default():
+    """A setting that exists only in the code is one nobody finds."""
+    data = yaml.safe_load(PARAMS.read_text(encoding="utf-8"))
+    shipped = data["/**"]["ros__parameters"]
+    defaults = dataclasses.asdict(GovernorSettings())
+    assert shipped == defaults
+    # ROS rejects an integer for a double parameter, so the types matter too.
+    assert {name: type(value) for name, value in shipped.items()} == {
+        name: type(value) for name, value in defaults.items()
+    }

@@ -43,6 +43,14 @@ estimate or probing up. Delivered-throughput evidence expires with the
 reports that carried it, so a pre-blackout floor cannot pin the estimate
 while the link is silent; when fresh reports return they seed the delivered
 window again and normal probing resumes.
+
+In the governor's loss-aware mode the caller passes ``LossSignals`` (see
+``link_governor.congestion``), which replace the ``loss_threshold_pct`` rule,
+and ``probe=False`` while video sends less than it was given. Nothing tests the
+estimate then, so after the slow start it is held instead of raised: silence
+from a link that is not being filled says nothing about its capacity. RTT
+inflation, the delivered floor and the staleness decay work the same in both
+modes.
 """
 
 from __future__ import annotations
@@ -50,9 +58,13 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import yaml
 from rover_link_common.paths import config_dir
+
+if TYPE_CHECKING:
+    from link_governor.congestion import LossSignals
 
 DEFAULT_WINDOW_S = 5.0
 DEFAULT_INITIAL_KBPS = 2000.0
@@ -258,7 +270,15 @@ class CapacityEstimator:
             return 0.0
         return max(value for _, value in self._delivered)
 
-    def update(self, report, link, now_s: float, report_age_s: float = 0.0) -> float:
+    def update(
+        self,
+        report,
+        link,
+        now_s: float,
+        report_age_s: float = 0.0,
+        signals: LossSignals | None = None,
+        probe: bool = True,
+    ) -> float:
         """Fold one receiver report and link-quality sample into the estimate.
 
         ``report_age_s`` is how long ago the newest receiver report actually
@@ -272,7 +292,9 @@ class CapacityEstimator:
         A fresh report with no throughput carries no evidence: the estimate is
         held. Otherwise the estimate probes up, backs off on loss or RTT
         inflation, is floored by recent delivered throughput and clamped to the
-        profile bounds. Returns the new capacity estimate.
+        profile bounds. ``signals`` replaces the fixed loss threshold when it
+        is given, and ``probe=False`` skips the additive increase. Returns the
+        new capacity estimate.
         """
         now = float(now_s)
         age = float(report_age_s)
@@ -287,7 +309,10 @@ class CapacityEstimator:
         rtt_ms = float(link.rtt_p50_ms)
         rtt_min = self._record_rtt(rtt_ms, now)
         loss_pct = float(report.frame_loss_pct)
-        loss_signal = not math.isnan(loss_pct) and loss_pct > self.loss_threshold_pct
+        if signals is None:
+            loss_signal = not math.isnan(loss_pct) and loss_pct > self.loss_threshold_pct
+        else:
+            loss_signal = signals.loss_rising
         rtt_signal = (
             rtt_min is not None
             and not math.isnan(rtt_ms)
@@ -328,8 +353,10 @@ class CapacityEstimator:
             estimate = self.capacity_kbps * (self.decrease_factor**elapsed)
         elif self.slow_start:
             estimate = self.capacity_kbps * (self.slow_start_factor**elapsed)
-        else:
+        elif probe:
             estimate = self.capacity_kbps + self.increase_kbps_per_s * elapsed
+        else:
+            estimate = self.capacity_kbps
 
         estimate = max(estimate, self._recent_delivered())
         self.capacity_kbps = self._clamp(estimate)
