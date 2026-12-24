@@ -4,7 +4,7 @@ import pytest
 from rover_link_common import topics
 from rover_link_common.classes import TopicClass
 
-LAUNCH_NODES = {
+PUBLISHER_NODES = {
     "rover_sim/sim_node",
     "rover_sim/science_node",
     "rover_teleop/driver_node",
@@ -16,6 +16,8 @@ LAUNCH_NODES = {
     "link_monitor/monitor_node",
     "link_governor/governor_node",
     "rover_dashboard/dashboard_node",
+    "rover_teleop/resume_node",
+    "rover_autonomy/mode_manager_node",
 }
 
 EXPECTED_NAMES = {
@@ -43,6 +45,9 @@ EXPECTED_NAMES = {
     "/rl/video/mode",
     "/rl/link/probe_radio900",
     "/rl/link/probe_radio24",
+    "/rl/autonomy/resume",
+    "/rl/autonomy/mode",
+    "/rl/autonomy/breadcrumbs",
 }
 
 # Topics a healthy stack may stay silent on: they carry a message only when
@@ -55,6 +60,9 @@ NOT_WAITED_FOR = {
     "/rl/video/mode",
     "/rl/link/probe_radio900",
     "/rl/link/probe_radio24",
+    "/rl/autonomy/resume",
+    "/rl/autonomy/mode",
+    "/rl/autonomy/breadcrumbs",
 }
 
 
@@ -67,7 +75,7 @@ def test_topic_table_contract():
         assert isinstance(spec.cls, TopicClass)
         assert spec.pub in ("rover", "base")
         assert spec.sub
-        assert spec.pub_node in LAUNCH_NODES
+        assert spec.pub_node in PUBLISHER_NODES
         topics.msg_class(spec)
 
 
