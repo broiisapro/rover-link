@@ -2,6 +2,9 @@ name: Regression
 
 # Compares the tuned profile with the baseline over the whole quick sweep. Not
 # needed for a merge: it is slow, and shared runners are noisy.
+#
+# Once a week, and by hand, it also builds the image with Nav2 and runs the tests
+# that need it. That image is too large to build for every pull request.
 on:
   schedule:
     - cron: "17 5 * * 1"
@@ -71,3 +74,35 @@ jobs:
             results/regression/bypass.json
             gate.txt
           if-no-files-found: warn
+
+  nav:
+    name: nav
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      RL_IMAGE: rover-link:ci
+      RL_NAV_IMAGE: rover-link:nav
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.1"
+      - name: sync
+        run: uv sync --frozen
+      - name: build both images
+        run: make image-nav
+      - name: test
+        run: |
+          set -o pipefail
+          mkdir -p results
+          make test-nav | tee results/tests.txt
+          echo "Tests with Nav2: $(tail -n 1 results/tests.txt)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: failed-nav-run
+          path: |
+            runs/**/*.jsonl
+            runs/**/*.log
+          if-no-files-found: ignore
