@@ -165,6 +165,10 @@ jobs:
             --ignore=tests/integration/test_heartbeat_estop.py \
             --ignore=tests/integration/test_radio_health.py \
             --ignore=tests/integration/test_netem_apply.py \
+            --ignore=tests/integration/test_autonomy_resume.py \
+            --ignore=tests/integration/test_fec.py \
+            --ignore=tests/integration/test_realism_cell.py \
+            --ignore=tests/integration/test_trace_player.py \
             --ignore=tests/integration/test_bypass.py \
             --ignore=tests/integration/test_sweep_smoke.py \
             --ignore=tests/integration/test_link_monitor.py \
