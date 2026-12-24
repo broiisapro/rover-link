@@ -17,7 +17,7 @@ QUIET = ROOT / "configs" / "sweeps" / "quiet"
 LIST = QUIET / "session-1.yaml"
 SWEEPS = {path.stem.removeprefix("session-1-"): path for path in QUIET.glob("session-1-*.yaml")}
 
-VIDEO = {"key3", "key1", "low1", "small3", "refresh"}
+VIDEO = {"key3", "key1", "low1", "twice", "refresh"}
 GOVERNOR = {"loss", "floor", "loss_floor"}
 HEARTBEAT = {"hz20", "burst", "hz20_burst"}
 
@@ -87,7 +87,7 @@ def test_every_setting_exists_in_its_node():
     for block in blocks():
         for node, body in re.findall(r"'(\w+):\\n  ros__parameters:\\n([^']*)'", str(block)):
             used |= {(node, name) for name in re.findall(r"(\w+):", body)}
-    assert len(used) >= 11
+    assert len(used) == 9
     assert [setting for setting in sorted(used) if not is_declared(*setting)] == []
 
 
@@ -139,7 +139,7 @@ def test_details(details, tmp_path, capsys):
         (folder / "host_stats.json").write_text(
             json.dumps({"load_avg_samples": [2.5, 9.0], "load_avg_max": 9.0})
         )
-        rates = [300] * low_frames + [800] * (10 - low_frames)
+        rates = [300] * low_frames + [400, *[800] * 9][: 10 - low_frames]
         # One frame and one sample from the warm-up, which must not count.
         frames = [{"t_sent_ns": 50, "bitrate_kbps": 100}]
         frames += [{"t_sent_ns": 100 + i, "bitrate_kbps": rate} for i, rate in enumerate(rates)]
@@ -173,7 +173,8 @@ def test_details(details, tmp_path, capsys):
     cells = list(csv.DictReader(open(tmp_path / "details" / "cells.csv")))
     assert [(c["profile"], c["rep"]) for c in cells][:3] == [("tuned", str(n)) for n in (1, 2, 3)]
     second = cells[1]
-    assert (second["video_low_rate_pct"], second["science_arrived"]) == ("50.0", "7")
+    assert (second["video_low_300_pct"], second["video_low_400_pct"]) == ("50.0", "60.0")
+    assert second["science_arrived"] == "7"
     assert (second["load_before"], second["load_max"]) == ("2.5", "9.0")
     assert second["video_stall_pct"] == "10"
 

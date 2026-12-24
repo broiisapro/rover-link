@@ -7,14 +7,12 @@ conditions:
   - {id: c03_l20_d100_r2000, loss_pct: 20, delay_ms: 100, rate_kbit: 2000}
 profiles: [baseline, tuned]
 variants:
-  # Video: keyframes more often, always or only at a low bitrate; a smaller
-  # picture at a low bitrate; gradual refresh instead of keyframes.
+  # Video: keyframes more often, always or only at a low bitrate; every frame
+  # twice at a low bitrate; gradual refresh instead of keyframes.
   - {name: key3, profile: tuned, params: {encoder_node: {key_int_max: 3}}}
   - {name: key1, profile: tuned, params: {encoder_node: {key_int_max: 1}}}
   - {name: low1, profile: tuned, params: {encoder_node: {low_rate_key_int: 1, low_rate_kbps: 300}}}
-  - name: small3
-    profile: tuned
-    params: {encoder_node: {low_res_kbps: 300, low_res_width: 320, low_res_height: 240, key_int_max: 3}}
+  - {name: twice, profile: tuned, params: {encoder_node: {duplicate_max_kbps: 400}}}
   - {name: refresh, profile: tuned, params: {encoder_node: {intra_refresh: true}}}
   # Governor: tell steady loss from congestion; keep science's share for science.
   - {name: loss, profile: tuned, params: {governor_node: {loss_aware: true}}}

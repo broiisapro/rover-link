@@ -5,8 +5,8 @@
 Reads every sweep in the folder and writes two tables to ``details/`` in it:
 
 - ``cells.csv``: summary.csv of all sweeps, plus the load just before and the
-  highest during the cell, the share of video frames sent at 300 kbit/s or less
-  with the median bitrate, and how many science samples arrived.
+  highest during the cell, the shares of video frames sent at 300 and at 400
+  kbit/s or less with the median bitrate, and how many science samples arrived.
   (``science_delivery`` is a share of what was sent, and some settings change
   how much is sent.)
 - ``medians.csv``: one line per condition and setting, with the median of its
@@ -25,7 +25,7 @@ from pathlib import Path
 import pandas as pd
 from rover_link_harness.metrics import profile_label
 
-LOW_RATE_KBPS = 300
+LOW_RATES_KBPS = (300, 400)  # where some video settings start to act
 KEY = ["condition_id", "profile", "rep"]
 # Text and yes/no columns, and settings of the condition: no median.
 NOT_MEASURED = {"loss_pct", "loss_model", "delay_ms", "jitter_ms", "rate_kbit", "backend"}
@@ -55,7 +55,10 @@ def cell_details(folder: Path) -> dict:
         "load_before": samples[0] if samples else None,
         "load_max": stats["load_avg_max"],
         "video_median_kbps": rates.median(),
-        "video_low_rate_pct": round(100 * (rates <= LOW_RATE_KBPS).mean(), 1),
+        **{
+            f"video_low_{limit}_pct": round(100 * (rates <= limit).mean(), 1)
+            for limit in LOW_RATES_KBPS
+        },
         "science_arrived": len(science),
     }
 
