@@ -169,7 +169,7 @@ class GovernorNode(Node):
         # regular tick cannot run until a receiver report and a link sample
         # exist. Publish the conservative start now and keep republishing it
         # at a fast rate until that tick, so the stream never runs at the old
-        # 2000 kbit/s default on the tuned profile (K51).
+        # 2000 kbit/s default on the tuned profile.
         self._started = False
         stamp = now_ns()
         self.runner.publish_startup(now_s=stamp / 1e9, t_ns=stamp)
@@ -203,7 +203,7 @@ class GovernorNode(Node):
         stamp = now_ns()
         # The governor ticks on a timer and reuses the last report, so it has
         # to measure how old that report is: a silent receiver is a congestion
-        # signal (decision K44), not a reason to hold the last estimate.
+        # signal, not a reason to hold the last estimate.
         age_s = 0.0 if self._report_t_ns is None else max(0.0, (stamp - self._report_t_ns) / 1e9)
         self.runner.tick(self._report, self._link, stamp / 1e9, stamp, report_age_s=age_s)
 

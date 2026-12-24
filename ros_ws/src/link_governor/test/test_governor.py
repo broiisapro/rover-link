@@ -139,7 +139,7 @@ def test_absent_parameter_node_is_retried():
 def test_starved_link_pauses_science_and_drops_to_low_tier():
     runner, _, tier, science, _ = _runner()
     # A tiny link reveals itself through sustained loss, not through low
-    # demand (K41): the estimator backs off until it reaches the delivered
+    # demand: the estimator backs off until it reaches the delivered
     # floor, which is where every reserve is starved.
     decision = None
     for second in range(25):
@@ -158,7 +158,7 @@ def test_starved_link_pauses_science_and_drops_to_low_tier():
 
 
 def test_stale_report_tick_decays_capacity():
-    """The node's cached report expires and the tick backs off (K44)."""
+    """The node's cached report expires and the tick backs off."""
     runner, publisher, _, _, _ = _runner()
     runner.tick(_report(2000.0), _make_link(rx_kbps=2000.0), 0.0)
     decision = runner.tick(_report(2000.0), _make_link(rx_kbps=2000.0), 1.0, report_age_s=5.0)
@@ -179,7 +179,7 @@ def _runner_with_capacity(profile: str = "tuned"):
 
 
 def test_tuned_start_is_conservative():
-    """K51: both the capacity and the bitrate start at the tuned 500 kbit/s."""
+    """Both the capacity and the bitrate start at the tuned 500 kbit/s."""
     core = GovernorCore(load_budget("tuned"), capacity_cfg=load_capacity_config("tuned"))
     assert core.capacity.capacity_kbps == pytest.approx(500.0)
     assert core.abr.current_kbps == 500
@@ -247,7 +247,7 @@ def test_tier_hz_mapping():
 
 
 def test_telemetry_tier_steps_down_and_recovers_with_capacity():
-    """The governor writes the 5 and 2 Hz tiers, then returns to 10 (K45).
+    """The governor writes the 5 and 2 Hz tiers, then returns to 10.
 
     The fixed-priority allocator only thins telemetry once capacity falls
     below the higher-priority reserves plus the telemetry reserve (55 + 15
