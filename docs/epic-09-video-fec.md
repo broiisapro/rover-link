@@ -166,12 +166,14 @@ Rejected, beyond the reasons in the table:
 
 ## How frames travel as shards
 
-With `fec_enabled: true` on the encoder node, each frame of the full stream is sent as 8 data and 2 parity `VideoShard` messages on `/rl/video/shard`, and nothing is sent on `/rl/video/frames`. The receiver needs no setting: it listens to both topics. Thumbnails are never split.
+With `fec_enabled: true` on the encoder node, each frame of the full stream is sent as 8 data and 0 to 4 parity `VideoShard` messages on `/rl/video/shard`, and nothing is sent on `/rl/video/frames`. The receiver needs no setting: it listens to both topics. Thumbnails are never split.
 
 - **Rebuilding.** A frame goes to the decoder as soon as any 8 of its shards are there. A frame that is not complete 133 ms (two frame intervals) after its first shard is given up and counts as lost, with the usual consequences: a keyframe request, and nothing displayable until the next keyframe. No part of an incomplete frame reaches the decoder.
 - **Order.** The decoder needs frames in order, so a complete frame waits for an older one that can still be completed, at most until that one's deadline. A frame of which nothing arrived holds nothing back.
-- **Bitrate.** The bitrate the governor allows covers the parity too: the encoder gets 8/10 of it. Otherwise turning error correction on would send more than the budget allows. The picture gets fewer bits in return.
-- **Load.** Every shard that arrives counts in the receiver report: parity, copies, and shards of frames that were given up. Message headers do not count, as before, but they matter more now, with 10 messages for each frame instead of one.
+- **Bitrate.** The bitrate the governor allows covers the parity too: the encoder gets 8/(8 + `m`) of it, so between all and two thirds. Otherwise turning error correction on would send more than the budget allows. The picture gets fewer bits in return.
+- **Load.** Every shard that arrives counts in the receiver report: parity, copies, and shards of frames that were given up. Message headers do not count, as before, but they matter more now, with 8 to 12 messages for each frame instead of one.
+- **Parity.** `m = ceil(8 * min(0.5, 2 * loss))`, changed at most once a second, and 2 until the first measurement. The loss is `probe_loss_pct` from `/rl/link/quality/rover`, never the emulator's settings. A probe counts as lost when it or its echo is, so this number covers both directions: 10 % each way reads as 19 %. It is used as it is. By calculation, for independent losses and one packet per shard, 10 % each way then gives 4 parity shards and leaves 0.4 % of the frames lost; an estimate for one direction would give 2 and leave 7 %.
+- **Limits of the parity.** The number rests on about 30 probes, so it is coarse and a few seconds old. At no measured loss there is no parity, and the first losses after a quiet time hit unprotected frames. With H.265 each change of parity changes the encoder's bitrate, which reopens x265 and drops the frames it holds.
 - **Queue.** The video class keeps the newest one or two messages. The shards of one frame arrive together, so this topic keeps 32.
 - **Records.** `video_tx` and `video_rx` carry `fec_k` and `fec_m`, and `video_rx` also `shards_rx`, the number of different shards that arrived before the deadline. A receive record is written once that number is final, up to 133 ms after the frame was decoded.
 
@@ -183,8 +185,7 @@ With `fec_enabled: true` on the encoder node, each frame of the full stream is s
 
 ## Not yet built, not yet measured
 
-- Not built: the choice of `m` from measured loss. It is always 2 for now.
 - Not checked: speed inside the Linux image or on rover hardware.
 - Not checked: real H.264 frames, keyframes above 25 kB for timing, and `m = 3` for timing (recovery at `m = 3` was tested).
 - Not checked: the added cost of sending 8 to 12 ROS messages per frame, which may well exceed the coding time.
-- Not measured: any effect on frame loss, stalls, latency or picture quality. Parity adds up to 50 % to the video data sent, so on a link with little spare capacity it could make things worse.
+- Not measured: any effect on frame loss, stalls, latency or picture quality. Parity takes up to a third of the video bitrate away from the picture, and the extra message headers come on top, so on a link with little spare capacity it could make things worse.
