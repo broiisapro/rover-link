@@ -43,7 +43,7 @@ commands zero.
 | `out_and_back_600m` | 300 m out along +x at 2 m/s, a 180° turn on the spot, 300 m back | 316 s |
 | `ridge_occlusion` | 160 m out along +x at 2 m/s; the ridge blocks x = 60 to 100 m, crossed in 20 s | 86 s |
 | `crater_descent` | 40 m at 2 m/s, 46 m at 1 m/s through the crater, 40 m at 2 m/s; the floor is x = 60 to 66 m, crossed in 6 s | 92 s |
-| `out_of_range` | 300 m out along +x at 2 m/s, for the handoff scenario | 156 s |
+| `out_of_range` | 300 m out along +x at 2 m/s, a 180° turn on the spot, 300 m back, for the handoff scenario, which cuts the link on the way out | 310 s |
 
 The blocked stretch and the crater floor are described only here. The profile is
 mounted into the containers, and nothing there, comments included, may tell the

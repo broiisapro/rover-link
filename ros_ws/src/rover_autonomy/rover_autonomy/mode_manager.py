@@ -1,4 +1,4 @@
-"""Who drives the rover while the link is good, bad, or back again (FR-3.2).
+"""Who drives the rover while the link is good, bad, or back again.
 
 ::
 

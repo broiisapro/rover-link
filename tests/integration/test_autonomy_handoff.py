@@ -51,7 +51,7 @@ def _restore(stack: NavStack, devices: dict[str, str]) -> None:
 
 
 def _assert_stood_still(states: list[dict[str, float]], from_ns: int, to_ns: int) -> None:
-    """Nobody drives between these two times. The driver commands 2 m/s throughout."""
+    """Nobody drives between these two times. The driver keeps commanding speed."""
     span = [s for s in states if from_ns <= s["t_sent_ns"] <= to_ns]
     # At least one a second: a gap in the record would hide what this looks for.
     assert len(span) >= max(1.0, (to_ns - from_ns) / 1e9), f"only {len(span)} states"

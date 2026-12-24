@@ -1,4 +1,4 @@
-# Scripted teleop profile for driver_node (FR-1.6).
+# Scripted teleop profile for driver_node.
 #
 # The nominal segments below repeat forever. Segment lengths are expanded with
 # a seeded, bounded jitter so a run is deterministic given RL_SEED but repeated
@@ -66,13 +66,15 @@ drives:
       - {duration_s: 20.0, linear_x: 2.0, angular_z: 0.0}
       - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}
 
-  # 300 m straight out, for configs/scenarios/autonomy_handoff.yaml: the link is
-  # cut on the way and the rover drives itself back. The commands go on all the
-  # while, so a rover that obeys them when it should not is noticed. Once the
-  # operator has taken over, the rover drives out again.
+  # For configs/scenarios/autonomy_handoff.yaml: straight out until the link is
+  # cut, then the rover drives itself back. The commands go on for five minutes,
+  # so a rover that obeys them when it should not is noticed, also after a slow
+  # recovery. They turn round after 300 m because Nav2's map ends at 400 m.
   out_of_range:
     jitter_duration_s: 0.5
     segments:
       - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}
+      - {duration_s: 150.0, linear_x: 2.0, angular_z: 0.0}
+      - {duration_s: 4.0, linear_x: 0.0, angular_z: 0.7853981633974483}
       - {duration_s: 150.0, linear_x: 2.0, angular_z: 0.0}
       - {duration_s: 3.0, linear_x: 0.0, angular_z: 0.0}

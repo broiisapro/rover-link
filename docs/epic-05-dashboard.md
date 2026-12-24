@@ -2,7 +2,7 @@
 
 ## Goal
 
-Give the emulated link a live and recorded window (FR-1.21): a base-side node that subscribes to the radio traffic and logs a fixed set of 12 entities to Rerun, a committed 2×3 layout, the `RL_RERUN_MODE` sink switch, and a recording check (`rover-link rrd-check`) that proves a `.rrd` contains every required entity.
+Give the emulated link a live and recorded window: a base-side node that subscribes to the radio traffic and logs a fixed set of 12 entities to Rerun, a committed 2×3 layout, the `RL_RERUN_MODE` sink switch, and a recording check (`rover-link rrd-check`) that proves a `.rrd` contains every required entity.
 
 ## How it works
 
@@ -16,7 +16,7 @@ Give the emulated link a live and recorded window (FR-1.21): a base-side node th
 
 ## Key decisions and reasoning
 
-- `/video/stall` and `/rover/estop_state` are `TextLog`s on change, matching FR-1.21's grouping; the stall percentage stays in `VideoStats` and the JSONL streams rather than the dashboard.
+- `/video/stall` and `/rover/estop_state` are `TextLog`s on change; the stall percentage stays in `VideoStats` and the JSONL streams rather than the dashboard.
 - The class-rate tick emits all six classes every second (estop and teleop are 0 Hz on base, which is exactly what base receives), so the series set never depends on which classes happened to arrive.
 - Entity presence is read through `rerun.chunk.RrdReader`; rerun 0.39 no longer ships the `rerun.dataframe` module its older docs mention.
 - Wall-clock timestamps are passed to Rerun as `np.datetime64(t_ns, "ns")`: integer nanoseconds above 1e11 are rejected, and float seconds would lose nanosecond precision.

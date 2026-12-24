@@ -1,4 +1,4 @@
-"""Runs the link-state machine on the rover (FR-3.2).
+"""Runs the link-state machine on the rover.
 
 It watches the rover's failsafe and position, the base's answers to the rover's
 link probes and the measured link quality. It announces who drives on

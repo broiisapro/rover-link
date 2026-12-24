@@ -1,4 +1,4 @@
-"""Base-side scripted teleop driver (FR-1.6).
+"""Base-side scripted teleop driver.
 
 Publishes ``TeleopCommand`` at 20 Hz on ``/rl/teleop/cmd`` from a seeded drive
 of ``configs/teleop_profile.yaml`` and appends every sent command to
