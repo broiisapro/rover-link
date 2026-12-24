@@ -1,6 +1,6 @@
-"""Cell summarisation for analyzed sweep results (FR-1.14, FR-1.19).
+"""Cell summarisation for analyzed sweep results.
 
-``analyze`` walks the K26 cell layout (``<dir>/<condition_id>/<profile>/rep<NN>/``
+``analyze`` walks the sweep's cell layout (``<dir>/<condition_id>/<profile>/rep<NN>/``
 with a ``done.marker``), summarises every cell into one ``summary.csv`` row in
 the frozen column order via ``metrics.summarize_cell``, records the per-topic
 MCAP counts in ``bags.json`` and a ``meta.json`` with the git SHAs, date,

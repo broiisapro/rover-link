@@ -1,4 +1,4 @@
-"""Bypass and failsafe check (FR-1.22, decision K28).
+"""Bypass and failsafe check.
 
 The check starts the tuned stack, waits until teleop is flowing, applies 100 %
 loss on both radio egress paths for a short blackout, clears it and reads the
@@ -9,7 +9,7 @@ re-armed within 3 s of clearing.
 
 Every step goes through the injectable :class:`BypassIO` protocol so the
 orchestration and the pure :func:`evaluate` can be tested without Docker. The
-result is written in the K28 schema and the CLI prints the exact PASSED line.
+result is written as ``bypass.json``, which gate G9 reads, and the CLI prints the exact PASSED line.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ class BypassResult:
     passed: bool
 
     def to_json(self) -> dict:
-        """Return exactly the K28 keys (the resume time is a pass condition)."""
+        """Return exactly the ``bypass.json`` keys (the resume time is a pass condition)."""
         return {
             "blackout_delivered": self.blackout_delivered,
             "failsafe_ms": self.failsafe_ms,
@@ -116,7 +116,7 @@ def evaluate(
     exclusion_ns: int = EXCLUSION_NS,
     post_clear_ns: int | None = None,
 ) -> BypassResult:
-    """Apply the FR-1.22 pass rules to one blackout's event streams.
+    """Apply the pass rules to one blackout's event streams.
 
     ``blackout_delivered`` counts unique commands sent in
     ``[start + exclusion, end]`` whose seq appears at the rover, regardless of
@@ -347,7 +347,7 @@ class ComposeBypassIO:
 
 
 def run_check(io: BypassIO, out: Path, duration_s: float = 5.0) -> BypassResult:
-    """Run the blackout once, write the K28 JSON and return the result."""
+    """Run the blackout once, write ``bypass.json`` and return the result."""
     io.start()
     try:
         io.wait_for_teleop()

@@ -1,4 +1,4 @@
-"""Sweep runner: resumable measurement cells with MCAP bags (FR-1.14/FR-1.18).
+"""Sweep runner: resumable measurement cells with MCAP bags.
 
 One cell is one (condition, profile, repetition). For each cell the runner
 starts a fresh stack with ``RL_PROFILE`` and a per-cell ``RL_RUN_DIR``, waits
@@ -7,14 +7,14 @@ for readiness, starts ``ros2 bag record -s mcap`` detached in both containers
 condition, measures, waits the grace period, stops the bags with SIGINT, clears
 the impairment, writes ``condition.json`` and ``host_stats.json``, copies the
 cell to the output layout and writes
-``done.marker``. Decisions K26 (layout) and K27 (timing) apply.
+``done.marker``. The analysis depends on this layout and timing.
 
 Matrix YAML schema, documented at the top of every file in
 ``configs/sweeps/``::
 
     duration_s: int            # measurement window
-    warmup_s: float = 5        # excluded window after apply (K27)
-    rerun_mode: str = "off"    # connect | save | both | off (K38)
+    warmup_s: float = 5        # excluded window after apply
+    rerun_mode: str = "off"    # connect | save | both | off
     conditions:
       - id: str
         loss_pct: float
@@ -23,7 +23,7 @@ Matrix YAML schema, documented at the top of every file in
         delay_ms: int
         jitter_ms: int = 0
         rate_kbit: int | null  # null = no cap
-        limit_pkts: int | null # null = derived from the rate
+        limit_pkts: int | null # null = 100 ms of bytes, see impair/netem.py
     profiles: [baseline, tuned]
 
 Runs write under ``runs/<run_id>/<condition>/<profile>/rep<NN>/``; the copy
