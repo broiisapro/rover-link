@@ -19,4 +19,8 @@
     # lower; video gets the reserve only while science is idle. The governor then
     # also listens to the base's link report, about 2 kbit/s on the link.
     science_floor: false
+    # Only on a profile with two radios. Milliseconds the video radio has to be up
+    # without a break before full video replaces the small pictures again. Doubles,
+    # up to eight times, while the radio keeps failing within 10 s of a return.
+    recover_hold_ms: 1000
     # All are read once at start and cannot be changed while the node runs.

@@ -26,12 +26,18 @@ class GovernorSettings:
     # Hold the science reserve while science has data waiting, at the rate that
     # really arrives, and lend it to video while science is idle.
     science_floor: bool = False
+    # How long the video radio has to be up without a break before full video
+    # returns. Only used on a profile with two radios.
+    recover_hold_ms: int = 1000
 
     def __post_init__(self) -> None:
         for name in ("loss_aware", "science_floor"):
             value = getattr(self, name)
             if not isinstance(value, bool):
                 raise ValueError(f"{name} must be true or false, got {value!r}")
+        hold = self.recover_hold_ms
+        if isinstance(hold, bool) or not isinstance(hold, int) or hold < 0:
+            raise ValueError(f"recover_hold_ms must be a whole number of at least 0, got {hold!r}")
         frac = self.reliable_headroom_frac
         # NaN fails the range check as well.
         if isinstance(frac, bool) or not isinstance(frac, (int, float)) or not 0.0 <= frac < 1.0:
