@@ -62,7 +62,7 @@ H.264 tracks every target within 3 % and uses 14-15 % of one core at 2500 kbit/s
 - **The SMPTE source is synthetic** and its rate tracks the encoder target by design; it is not evidence that real camera content would compress the same way.
 - **Decoded-tail handling.** The parser holds the last AU until another arrives; with a stream that stops, up to one received frame is reported failed after the 1 s pending timeout. It is suppressed from displayability anyway once a gap follows.
 - **`decode_ok` attribution is approximate.** A decoder warning is attributed to the frame that follows it in the output stream, not by content hash.
-- **FEC and UDP transport for video are out of scope** for this epic (Phase 2 / Epic 06); packet loss currently amplifies to frame loss (10 % packet loss measured about 24 % frame loss at this frame size).
+- **FEC and UDP transport for video are out of scope** for this epic (`docs/epic-09-video-fec.md` and Epic 06); packet loss currently amplifies to frame loss (10 % packet loss measured about 24 % frame loss at this frame size).
 - The 640x480 `videotestsrc` feed is synthetic; there is no camera, and nothing here is measured on hardware.
 
 ## Correction note (issues #119 and #120): keyframe requests and the measured 5 % loss behaviour
@@ -74,3 +74,49 @@ Measured recovery after a 300 ms 100 % blackout of the rover's radio egress (tun
 The tuned profile now uses a 10-frame keyframe interval (the `key_int_max` parameter; 0 means the profile default), so a lost request costs at most 10 frames of suppression instead of 15; baseline keeps 15.
 
 Stack check (`tests/integration/test_video_resilience.py`): tuned, 5 % loss on both radio egress paths, 60 s to let the closed loop settle, then a 30 s window. Five runs measured 9.4-16.3 % stall and 12.1-12.8 displayable fps; the test asserts <= 20 % and >= 12 fps. The settle is deliberate: the ABR starts at 2000 kbit/s and needs about 45 s of loss to reach the 150 kbit/s floor, so the first 30 s after the loss step measures that transient (29.4 % stall and 9.8 fps measured), not steady-state resilience. The sweep's 5 s warm-up is the transient definition gate G5 uses.
+
+## Note (2026-12-24): options against frozen video
+
+Several ways to shorten freezes on a lossy link now exist. **None has been chosen yet.** Every one is off by default, and only a comparison on a quiet machine decides which is switched on. Whether any of them lowers the share of frozen video is not known.
+
+**Already in use.** The source is the scrolling SMPTE pattern (correction note for issue #89), and the receiver asks for a keyframe after a gap (correction note for issues #119 and #120).
+
+**Options, all parameters of `encoder_node`:**
+
+| Parameter | What it does | What it costs |
+|---|---|---|
+| `duplicate_max_kbps` | Sends every frame twice, half a frame apart, at or below this bitrate; tuned profiles only | Twice the video traffic, on top of the bitrate target |
+| `low_rate_key_int`, `low_rate_kbps` | A keyframe at least every so many frames, at or below this bitrate | Fewer bits for each picture |
+| `low_res_kbps`, `low_res_width`, `low_res_height` | A smaller picture at or below this bitrate, so a frame needs fewer packets | Detail |
+| `intra_refresh` | H.264 only: refreshes the picture band by band, so there are no large frames after the first | Recovery after a loss is slower than with a keyframe: 10 to 19 frames |
+| `fec_enabled` | Sends every frame in pieces with spare ones, described in `docs/epic-09-video-fec.md` | Up to a third of the bitrate goes to the spare pieces |
+
+- The 10 to 19 frames follow from the rule at an interval of 10: the receiver waits for a complete refresh that started after the loss.
+- The two low-bitrate options may rarely be active. They do nothing while the governor asks for more than their limit, so a comparison has to report how many frames were sent below it.
+
+**Frame duplication was measured, and stays off.** Sweep of 2026-10-27, tuned profile, quick matrix, three repetitions, duplication at or below 400 kbit/s:
+
+| Condition | Stall without | Stall with |
+|---|---|---|
+| c01 (5 % loss) | 70.0 % | 57.9 % |
+| c03 (20 % loss, 2000 kbit/s) | 67.8 % | 42.3 % |
+| c04 (5 % loss, 800 kbit/s) | 29.0 % | 40.0 % |
+
+At c04 it also cut science delivery to 0.39. These numbers need measuring again. During that sweep the recording also pulled the dashboard's pictures from base to rover over the same link. That is the opposite direction to the video, but it can delay keyframe requests and receiver reports. By how much it changed the result is not known.
+
+**A fault found on the way.** The H.265 stream carried its headers only in the very first frame. A receiver that missed that frame decoded 0 of the 44 that followed (in-process, real encoder and decoder). The headers now come with every keyframe.
+
+**With H.265, every bitrate change drops about four frames** (in-process, real encoder): the encoder starts again and loses the frames it holds. Options that change the bitrate more often pay this each time.
+
+**Cost of the Python code.** Measured on a busy machine, as CPU time, with recorded 640x480 frames of about 1.8 kB at 15 a second. This is the best of several runs.
+
+| Work for one frame | CPU time | Share of a core |
+|---|---|---|
+| Receiving a whole frame | 10 to 12 µs | 0.02 % |
+| Splitting into 8 + 4 pieces | 3 µs | below 0.01 % |
+| Receiving 8 + 4 pieces | 25 to 36 µs | 0.04 to 0.06 % |
+| The same, with two pieces to repair | 190 µs | 0.28 % |
+| Whole encoder pipeline, H.264 at 1000 kbit/s (container) | | 14.5 % |
+| Whole decoder pipeline, scaling to 160x120 (container) | | 6.4 % |
+
+The first four rows ran on the host without ROS or GStreamer. The Python code is too small a part to be worth making faster. Sending through the middleware is not included.
