@@ -69,8 +69,11 @@ def _play(units: list[AccessUnit], lost: set[int]) -> tuple[dict[int, dict], dic
     )
     try:
         for index in kept:
-            msg = SimpleNamespace(frame_seq=index, codec="h264", data=units[index].data)
-            receiver.on_frame(msg, START_NS + index * T_NS)
+            t_ns = START_NS + index * T_NS
+            msg = SimpleNamespace(
+                frame_seq=index, codec="h264", data=units[index].data, t_sent_ns=t_ns
+            )
+            receiver.on_frame(msg, t_ns)
         # The parser may hold the last access unit until another arrives.
         deadline = time.monotonic() + 20.0
         while len(records) < len(kept) - 1 and time.monotonic() < deadline:
