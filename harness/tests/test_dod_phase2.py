@@ -13,7 +13,7 @@ import pytest
 import yaml
 from rover_link_harness.sweep import expand_cells, load_matrix
 from test_dod_phase1 import SAY, Check
-from test_quiet_session import make_repo
+from test_quiet_session import HANG_S, make_repo
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "dod" / "phase2.sh"
@@ -47,7 +47,7 @@ case "$1 $2 $3" in
     rm "$FAKE/stacks/$COMPOSE_PROJECT_NAME"
     mkdir -p results/failover; say failover-sweep "SWEEP COMPLETE: 6/6 cells" ;;
   "rover-link sweep configs/sweeps/fec.yaml")
-    mkdir -p results/fec; say fec-sweep "SWEEP COMPLETE: 27/27 cells" ;;
+    mkdir -p results/fec; say fec-sweep "SWEEP COMPLETE: 45/45 cells" ;;
   "rover-link analyze results/quick")
     table results/quick 12
     for plot in teleop_p95_vs_loss video_stall_vs_rate telemetry_delivery_vs_loss; do
@@ -56,9 +56,9 @@ case "$1 $2 $3" in
   "rover-link analyze results/failover")
     table results/failover 6
     cd results/failover && { [ -e "$FAKE/one-table" ] || cp summary.csv summary_phase2.csv; } ;;
-  "rover-link analyze results/fec") table results/fec 27 ;;
+  "rover-link analyze results/fec") table results/fec 45 ;;
   "rover-link gate results/quick") say gate "GATES: 9/9 PASSED" ;;
-  "rover-link gate results/failover") say failover-gate "GATES: 6/6 PASSED" ;;
+  "rover-link gate results/failover") say failover-gate "GATES: 7/7 PASSED" ;;
   "rover-link gate results/fec") say fec-gate "GATES: 4/4 PASSED" ;;
   "pytest tests/integration -m") say foxglove "2 passed, 60 deselected in 40.10s" ;;
 esac
@@ -66,7 +66,7 @@ esac
 
 GH = r"""
 echo "gh $*" >> "$FAKE/calls"
-say weekly "success 2026-12-21T06:00:00Z"
+say weekly "success 3 2026-12-21T06:00:00Z $(git rev-parse HEAD)"
 """
 
 
@@ -107,7 +107,7 @@ def test_everything_passes(check):
     assert check.verdicts() == dict.fromkeys(STEPS, "PASS")
     assert list(check.verdicts()) == STEPS
     assert "RESULT: PASS, all 20 steps passed" in check.result()
-    assert "note: last weekly run: 2026-12-21T06:00:00Z" in check.result()
+    assert "note: last weekly run: 2026-12-21T06:00:00Z of " in check.result()
     (sweep,) = check.calls("uv run rover-link sweep configs/sweeps/failover.yaml")
     assert "--compose docker/compose.dual.yaml" in sweep
 
@@ -117,20 +117,31 @@ def test_everything_passes(check):
     [
         ("gate", "GATES: 8/9 PASSED", "gate"),
         ("failover-sweep", "SWEEP COMPLETE: 5/6 cells", "failover_sweep"),
-        ("failover-gate", "GATES: 5/6 PASSED", "failover_gate"),
-        ("fec-sweep", "SWEEP COMPLETE: 26/27 cells", "fec_sweep"),
+        ("failover-gate", "GATES: 6/7 PASSED", "failover_gate"),
+        ("fec-sweep", "SWEEP COMPLETE: 44/45 cells", "fec_sweep"),
         ("fec-gate", "GATES: 3/4 PASSED", "fec_gate"),
         ("foxglove", "2 skipped, 60 deselected in 0.10s", "foxglove"),
         ("foxglove", "1 passed, 1 skipped, 60 deselected in 0.10s", "foxglove"),
-        ("weekly", "failure 2026-12-21T06:00:00Z", "weekly"),
+        ("weekly", "failure 3 2026-12-21T06:00:00Z {head}", "weekly"),
+        ("weekly", "success 9 2026-12-15T06:00:00Z {head}", "weekly"),  # a week was missed
+        ("weekly", f"success 3 2026-12-21T06:00:00Z {'0' * 40}", "weekly"),  # of something else
         ("weekly", "", "weekly"),  # it never ran
     ],
 )
-def test_one_wrong_line_fails_only_its_step(check, answer, text, step):
+def test_one_wrong_line_fails_only_its_step(check, repo, answer, text, step):
     """All of these end with exit code 0, so only the output tells."""
-    (check.fake / "say" / answer).write_text(text)
+    head = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+    (check.fake / "say" / answer).write_text(text.replace("{head}", head))
     assert check.run().returncode == 1
     assert failed(check) == [step]
+
+
+def test_only_a_finished_run_on_main_counts(check):
+    """Started by the schedule or by hand; pull requests run on their own branches."""
+    check.run()
+    (call,) = check.calls("gh run list")
+    assert "--branch main" in call and "--status completed" in call
+    assert "--event" not in call
 
 
 @pytest.mark.parametrize("sweep", ["quick", "failover", "fec"])
@@ -179,12 +190,15 @@ def test_stopping_brings_the_two_radio_stack_down(check):
     process = subprocess.Popen(
         check.command, env=check.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     )
-    deadline = time.monotonic() + 30
-    while not (check.fake / "holding").exists():
-        assert process.poll() is None and time.monotonic() < deadline
-        time.sleep(0.01)
-    process.send_signal(signal.SIGTERM)
-    output = process.communicate(timeout=20)[0]
+    try:
+        deadline = time.monotonic() + HANG_S
+        while not (check.fake / "holding").exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.01)
+        process.send_signal(signal.SIGTERM)
+        output = process.communicate(timeout=HANG_S)[0]
+    finally:
+        process.kill()  # nothing stays behind when this fails
     assert process.returncode == 143, output
     assert os.listdir(check.fake / "stacks") == []
     down = [call for call in check.calls("docker compose") if " down " in call]
