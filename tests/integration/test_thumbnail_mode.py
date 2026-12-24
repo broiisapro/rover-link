@@ -36,6 +36,19 @@ def _wait_for(
         time.sleep(0.5)
 
 
+def _video_state(stack) -> str:
+    """What reached each side, and the end of both logs: where the video stopped."""
+    lines = []
+    for name in ("rover/video_tx.jsonl", "base/video_rx.jsonl"):
+        records = _records(stack.run_dir / name)
+        shown = sum(bool(record.get("displayable")) for record in records)
+        lines.append(f"{name}: {len(records)} records, {shown} displayable, last {records[-1:]}")
+    for service in ("rover", "base"):
+        logs = stack.compose("logs", "--no-color", "--tail", "60", service)
+        lines.append(f"--- {service}\n{logs.stdout}{logs.stderr}")
+    return "\n".join(lines)
+
+
 def _set_mode(stack, mode: str) -> None:
     result = stack.exec(
         "rover",
@@ -55,7 +68,10 @@ def _set_mode(stack, mode: str) -> None:
 def test_thumbnails_replace_the_full_stream_and_give_way_to_it_again(stack):
     tx = stack.run_dir / "rover" / "video_tx.jsonl"
     rx = stack.run_dir / "base" / "video_rx.jsonl"
-    _wait_for(rx, lambda r: r["stream"] == "full" and r["displayable"], 30, 90.0)
+    try:
+        _wait_for(rx, lambda r: r["stream"] == "full" and r["displayable"], 30, 90.0)
+    except AssertionError as error:
+        raise AssertionError(f"{error}\n{_video_state(stack)}") from None
     assert all(record["stream"] == "full" for record in _records(tx))
 
     _set_mode(stack, "thumbnail")

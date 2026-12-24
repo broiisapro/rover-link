@@ -7,12 +7,21 @@ reports success, so only the frame numbers and the data can expose it.
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 
 import pytest
 from recorded import CODECS, load, load_intra_refresh
-from rover_video.shards import DEADLINE_NS, split_frame
-from rover_video.stream_receiver import PENDING_TIMEOUT_NS, StreamReceiver, newest_picture
+from rover_video import fec
+from rover_video.shards import DEADLINE_NS
+from rover_video.stream_receiver import (
+    PAUSE_WINDOW_NS,
+    PENDING_TIMEOUT_NS,
+    THUMBNAIL_TIMEOUT_NS,
+    StreamReceiver,
+    is_paused,
+    newest_picture,
+)
 
 T_NS = 1_000_000_000 // 15
 START_NS = 1_700_000_000_000_000_000
@@ -50,7 +59,12 @@ class ConcealingDecoder:
 
 
 class Harness:
-    def __init__(self, stream: str = "full", records: list[dict] | None = None) -> None:
+    def __init__(
+        self,
+        stream: str = "full",
+        records: list[dict] | None = None,
+        pending_timeout_ns: int = PENDING_TIMEOUT_NS,
+    ) -> None:
         self.decoders: list[ConcealingDecoder] = []
         self.records: list[dict] = [] if records is None else records
         self.requests: list = []
@@ -61,15 +75,21 @@ class Harness:
             log_info=lambda _: None,
             log_warning=lambda _: None,
             stream=stream,
+            pending_timeout_ns=pending_timeout_ns,
         )
 
     def _make_decoder(self, codec: str) -> ConcealingDecoder:
         self.decoders.append(ConcealingDecoder(codec))
         return self.decoders[-1]
 
-    def receive(self, seq: int, data: bytes, codec: str, claimed_keyframe: bool) -> None:
-        t_ns = START_NS + seq * T_NS
-        msg = SimpleNamespace(frame_seq=seq, codec=codec, data=data, keyframe=claimed_keyframe)
+    def receive(
+        self, seq: int, data: bytes, codec: str, claimed_keyframe: bool, t_ns: int | None = None
+    ) -> None:
+        if t_ns is None:
+            t_ns = START_NS + seq * T_NS
+        msg = SimpleNamespace(
+            frame_seq=seq, codec=codec, data=data, keyframe=claimed_keyframe, t_sent_ns=t_ns
+        )
         self.receiver.on_frame(msg, t_ns)
         self.receiver.drain(t_ns)
 
@@ -247,9 +267,7 @@ def test_an_encoder_restart_is_a_new_stream_not_a_run_of_old_copies() -> None:
     # nothing may be shown until its next keyframe.
     t_ns = START_NS + 502 * T_NS
     for seq, frame in ((2, frames[1]), (3, frames[2]), (4, frames[3]), (5, frames[4])):
-        msg = SimpleNamespace(frame_seq=seq, codec="h264", data=frame.data)
-        harness.receiver.on_frame(msg, t_ns + seq * T_NS)
-        harness.receiver.drain(t_ns + seq * T_NS)
+        harness.receive(seq, frame.data, "h264", False, t_ns + seq * T_NS)
 
     assert harness.displayable() == {500: True, 501: True, 2: False, 3: False, 4: True, 5: True}
     assert [request.reason for request in harness.requests] == ["startup", "startup"]
@@ -263,6 +281,103 @@ def test_a_late_old_frame_is_not_taken_for_a_restart() -> None:
     harness.receive(10, frames[1].data, "h264", True)
     harness.receive(41, frames[2].data, "h264", True)
     assert harness.displayable() == {40: True, 41: True}
+
+
+def test_a_restart_soon_after_the_start_is_noticed_too() -> None:
+    """The new numbers are only a few lower, or even the same."""
+    frames = load("h264", 3)
+    for last_seq, first_seq in ((6, 2), (3, 3)):
+        harness = Harness()
+        for seq in range(1, last_seq + 1):
+            harness.receive(seq, frames[seq - 1].data, "h264", False)
+        harness.records.clear()
+        t_ns = START_NS + last_seq * T_NS + 1_000_000_000
+        for seq in range(first_seq, 7):
+            harness.receive(seq, frames[seq - 1].data, "h264", False, t_ns + seq * T_NS)
+        # Keyframes are 1, 4 and 7. Nothing before one may be shown.
+        assert harness.displayable() == {seq: seq >= 4 for seq in range(first_seq, 7)}
+        assert [request.reason for request in harness.requests] == ["startup", "startup"]
+
+
+def test_frames_still_in_the_decoder_at_a_restart_have_failed() -> None:
+    harness = Harness()
+    frames = load("h264", 1)
+    harness.receive(1, frames[0].data, "h264", True)
+    harness.decoders[0].skip = {1}
+    harness.receive(2, frames[1].data, "h264", True)
+    t_ns = START_NS + 1_000_000_000
+    harness.receive(1, frames[2].data, "h264", True, t_ns)
+    harness.receive(2, frames[3].data, "h264", True, t_ns + T_NS)
+    outcome = [(r["frame_seq"], r["decode_ok"], r["displayable"]) for r in harness.records]
+    assert outcome == [(1, True, True), (2, False, False), (1, True, True), (2, True, True)]
+
+
+def test_a_paused_stream_is_neither_lost_nor_asked_for_keyframes() -> None:
+    full, thumbnails, _ = _two_streams()
+    frames = load("h264", 3)
+    full.receive(1, frames[0].data, "h264", True)
+    full.receive(3, frames[2].data, "h264", False)  # 2 was lost, so a keyframe is due
+    asked = len(full.requests)
+
+    def tick(t_ns: int) -> float:
+        paused = is_paused(full.receiver, thumbnails.receiver, t_ns)
+        full.receiver.poll_keyframe_request(t_ns, paused)
+        return full.receiver.report(t_ns, paused).frame_loss_pct
+
+    paused_ns = START_NS + 1_000_000_000
+    for index in range(1, 20):
+        t_ns = paused_ns + index * 500_000_000
+        thumbnails.receive(index, frames[0].data, "h264", True, t_ns)
+        tick(t_ns)
+    assert len(full.requests) == asked
+    assert tick(t_ns) == 0.0
+
+    # Nothing at all arrives any more: that is a lost link, not a pause.
+    assert tick(t_ns + PAUSE_WINDOW_NS + 1) == 100.0
+    assert len(full.requests) == asked + 1
+
+    # The full stream is back; it still waits for its keyframe.
+    full.receive(5, frames[4].data, "h264", False, t_ns + 3_000_000_000)
+    assert not is_paused(full.receiver, thumbnails.receiver, t_ns + 3_000_000_000)
+
+    # Also when the last thumbnail is only a moment old.
+    thumbnails.receive(20, frames[0].data, "h264", True, t_ns + 3_100_000_000)
+    assert is_paused(full.receiver, thumbnails.receiver, t_ns + 3_200_000_000)
+    full.receive(6, frames[5].data, "h264", False, t_ns + 3_200_000_000)
+    assert not is_paused(full.receiver, thumbnails.receiver, t_ns + 3_200_000_000)
+    # And when the clock is set back, whichever stream was last before.
+    back_ns = t_ns - 60_000_000_000
+    full.receive(7, frames[6].data, "h264", False, back_ns)
+    assert not is_paused(full.receiver, thumbnails.receiver, back_ns)
+
+
+def test_thumbnails_survive_a_decoder_that_holds_one_back() -> None:
+    harness = Harness("thumbnail", pending_timeout_ns=THUMBNAIL_TIMEOUT_NS)
+    frame = load("h264", 1)[0].data
+    held: list[SimpleNamespace] = []
+    for seq in range(1, 11):
+        t_ns = START_NS + seq * 1_100_000_000
+        msg = SimpleNamespace(frame_seq=seq, codec="h264", data=frame, t_sent_ns=t_ns)
+        harness.receiver.drain(t_ns - 1)  # the node looks 60 times a second
+        harness.receiver.on_frame(msg, t_ns)
+        # Each picture comes out only when the next one goes in.
+        newest = harness.decoders[0].drain()
+        harness.decoders[0]._ready = held
+        harness.receiver.drain(t_ns)
+        held = newest
+    shown = [record["frame_seq"] for record in harness.records if record["displayable"]]
+    assert shown == list(range(1, 10)), "all but the one the decoder still has"
+
+
+def test_an_incomplete_frame_is_given_up_without_a_new_shard() -> None:
+    """Only the timer notices that a deadline passed when nothing else arrives."""
+    harness = Harness()
+    frames = load("h264", 1)
+    _send_as_shards(harness, 1, frames[0].data, lost={0, 1, 2})
+    _send_as_shards(harness, 2, frames[1].data)
+    assert harness.decoders == []
+    harness.receiver.drain(START_NS + T_NS + DEADLINE_NS)
+    assert harness.decoders[0].pushed == [frames[1].data]
 
 
 def _shown_after_losing(*lost: int, first: int = 0) -> list[int]:
@@ -327,10 +442,19 @@ def _send_as_shards(
     """Send one frame as shards; return the bytes that arrived."""
     t_ns = START_NS + seq * T_NS
     received = 0
-    for fields in split_frame(data, m):
-        if fields["shard_index"] not in lost:
-            received += len(fields["data"])
-            msg = SimpleNamespace(frame_seq=seq, codec="h264", **fields)
+    for index, shard in enumerate(fec.encode(data, 8, m)):
+        if index not in lost:
+            received += len(shard)
+            msg = SimpleNamespace(
+                frame_seq=seq,
+                codec="h264",
+                t_sent_ns=t_ns,
+                shard_index=index,
+                k=8,
+                m=m,
+                frame_bytes=len(data),
+                data=shard,
+            )
             harness.receiver.on_shard(msg, t_ns)
     harness.receiver.drain(t_ns)
     return received
@@ -348,7 +472,22 @@ def test_frames_sent_as_shards_are_decoded_exactly_as_sent() -> None:
     assert harness.displayable() == dict.fromkeys(range(1, 6), True)
     assert [record["shards_rx"] for record in harness.records] == [10, 9, 8, 8, 8]
     assert {(record["fec_k"], record["fec_m"]) for record in harness.records} == {(8, 2)}
-    assert harness.receiver.report(START_NS + 6 * T_NS).frame_loss_pct == 0.0
+    now_ns = START_NS + 5 * T_NS + DEADLINE_NS
+    assert harness.receiver.report(now_ns).frame_loss_pct == 0.0
+    # 7 of 50 shards were lost, and the report says so although all came back.
+    assert harness.receiver.packet_loss_pct(now_ns) == pytest.approx(14.0)
+
+
+def test_packet_loss_is_unknown_with_whole_frames() -> None:
+    harness = Harness()
+    frames = load("h264", 1)
+    harness.receive(1, frames[0].data, "h264", claimed_keyframe=True)
+    assert math.isnan(harness.receiver.packet_loss_pct(START_NS + 2 * T_NS))
+    # An encoder that starts again without error correction.
+    _send_as_shards(harness, 2, frames[1].data)
+    assert harness.receiver.packet_loss_pct(START_NS + 3 * T_NS) == 0.0
+    harness.receive(1, frames[0].data, "h264", True, START_NS + 20 * T_NS)
+    assert math.isnan(harness.receiver.packet_loss_pct(START_NS + 60 * T_NS))
 
 
 def test_a_frame_that_cannot_be_rebuilt_is_a_lost_frame() -> None:
@@ -387,9 +526,23 @@ def test_every_received_shard_byte_is_reported() -> None:
 def test_shards_without_one_whole_frame_are_load_and_loss() -> None:
     harness = Harness()
     received = _send_as_shards(harness, 1, load("h264", 1)[0].data, lost={0, 1, 2})
-    report = harness.receiver.report(START_NS + 2 * T_NS)
+    report = harness.receiver.report(START_NS + 5 * T_NS)
     assert report.video_rx_kbps == pytest.approx(received * 8 / 1000 / report.window_s)
     assert report.frame_loss_pct == 100.0
+
+
+def test_a_shard_with_impossible_numbers_is_only_load() -> None:
+    """``ros2 topic pub`` with nothing filled in sends one of these."""
+    harness = Harness()
+    empty = SimpleNamespace(
+        frame_seq=0, codec="", t_sent_ns=0, shard_index=0, k=0, m=0, frame_bytes=0, data=b""
+    )
+    harness.receiver.on_shard(empty, START_NS)
+    assert math.isnan(harness.receiver.packet_loss_pct(START_NS + DEADLINE_NS))
+    _send_as_shards(harness, 1, load("h264", 1)[0].data)
+    harness.receiver.on_shard(empty, START_NS + 2 * T_NS)
+    assert harness.receiver.packet_loss_pct(START_NS + 2 * T_NS) == 0.0
+    assert harness.receiver.report(START_NS + 2 * T_NS).frame_loss_pct == 0.0
 
 
 def test_records_wait_for_their_shard_count_but_keep_their_order() -> None:

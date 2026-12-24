@@ -1,0 +1,28 @@
+# Six recorded traces from each source and the three scenarios, both profiles.
+# With three repetitions that is 90 runs. Needs `rover-link traces fetch` first.
+#
+#   rover-link sweep configs/sweeps/realism.yaml --reps 3 --out results/realism
+#
+# The recorded traces are phone networks, rescaled. They are not rover radios.
+kind: realism
+duration_s: 120
+warmup_s: 5
+rerun_mode: off
+profiles: [baseline, tuned]
+traces:
+  - att-lte-driving-down
+  - att-lte-driving-2016-down
+  - tmobile-lte-driving-down
+  - {id: tmobile-lte-driving-up, offset_s: 1}   # begins with an outage
+  - verizon-lte-driving-down
+  - {id: verizon-lte-driving-up, offset_s: 3}   # so does this one
+  - raca-static-1
+  - raca-pedestrian-1
+  - raca-car-1
+  - raca-car-2
+  - raca-bus-1
+  - {id: raca-train-1, offset_s: 190}   # has two outages of 2 s here
+scenarios:
+  - out_and_back_600m
+  - ridge_occlusion
+  - crater_descent

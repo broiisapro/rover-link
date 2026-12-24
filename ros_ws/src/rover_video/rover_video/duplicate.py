@@ -10,6 +10,8 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
+from rover_video.clock import elapsed
+
 # A duplicate is sent half a nominal frame interval after the original. At
 # 15 fps that is 33 ms, far enough apart that independent packet loss (and
 # even a short burst) rarely takes both copies, and close enough that the
@@ -51,7 +53,10 @@ class FrameDuplicator:
     ``max_kbps`` 0 disables duplication. ``due`` returns the copies whose
     spacing has elapsed, oldest first, so the node can publish them from the
     same timer that drains the encoder (no extra thread and no callbacks from
-    a foreign thread). ``max_pending`` bounds the memory held for copies if
+    a foreign thread). ``overtaken`` returns the ones that must go out now
+    because a newer frame is ready: the receiver ignores a copy of an older one.
+    An encoder gives out frames faster than their nominal interval after a stall
+    or, with H.265, after a change of bitrate. ``max_pending`` bounds the memory held for copies if
     the timer stalls: the oldest scheduled copy is dropped, which is the one
     least likely to help by the time it could be sent.
     """
@@ -94,13 +99,19 @@ class FrameDuplicator:
         if len(self._pending) >= self._max_pending:
             self._pending.popleft()
             self.dropped += 1
-        self._pending.append((int(now_ns) + self._spacing_ns, copy))
+        self._pending.append((int(now_ns), copy))
         self.scheduled += 1
 
     def due(self, now_ns: int) -> list[DuplicateCopy]:
         copies: list[DuplicateCopy] = []
-        while self._pending and self._pending[0][0] <= int(now_ns):
+        while self._pending and elapsed(int(now_ns), self._pending[0][0], self._spacing_ns):
             copies.append(self._pending.popleft()[1])
+        return copies
+
+    def overtaken(self) -> list[DuplicateCopy]:
+        """Every waiting copy, whether or not its spacing has elapsed."""
+        copies = [copy for _, copy in self._pending]
+        self._pending.clear()
         return copies
 
     def clear(self) -> None:

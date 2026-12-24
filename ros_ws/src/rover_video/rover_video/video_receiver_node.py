@@ -24,8 +24,9 @@ While the video radio is down the rover sends small pictures on
 ``/rl/video/thumb_stream`` instead. They have their own decoder, frame numbers
 and displayable state, and their ``video_rx`` records say
 ``"stream": "thumbnail"``. ``VideoStats`` and the video fields of the report
-stay about the full stream; only ``total_rx_kbps`` counts both. The dashboard
-gets the newest picture of either.
+stay about the full stream; only ``total_rx_kbps`` counts both. While they
+arrive, the paused full stream is not reported as lost and no keyframe is asked
+for. The dashboard gets the newest picture of either.
 
 The receive path itself (duplicates, decoding, displayability, stalls and the
 keyframe-request state) lives in :mod:`rover_video.stream_receiver`; this node
@@ -58,7 +59,13 @@ from rover_video.decoder import DecodedFrame, DecoderError, VideoDecoder
 from rover_video.keyframe import KeyframeRequest as Request
 from rover_video.sender import FULL, THUMBNAIL
 from rover_video.shard_qos import SHARD_TOPIC, shard_qos
-from rover_video.stream_receiver import StreamReceiver, newest_picture
+from rover_video.stream_receiver import (
+    PENDING_TIMEOUT_NS,
+    THUMBNAIL_TIMEOUT_NS,
+    StreamReceiver,
+    is_paused,
+    newest_picture,
+)
 
 FRAMES_TOPIC = "/rl/video/frames"
 THUMB_STREAM_TOPIC = "/rl/video/thumb_stream"
@@ -146,6 +153,7 @@ class VideoReceiverNode(Node):
             log_info=self.get_logger().info,
             log_warning=self.get_logger().warning,
             stream=name,
+            pending_timeout_ns=THUMBNAIL_TIMEOUT_NS if name == THUMBNAIL else PENDING_TIMEOUT_NS,
         )
 
     def _on_frame(self, msg: VideoFrame) -> None:
@@ -163,7 +171,8 @@ class VideoReceiverNode(Node):
         self._thumbnails.drain(now)
 
     def _poll_keyframe_request(self) -> None:
-        self._full.poll_keyframe_request(now_ns())
+        now = now_ns()
+        self._full.poll_keyframe_request(now, is_paused(self._full, self._thumbnails, now))
 
     def _start_decoder(self, codec: str) -> VideoDecoder | None:
         try:
@@ -198,7 +207,8 @@ class VideoReceiverNode(Node):
         stats.stall_pct_10s = float(stall.stall_pct_10s)
         self._stats_publisher.publish(stats)
 
-        values = self._full.report(now)
+        paused = is_paused(self._full, self._thumbnails, now)
+        values = self._full.report(now, paused)
         total_rx_kbps = values.total_rx_kbps + self._thumbnails.report(now).total_rx_kbps
         report = ReceiverReport()
         report.t_sent_ns = now
@@ -207,6 +217,7 @@ class VideoReceiverNode(Node):
         report.total_rx_kbps = float(total_rx_kbps)
         report.frame_loss_pct = float(values.frame_loss_pct)
         report.max_gap_ms = float(values.max_gap_ms)
+        report.packet_loss_pct = self._full.packet_loss_pct(now, paused)
         self._report_publisher.publish(report)
 
     def _publish_thumb(self) -> None:

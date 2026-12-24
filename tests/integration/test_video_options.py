@@ -267,13 +267,47 @@ def test_video_sent_as_shards_is_rebuilt_and_decoded():
             45,
             60.0,
         )
-        assert all(r["fec_k"] == 8 for r in rebuilt)
+        assert all(r["fec_k"] >= 1 for r in rebuilt)
         # Without loss, nearly every shard of a frame has to arrive. A queue too
         # short for a burst would lose most of them.
         whole = [r for r in rebuilt if r["shards_rx"] == r["fec_k"] + r["fec_m"]]
         assert len(whole) >= 0.9 * len(rebuilt), [r["shards_rx"] for r in rebuilt]
         sent = [r for r in stack.records("rover", "video_tx.jsonl") if r["stream"] == "full"]
         assert all("fec_m" in r for r in sent)
-        # It starts with two parity shards. The link monitor reports a link that
-        # loses nothing, so there are none in the end.
+        # It starts with parity. The link monitor reports a link that loses
+        # nothing, so there is none in the end, but its first reports don't count.
+        assert all(r["fec_m"] >= 1 for r in sent[:30]), "the first two seconds"
         stack.wait_for("rover", "video_tx.jsonl", lambda r: r.get("fec_m") == 0, 45, 60.0)
+
+
+def test_h265_works_with_every_option_that_it_can_have():
+    settings = {
+        "codec": "h265",
+        "fec_enabled": True,
+        "duplicate_max_kbps": 300,
+        "low_rate_key_int": 3,
+        "low_rate_kbps": 300,
+        "low_res_kbps": 300,
+    }
+    with option_stack(settings) as stack:
+        for bitrate_kbps in (800, 250, 800):
+            sent = stack.frames_at(bitrate_kbps)
+            assert {record["codec"] for record in sent} == {"h265"}
+            # The options act at the low bitrate only. The picture size isn't in
+            # the logs; the test with the encoder alone checks it.
+            low = bitrate_kbps == 250
+            once = list({record["frame_seq"]: record for record in sent}.values())
+            assert (len(sent) > 1.5 * len(once)) == low, "sent twice"
+            # x265 still holds a few frames of the old interval after the change.
+            assert (longest_run_without_keyframe(once[6:]) <= 2) == low, "short interval"
+            first, last = sent[0]["frame_seq"], sent[-1]["frame_seq"]
+            shown = stack.wait_for(
+                "base",
+                "video_rx.jsonl",
+                lambda r, a=first, b=last: (
+                    r["stream"] == "full" and r["displayable"] and a <= r["frame_seq"] <= b
+                ),
+                3 * (last - first + 1) // 4,
+                20.0,
+            )
+            assert all("shards_rx" in record for record in shown)

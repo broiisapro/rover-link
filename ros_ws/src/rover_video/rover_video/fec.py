@@ -5,15 +5,14 @@ Any ``k`` of the ``k + m`` give the frame back; with fewer there is nothing.
 The library only fills in missing shards and does not notice a damaged one, or
 one from another frame, so a CRC-32 is stored behind the frame and checked
 before anything is returned. The choice of library is explained in
-docs/epic-09-video-fec.md.
+docs/epic-09-video-fec.md. It is imported where it is used, so video without
+error correction doesn't need it.
 """
 
 from __future__ import annotations
 
 import zlib
 from collections.abc import Mapping
-
-import reed_solomon_leopard
 
 CRC_BYTES = 4
 
@@ -34,8 +33,11 @@ def encode(frame: bytes, k: int, m: int) -> list[bytes]:
     payload = frame + zlib.crc32(frame).to_bytes(CRC_BYTES, "big")
     payload = payload.ljust(size * k, b"\0")
     data = [payload[start : start + size] for start in range(0, size * k, size)]
-    # The library refuses zero parity shards.
-    return data + (list(reed_solomon_leopard.encode(data, m)) if m else [])
+    if not m:
+        return data  # the library refuses zero parity shards
+    import reed_solomon_leopard
+
+    return data + list(reed_solomon_leopard.encode(data, m))
 
 
 def decode(shards: Mapping[int, bytes], k: int, m: int, frame_bytes: int) -> bytes | None:
@@ -51,6 +53,8 @@ def decode(shards: Mapping[int, bytes], k: int, m: int, frame_bytes: int) -> byt
         return None
     data = {index: shard for index, shard in shards.items() if index < k}
     if len(data) < k:
+        import reed_solomon_leopard
+
         parity = {index - k: shard for index, shard in shards.items() if index >= k}
         try:
             data |= reed_solomon_leopard.decode(k, m, data, parity)

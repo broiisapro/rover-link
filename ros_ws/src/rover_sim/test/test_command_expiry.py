@@ -43,9 +43,9 @@ def test_a_discarded_command_does_not_extend_the_last_one() -> None:
 
 
 def test_a_send_time_in_the_future_does_not_extend_a_command() -> None:
-    """Clocks of two machines differ; the time of arrival is the limit then."""
+    """Clocks of two machines differ a little; the time of arrival is the limit then."""
     filt = CommandFilter()
-    _offer(filt, now_ms=1000, sent_ms=60_000)
+    assert _offer(filt, now_ms=1000, sent_ms=1100)
 
     assert filt.velocity(1500 * MS) == (0.5, 0.1)
     assert filt.velocity(1501 * MS) == STILL
