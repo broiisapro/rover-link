@@ -1,10 +1,103 @@
 # Epic 11 — Handing over to autonomy when the link drops
 
-In progress. This part records what Nav2 can do in this setup, before anything is built on it.
-
 ## Goal
 
-When the link stays down, the simulated rover drives itself back to the last place where the link was good, and it obeys no old operator command afterwards. Nav2 (ROS 2 Jazzy) does the driving, inside the rover container and without Gazebo.
+When the link stays down, the simulated rover drives itself back to the last place where the link was proven to work, and it obeys no operator command afterwards until the operator takes over again. Nav2 (ROS 2 Jazzy) does the driving, inside the rover container and without Gazebo.
+
+## Who drives
+
+`rover_autonomy/mode_manager_node` runs on the rover, decides who drives and announces it on `/rl/autonomy/mode`, on every change and once a second.
+
+```mermaid
+stateDiagram-v2
+    [*] --> TELEOP
+    TELEOP --> LINK_DEGRADED: failsafe trips, or no answer from the base for 2.5 s
+    LINK_DEGRADED --> TELEOP: link healthy again
+    LINK_DEGRADED --> AUTONOMY_RETURN: still lost after 2 s
+    LINK_DEGRADED --> AUTONOMY_HOLD: still lost after 2 s, no breadcrumb or operator stop
+    AUTONOMY_RETURN --> AUTONOMY_HOLD: arrived, return failed, or operator stop
+    AUTONOMY_RETURN --> TELEOP: operator resumes
+    AUTONOMY_HOLD --> TELEOP: operator resumes
+```
+
+- **Healthy** means that both directions work: the failsafe is not tripped, so heartbeats arrive, and the base has answered a probe within the last second. A link that has failed only on the way back counts as lost, because the operator then sees nothing.
+- **A link that never worked is not a blackout.** Until it was healthy once, the rover stays in `TELEOP`, and the failsafe holds it.
+- **Resuming** counts only if it was sent after the link came back and arrives when the link has been healthy for 2 s. A refused resume is forgotten. Otherwise control would change hands at a moment the operator didn't choose.
+- `blackout_ms` and `healthy_ms` in `rover_autonomy/config/params.yaml` set the two waits of 2 s.
+
+## Which command moves the rover
+
+`rover_sim/drive_source.py` lets exactly one source through:
+
+| Mode | Who drives |
+|---|---|
+| no mode manager running | the operator, as without this epic |
+| `TELEOP` | the operator, unless the link-loss failsafe holds the rover |
+| `AUTONOMY_RETURN` | Nav2 through `/cmd_vel_nav`, with or without a link |
+| `LINK_DEGRADED`, `AUTONOMY_HOLD`, anything unknown | nobody |
+
+- The operator's e-stop beats every mode, and only the operator lifts it.
+- Everything runs out: an operator command after 500 ms, Nav2's after 300 ms, an announced mode other than `TELEOP` after 3 s. An age that is negative, because the clock was set back, counts as too old.
+- **Old commands.** When control goes back to the operator, the simulator forgets every earlier command and accepts only commands sent after that moment. So a queue that built up during the blackout can't move the rover.
+
+## Breadcrumbs
+
+`rover_autonomy/breadcrumbs.py` keeps a position every 2 m while the signal is above -85 dBm and probe loss is below 10 %. The rover drives to the newest one.
+
+These two numbers notice a dead link too late: a lost probe is counted about 2 s after it was sent, and breadcrumbs would keep dropping in a place without a link. So when the link is lost, every breadcrumb is taken back that is newer than the last probe the base answered.
+
+## Nav2
+
+`rover_autonomy/launch/autonomy.launch.py` starts Nav2's controller, planner, behaviour and navigator servers and the mode manager. The settings are in `configs/nav2/nav2.yaml`.
+
+- **No map file.** The world is empty, so the map is Nav2's global costmap: 800 m square around the start. Nav2 can't plan outside it. The longest scripted drive goes 300 m out.
+- **A raised limit.** Nav2 gives its own planner 20 ms to acknowledge a request and drops the goal otherwise. A busy computer missed that, and the rover would have stayed where it was. The limit is 1 s here.
+- **If Nav2 is missing, refuses for 5 s or fails**, the rover holds where it is and the reason is in the log.
+
+## Try it
+
+Build the image with Nav2 and start the stack on it:
+
+```bash
+make image-nav
+uv run rover-link up --profile tuned --compose docker/compose.nav.yaml
+```
+
+Let it drive for half a minute, then cut the link. The rover stops, and after 2 s it drives itself back. The default drive stays close to the start, so that is a metre or two at most and may be over at once:
+
+```bash
+uv run rover-link apply --loss 100
+docker compose --project-directory . -f docker/compose.yaml exec rover ros2 topic echo --once /rl/autonomy/mode
+```
+
+Bring the link back, wait a few seconds and take over:
+
+```bash
+uv run rover-link clear
+docker compose --project-directory . -f docker/compose.yaml exec base ros2 run rover_teleop resume_node --ros-args -p operator_name:=me
+uv run rover-link down
+```
+
+`resume_node` prints `RESUMED: the operator has control` and exits 0, or says why not and exits 1. On the rover, `mode_events.jsonl` and `breadcrumbs.jsonl` in the run directory hold every change of mode and every breadcrumb.
+
+## The handoff scenario
+
+`configs/scenarios/autonomy_handoff.yaml` describes one whole handoff: the rover drives straight out (`out_of_range`), the link dies completely at 80 m, and the rover has 60 s from then to stand within 1 m of its last breadcrumb. Then the link returns and the operator resumes. The simulated signal allows breadcrumbs up to about 50 m, so there is a real way back.
+
+`tests/integration/test_autonomy_handoff.py` plays it on the real stack. It needs the image with Nav2, which CI doesn't build. It passed three times in a row on a development machine that other work was using: 30 to 35 m of way back, stopped 0.41 to 0.44 m from the breadcrumb, 35 to 40 s after the blackout. These are pass or fail checks, not published results.
+
+## How it is tested
+
+| What | Where |
+|---|---|
+| Every change of mode, on a made-up clock | `rover_autonomy/test/test_mode_manager.py` |
+| Nav2 missing, refusing, failing or answering late | `rover_autonomy/test/test_navigator.py` |
+| The scenario leaves a way back and enough time, for 200 signal seeds | `rover_autonomy/test/test_handoff_scenario.py` |
+| Old commands don't move the rover after a blackout | `test_no_teleop_after_autonomy_without_ack` in `rover_sim/test/test_handover.py` and, on the real stack, in `tests/integration/test_autonomy_resume.py` |
+| Operator, Nav2 and e-stop competing, on the real stack | `tests/integration/test_autonomy_drive_source.py` |
+| Nav2 drives back, and to a goal sent by hand | `tests/integration/test_autonomy_nav2.py`, with `make test-nav` |
+
+The stale-command test keeps the driver sending through the whole blackout. After the link is back, fresh commands arrive for 6 s and none of them may move the rover. On a rover changed to ignore the mode, it fails.
 
 ## Which simulator Nav2 drives
 
@@ -17,7 +110,7 @@ When the link stays down, the simulated rover drives itself back to the last pla
 | Starts moving | only after an `initialpose` message |
 | Without new commands | repeats the last one for up to 1 s |
 
-This project doesn't use it. The rover's own simulator, `rover_sim/sim_node`, will publish `/odom` and `odom → base_link` and accept Nav2's velocity. The reasons:
+This project doesn't use it. The rover's own simulator, `rover_sim/sim_node`, publishes `/odom` and `odom → base_link` and accepts Nav2's velocity. The reasons:
 
 - **One position.** `sim_node` already owns the rover's position, which the telemetry, the simulated signal strength and the dashboard use. A second simulator would have a second one, and the two would have to be kept equal at every handover.
 - **One place that stops the rover.** The link-loss failsafe and the operator's e-stop act in `sim_node`. The loopback simulator knows neither, and one second of driving on after the last command is longer than the failsafe allows.
@@ -25,7 +118,7 @@ This project doesn't use it. The rover's own simulator, `rover_sim/sim_node`, wi
 
 ## Does it fit in the rover container?
 
-Yes. Measured with a throwaway bridge node that let Nav2 drive the exact kinematics of `rover_sim`, while all the rover's own nodes kept running:
+Yes. Measured before the parts above existed, with a throwaway bridge node that let Nav2 drive the exact kinematics of `rover_sim`, while all the rover's own nodes kept running:
 
 | Rover container | CPU cores used |
 |---|---|
@@ -38,6 +131,14 @@ Both goals were reached: about 32 m away, in 32 and 33 s, ending 0.41 and 0.47 m
 
 Each CPU figure is one window of 15 or 20 s, the driving ones taken while the rover was under way. All of it ran once, on a development machine that other work was using (load average 6 to 8 on 10 cores). They show that Nav2 fits with a lot of room, not what it costs exactly. The 0.09 cores of the script that sent the goal are included. The bridge, the settings and the raw output were throwaway and are not in the repository.
 
-What ran: `controller_server` (Regulated Pure Pursuit, 10 Hz, 1 m/s), `planner_server` (NavFn), `behavior_server`, `bt_navigator` and one lifecycle manager. The world is empty, so there was no map server and no laser scan. The global costmap was a fixed 400 m square with 0.5 m cells in the `odom` frame, the local one a rolling 6 m square; both had only the inflation layer. A heavier controller, a map or a sensor would cost more and has not been measured.
+What ran: `controller_server` (Regulated Pure Pursuit, 10 Hz, 1 m/s), `planner_server` (NavFn), `behavior_server`, `bt_navigator` and one lifecycle manager. The world is empty, so there was no map server and no laser scan. The global costmap was a fixed 400 m square with 0.5 m cells in the `odom` frame, the local one a rolling 6 m square; both had only the inflation layer. The real settings use 800 m and 1 m cells, the same number of cells; their CPU use has not been measured. A heavier controller, a map or a sensor would cost more and has not been measured.
 
 The image with Nav2 is about twice the size of the main one (6.4 GB against 3.2 GB as Docker lists them), which is why it is separate (`make image-nav`).
+
+## Limits
+
+- **A restarted mode manager forgets.** If it restarts during an outage it begins in `TELEOP`. The failsafe still holds the rover, but once the link is back the operator's commands work without a resume, and the breadcrumbs are gone.
+- **The base doesn't see it happen.** Modes and breadcrumbs sent while the link is down are lost. The base learns the current mode when the link is back; the rest is only in the rover's logs.
+- **An empty, exact world.** The rover knows its position perfectly and there is nothing to run into. A real rover would need localisation and a sensor.
+- **More traffic at startup.** The base also sees Nav2's nodes, so their announcements cross the link: about 100 to 135 kB more in the first 30 s, in two pairs of runs. Whether that repeats after a reconnect is not known.
+- **Not tried:** a link that fades instead of dying at once, a return of hundreds of metres, and other signal seeds on the real stack.
