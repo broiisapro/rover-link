@@ -1,6 +1,8 @@
 """Bandwidth allocator and token-bucket limiter (FR-1.9)."""
 
 import pytest
+import yaml
+from rover_link_common import budget
 from rover_link_common.budget import (
     BudgetConfig,
     ClassBudget,
@@ -172,3 +174,108 @@ def test_tuned_budget_fits_a_typical_link():
     assert allocation[TopicClass.SCIENCE] == pytest.approx(275.0)
     assert allocation[TopicClass.VIDEO] == pytest.approx(1655.0)
     assert sum(allocation.values()) <= 2000.0
+
+
+# (capacity, estop, teleop, link, telemetry, science, video), worked out by the
+# allocator as it was before a profile could have two radios.
+ONE_RADIO_ALLOCATIONS = [
+    (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    (15.0, 10.0, 5.0, 0.0, 0.0, 0.0, 0.0),
+    (40.0, 10.0, 20.0, 10.0, 0.0, 0.0, 0.0),
+    (69.0, 10.0, 20.0, 25.0, 14.0, 0.0, 0.0),
+    (200.0, 10.0, 20.0, 25.0, 15.0, 130.0, 0.0),
+    (344.0, 10.0, 20.0, 25.0, 15.0, 274.0, 0.0),
+    (345.0, 10.0, 20.0, 25.0, 15.0, 275.0, 0.0),
+    (494.0, 10.0, 20.0, 25.0, 15.0, 275.0, 0.0),
+    (495.0, 10.0, 20.0, 25.0, 15.0, 275.0, 150.0),
+    (800.0, 10.0, 20.0, 25.0, 15.0, 275.0, 455.0),
+    (2000.0, 10.0, 20.0, 25.0, 15.0, 275.0, 1655.0),
+    (2845.0, 10.0, 20.0, 25.0, 15.0, 275.0, 2500.0),
+    (5000.0, 10.0, 20.0, 25.0, 15.0, 275.0, 2500.0),
+]
+CONTROL_KBPS = {"estop": 10.0, "teleop": 20.0, "telemetry": 15.0, "link": 40.0, "video_thumb": 60.0}
+
+
+@pytest.mark.parametrize("profile", ["tuned", "baseline"])
+def test_one_radio_profiles_allocate_as_before(profile):
+    cfg = load_budget(profile)
+    assert cfg.radios == {}
+    assert cfg.sharing_with(TopicClass.VIDEO) == tuple(TopicClass)
+    for capacity, *expected in ONE_RADIO_ALLOCATIONS:
+        allocation = allocate(capacity, cfg)
+        assert allocation.pop(TopicClass.VIDEO_THUMB) == 0.0
+        order = ("estop", "teleop", "link", "telemetry", "science", "video")
+        assert [allocation[TopicClass(name)] for name in order] == expected, capacity
+
+
+@pytest.mark.parametrize(
+    ("capacity", "science", "video"),
+    [
+        # The video radio is dead, nearly dead, short, just enough, wide open.
+        (0.0, 0.0, 0.0),
+        (100.0, 100.0, 0.0),
+        (424.0, 275.0, 0.0),
+        (425.0, 275.0, 150.0),
+        (2775.0, 275.0, 2500.0),
+        (9000.0, 275.0, 2500.0),
+    ],
+)
+def test_control_classes_do_not_depend_on_the_video_radio(capacity, science, video):
+    allocation = allocate(capacity, load_budget("tuned-dual"))
+    assert allocation == {**CONTROL_KBPS, "science": science, "video": video}
+
+
+def test_two_radio_budget_fits_the_slow_radio():
+    cfg = load_budget("tuned-dual")
+    slow, fast = cfg.radios["radio900"], cfg.radios["radio24"]
+    assert [cls.value for cls in slow.classes] == list(CONTROL_KBPS)
+    assert (slow.limit_kbps, fast.limit_kbps) == (250.0, None)
+    assert sum(cfg.classes[cls].reserve_kbps for cls in slow.classes) <= 0.6 * 250.0
+    assert cfg.classes[TopicClass.VIDEO_THUMB].max_kbps == 60.0
+    assert cfg.sharing_with(TopicClass.VIDEO) == (TopicClass.SCIENCE, TopicClass.VIDEO)
+
+
+def test_a_radio_cuts_its_classes_from_the_end_of_its_list():
+    cfg = load_budget("tuned-dual")
+    cfg.radios["radio900"].limit_kbps = 60.0
+    allocation = allocate(2000.0, cfg)
+    assert [allocation[TopicClass(name)] for name in CONTROL_KBPS] == [10.0, 20.0, 15.0, 15.0, 0.0]
+    assert allocation[TopicClass.VIDEO] == 1725.0
+
+
+def _set(data, radio, key, value):
+    data["radios"][radio][key] = value
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda data: data["radios"].pop("radio24"), "exactly radio900, radio24"),
+        (lambda data: data["radios"].update(radio5=data["radios"]["radio24"]), "exactly radio900"),
+        (lambda data: _set(data, "radio900", "speed", 1), "exactly limit_kbps and classes"),
+        (lambda data: _set(data, "radio900", "classes", []), "list of classes"),
+        (lambda data: _set(data, "radio24", "classes", ["science", "video", "x"]), "'x'"),
+        (lambda data: _set(data, "radio24", "classes", ["video"]), "exactly one radio"),
+        (
+            lambda data: _set(data, "radio24", "classes", ["science", "video", "estop"]),
+            "exactly one radio",
+        ),
+        (lambda data: _set(data, "radio24", "limit_kbps", 900.0), "must be null"),
+        (lambda data: _set(data, "radio900", "limit_kbps", None), "above 0"),
+        (lambda data: _set(data, "radio900", "limit_kbps", True), "above 0"),
+        (
+            lambda data: _set(data, "radio900", "limit_kbps", 100.0),
+            "reserves 145 kbit/s of its 100",
+        ),
+    ],
+)
+def test_a_bad_radio_section_is_refused(tmp_path, monkeypatch, change, message):
+    source = budget.config_dir() / "profiles" / "tuned-dual" / "budget.yaml"
+    data = yaml.safe_load(source.read_text(encoding="utf-8"))
+    change(data)
+    target = tmp_path / "profiles" / "broken" / "budget.yaml"
+    target.parent.mkdir(parents=True)
+    target.write_text(yaml.safe_dump(data), encoding="utf-8")
+    monkeypatch.setattr(budget, "config_dir", lambda: tmp_path)
+    with pytest.raises(ValueError, match=message):
+        load_budget("broken")

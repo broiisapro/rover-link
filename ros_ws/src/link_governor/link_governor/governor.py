@@ -145,7 +145,12 @@ class GovernorCore:
         allocation = allocate(capacity_kbps, self._idle_cfg if idle else self.cfg)
         if self.settings.loss_aware:
             video = allocation[TopicClass.VIDEO]
-            others = sum(kbps for cls, kbps in allocation.items() if cls is not TopicClass.VIDEO)
+            # Only the classes on the same radio compete with video.
+            others = sum(
+                allocation[cls]
+                for cls in self.cfg.sharing_with(TopicClass.VIDEO)
+                if cls is not TopicClass.VIDEO
+            )
             ceiling = capacity_kbps * (1.0 - self.settings.reliable_headroom_frac) - others
             allocation[TopicClass.VIDEO] = min(video, max(ceiling, self.cfg.video_min_kbps))
         if hold is not None and hold.waiting and hold.floor_kbps is not None:

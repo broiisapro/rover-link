@@ -23,6 +23,10 @@ classes:
   telemetry:
     reserve_kbps: 15.0
     max_kbps: 100.0
+  # Small pictures for a second radio. Nothing is set aside for them here.
+  video_thumb:
+    reserve_kbps: 0.0
+    max_kbps: 60.0
   science:
     reserve_kbps: 275.0
     max_kbps: 600.0
