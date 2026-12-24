@@ -1,4 +1,4 @@
-"""Scripted demo storyline (FR-1.21).
+"""Scripted demo storyline.
 
 ``rover-link demo --duration 60 --rrd results/demo.rrd`` plays the four phases
 of ``configs/sweeps/demo.yaml`` on the tuned stack -- clean link, 20 % loss at
