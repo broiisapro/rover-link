@@ -15,9 +15,11 @@ With the floor on, the reserve is a promise that depends on science itself:
 
 ``ScienceFloor`` decides from two things the rover can see: the samples its own
 science node hands over, and the base's link report, which counts every byte
-that arrived. That count minus the receiver report's video rate is the reliable
-traffic. Without a fresh report there is no floor and the estimate decides, or
-an outage would fill the queue at the full rate.
+that arrived. That count minus the receiver report's rate of all video is the reliable
+traffic. Once the router is full, samples wait before it, and the governor's own
+copies wait with them, so a count of samples sent would miss the queue. How long
+a copy took to get here shows it. Without a fresh report there is no floor and
+the estimate decides, or an outage would fill the queue at the full rate.
 """
 
 from __future__ import annotations
@@ -54,6 +56,8 @@ RECOVERY_PER_S = 0.03
 MAX_AGE_S = 2.0
 IDLE_MIN_S = 3.0
 DRAINING_KBPS = 50.0
+# A sample reaches the governor within milliseconds unless the router is full.
+BLOCKED_S = 1.0
 
 
 @dataclass(frozen=True)
@@ -77,6 +81,7 @@ class ScienceFloor:
         self._sent: deque[tuple[float, float]] = deque()
         self._sample_kbit = 0.0
         self._last_sent_s: float | None = None
+        self._rover_wait_s = 0.0
         self._arrivals: tuple[float, float] | None = None
         self._video: deque[float] = deque(maxlen=VIDEO_READINGS)
         self._delivered: deque[float] = deque(maxlen=AVERAGE_READINGS)
@@ -85,8 +90,9 @@ class ScienceFloor:
         self._draining = False
         self._waiting = True
 
-    def note_sample(self, nbytes: int, now_s: float) -> None:
-        """The science node handed over one sample."""
+    def note_sample(self, nbytes: int, sent_s: float, now_s: float) -> None:
+        """A sample the science node sent at ``sent_s`` got here at ``now_s``."""
+        self._rover_wait_s = max(0.0, now_s - sent_s)
         self._sample_kbit = nbytes * 8.0 / 1000.0
         self._sent.append((now_s, self._sample_kbit))
         self._last_sent_s = now_s
@@ -118,10 +124,16 @@ class ScienceFloor:
 
         # A gate set to a low rate lets samples through rarely. That is waiting.
         period_s = self._sample_kbit / rate_kbps if rate_kbps > 0.0 else math.inf
-        recent = now_s - self._last_sent_s <= max(IDLE_MIN_S, 2.0 * period_s + 1.0)
-        draining = delivered is not None and delivered > DRAINING_KBPS
-        self._waiting = recent or (self._waiting and draining)
+        # Behind a full router the next one comes even later.
+        wait_s = 2.0 * self._rover_wait_s if self._blocked else 0.0
+        recent = now_s - self._last_sent_s <= max(IDLE_MIN_S, 2.0 * period_s + 1.0, wait_s)
+        arriving = delivered is not None and delivered > DRAINING_KBPS
+        self._waiting = recent or self._draining or (self._waiting and arriving)
         return ScienceHold(self._waiting, None if delivered is None else self.floor_kbps)
+
+    @property
+    def _blocked(self) -> bool:
+        return self._rover_wait_s > BLOCKED_S
 
     def _delivered_kbps(
         self, video_rx_kbps: float, now_s: float, report_age_s: float
@@ -140,6 +152,13 @@ class ScienceFloor:
         """Slow down until the waiting samples are gone, then climb back."""
         queue = self._queue_kbit * max(0.0, 1.0 - QUEUE_LEAK_PER_S * elapsed_s)
         self._queue_kbit = max(0.0, queue + queueing_kbps * elapsed_s)
+        if self._blocked:
+            # The link is busy with what waits already, so sending less costs
+            # nothing until the way is free.
+            self._queue_kbit = max(self._queue_kbit, QUEUED_SAMPLES * self._sample_kbit)
+            self._draining = True
+            self.floor_kbps = MIN_FLOOR_KBPS
+            return
         if self._queue_kbit > QUEUED_SAMPLES * self._sample_kbit:
             self._draining = True
         elif self._queue_kbit < DRAINED_SAMPLES * self._sample_kbit:
