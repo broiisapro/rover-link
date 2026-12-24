@@ -14,13 +14,21 @@ increasing), ``delay_ms``, ``rate_kbit`` and either ``loss_pct`` (0 to 100) or
 The player waits for the start file ``{"t_zero_ns": <wall-clock ns>}``, puts a
 netem qdisc with step 0's parameters in place for the warm-up, then applies
 each step at t_zero + t_ms. It holds the last step until SIGTERM or SIGINT,
-writes a summary, removes its qdisc and exits 0. Exit code 1 is a failure
-while running and 2 is bad input.
+writes a summary and removes its qdisc.
+
+Exit codes: 0 when stopped without a failure, 1 when anything failed while
+running, even a single tc call, and 2 for bad input. Being late is no failure:
+only ``player_ok`` in the summary says whether the run can be used.
 
 The log has one line per step. ``applied`` is what tc reported afterwards, in
 the schedule's units. It is null with ``ok`` false when a call failed, and null
 with ``ok`` true and no ``error`` when the next step was already due, so
-nothing was read back. The last line is the summary.
+nothing was read back. The last line is the summary. Steps that were more than
+50 ms overdue when the player was stopped count as late there (``overdue``).
+
+Every change puts netem's Gilbert-Elliott state back to good, so no burst
+outlasts a step with ``ge_params``. Steps have to be much longer than the bursts,
+or the link loses less than the parameters say; the readback can't show that.
 """
 
 from __future__ import annotations
@@ -309,9 +317,11 @@ class Player:
         self._peer = peer
         self._interface = interface
         self._stopped = False
+        self._add_tried = False
         self._qdisc_added = False
         self._late_ns: list[int] = []
         self._failed = 0
+        self._overdue = 0
 
     def stop(self) -> None:
         """Ask the player to stop; safe to call from a signal handler."""
@@ -329,12 +339,12 @@ class Player:
                 code = 1
             self._write(self._summary())
         finally:
-            if self._qdisc_added:
+            if self._add_tried:
                 result = self._tc("del")
-                if result.returncode != 0:
+                if result.returncode != 0 and self._qdisc_added:
                     print(f"rl-trace-player: qdisc not removed: {_reason(result)}", file=sys.stderr)
                     code = 1
-        return code
+        return 1 if self._failed else code
 
     def _play(self) -> None:
         t_zero_ns = self._wait_for_start()
@@ -346,6 +356,8 @@ class Player:
         dues = [t_zero_ns + step["t_ms"] * NS_PER_MS for step in self._steps]
         for index, due_ns in enumerate(dues):
             if not self._sleep_until(due_ns):
+                now_ns = self._clock.now_ns()
+                self._overdue = sum(now_ns - due > LATE_LIMIT_NS for due in dues[index:])
                 return
             next_due_ns = dues[index + 1] if index + 1 < len(dues) else None
             self._apply(index, due_ns, next_due_ns, setup_error if index == 0 else None)
@@ -387,9 +399,12 @@ class Player:
         """Install step 0 on a fresh qdisc and return what went wrong, if anything.
 
         The delete usually fails because there is nothing to delete. If it
-        fails for another reason the add fails as well and reports it.
+        fails for another reason the add fails as well and reports it. An add
+        that timed out may still have worked, so the qdisc is removed at the end
+        however this one ended.
         """
         self._tc("del")
+        self._add_tried = True
         result = self._tc("add", "netem", *netem_args(requested_link(self._steps[0])))
         self._qdisc_added = result.returncode == 0
         return None if self._qdisc_added else f"warm-up: tc qdisc add: {_reason(result)}"
@@ -450,14 +465,15 @@ class Player:
     def _summary(self) -> dict:
         """Steps that never came due are in steps_total and nowhere else."""
         applied = len(self._late_ns)
-        late = sum(ns > LATE_LIMIT_NS for ns in self._late_ns)
+        late = sum(ns > LATE_LIMIT_NS for ns in self._late_ns) + self._overdue
         p95 = percentile(self._late_ns, 95) / NS_PER_MS if applied else None
-        on_time = late * 100 <= MAX_LATE_PERCENT * applied
+        on_time = late * 100 <= MAX_LATE_PERCENT * (applied + self._overdue)
         return {
             "summary": True,
             "steps_total": len(self._steps),
             "steps_applied": applied,
             "late_over_50ms": late,
+            "overdue": self._overdue,
             "late_p95_ms": p95,
             "failed": self._failed,
             "player_ok": applied > 0 and self._failed == 0 and on_time,
@@ -485,12 +501,30 @@ def build_parser() -> argparse.ArgumentParser:
         "--log", required=True, type=Path, metavar="FILE", help="log to write, one JSON line a step"
     )
     target = parser.add_mutually_exclusive_group(required=True)
-    target.add_argument("--peer", metavar="NAME", help="impair the interface that routes to NAME")
+    target.add_argument(
+        "--peer",
+        metavar="NAME",
+        help="impair the interface that routes to NAME; with two radios use that radio's "
+        "name, such as base-radio900, because plain base can be either",
+    )
     target.add_argument("--interface", metavar="IF", help="impair this interface")
     return parser
 
 
 def main(argv: Sequence[str] | None = None, *, run: Run = run_command, clock: Any = None) -> int:
+    player: Player | None = None
+    stop_asked = False
+
+    def stop(_number: int, _frame: Any) -> None:
+        nonlocal stop_asked
+        stop_asked = True
+        if player is not None:
+            player.stop()
+
+    # Before anything slow: as process 1 in a container, a program without a
+    # handler ignores SIGTERM and is killed when Docker loses patience.
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, stop)
     args = build_parser().parse_args(argv)
     try:
         steps = load_schedule(args.schedule)
@@ -502,8 +536,8 @@ def main(argv: Sequence[str] | None = None, *, run: Run = run_command, clock: An
             peer=args.peer,
             interface=args.interface,
         )
-        for number in (signal.SIGTERM, signal.SIGINT):
-            signal.signal(number, lambda _number, _frame: player.stop())
+        if stop_asked:
+            player.stop()
         with args.log.open("w", encoding="utf-8") as log:
             return player.run(log)
     except ScheduleError as exc:
