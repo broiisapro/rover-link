@@ -74,6 +74,7 @@ The planned position gives the signal, and the signal gives rate and loss for ev
 - A second at zero in a Raca trace may be a lost link or a pause in the recorded download. The files don't tell the two apart, so all of them count as outages.
 - No train recording in that dataset stays on LTE. The one used has the largest share, 85 %.
 - The packet-error curves are notional. Their order and spacing follow the textbook, their values describe no radio.
+- The model of bursty loss isn't in use yet: every schedule gives a plain loss for each step, and nothing calls `fit_ge` outside its tests.
 - `fit_ge` can be 12 to 14 % off when it has seen only a few hundred bad periods. A recording whose only outage is at its beginning or end gives a useless long-run loss, and a warning.
 - A schedule follows the planned drive on its own clock. If the failsafe stops the rover, the link goes on as planned while the rover is late.
 - The signal strength that the rover's link monitor reports is simulated separately. It doesn't follow the fades of a scenario.
