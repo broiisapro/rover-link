@@ -12,7 +12,7 @@ without waiting for receiver evidence and ends on the first congestion
 signal. From then on the "receiver kept up" gate applies; without the slow
 start a source that undershoots its target by more than 10 % could never pass
 that gate from the floor. The RTT trigger also needs an absolute rise of at
-least 20 ms, so scheduler jitter on the 1-2 ms loopback is not read as a
+least 50 ms, so scheduler jitter on the 1-2 ms loopback is not read as a
 queue while the 100-600 ms gate conditions keep the 50 % rule.
 
 The additive step is 200 kbit/s per second. The receiver report averages over
@@ -26,6 +26,15 @@ budget every tick, so it cannot overshoot a rate cap on its own.
 The 150 kbit/s floor always applies: when the video budget is below it, the
 controller holds the minimum instead of emitting a zero or sub-minimum
 bitrate that the encoder cannot represent as a stream.
+
+In the governor's loss-aware mode the caller passes ``LossSignals`` (see
+``link_governor.congestion``), which replace the fixed 5 % loss trigger. The
+controller then cuts when the loss rises above the link's own, and also while
+most frames are lost: a large frame spans many packets and rarely survives a
+lossy link, so a lower target is the only way to get pictures through. The
+"receiver kept up" gate is the same in both modes and compares with what was
+actually delivered. On a link that loses more than about 10 % it therefore
+stops the climb once the slow start is over, which keeps the frames small.
 """
 
 from __future__ import annotations
@@ -36,6 +45,8 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from rover_link_msgs.msg import LinkQuality, ReceiverReport
+
+    from link_governor.congestion import LossSignals
 
 DEFAULT_INITIAL_KBPS = 2000
 MIN_KBPS = 150.0
@@ -97,6 +108,7 @@ class AbrController:
         link: LinkQuality,
         budget_video_kbps: float,
         now_s: float,
+        signals: LossSignals | None = None,
     ) -> int | None:
         """Advance the controller and return a new bitrate, or None."""
         now = float(now_s)
@@ -113,10 +125,11 @@ class AbrController:
         loss_pct = float(report.frame_loss_pct)
         rtt_min = self._rtt_min()
 
-        decrease = (not math.isnan(loss_pct) and loss_pct > LOSS_TRIGGER_PCT) or self._rtt_inflated(
-            rtt_ms, rtt_min
-        )
-        if decrease:
+        if signals is None:
+            loss_signal = not math.isnan(loss_pct) and loss_pct > LOSS_TRIGGER_PCT
+        else:
+            loss_signal = signals.loss_rising or signals.frames_undeliverable
+        if loss_signal or self._rtt_inflated(rtt_ms, rtt_min):
             target = self.current_kbps * DECREASE_FACTOR
             self._slow_start = False
         elif self._slow_start:
