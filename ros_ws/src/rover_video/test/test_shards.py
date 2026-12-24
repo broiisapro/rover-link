@@ -4,22 +4,30 @@ from __future__ import annotations
 
 import os
 import random
+import sys
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from rover_video import fec
 from rover_video.shards import (
-    DATA_SHARDS,
     DEADLINE_NS,
-    PARITY_SHARDS,
+    FIRST_REPORTS_NS,
+    INITIAL_RATIO,
+    MAX_DATA_SHARDS,
+    QUEUE_DEPTH,
+    SHARD_BYTES,
     AdaptiveParity,
     ProtectedEncoder,
     ShardAssembler,
-    parity_for_loss,
+    ShardPacer,
+    ratio_for_loss,
     split_frame,
 )
 
+# The receiving tests use one shape, whatever the sender would choose.
+DATA_SHARDS = 8
 M = 2
 MS = 1_000_000
 
@@ -31,7 +39,16 @@ def _frame(seq: int) -> bytes:
 def _shards(seq: int, data: bytes | None = None, m: int = M) -> list[SimpleNamespace]:
     data = _frame(seq) if data is None else data
     return [
-        SimpleNamespace(frame_seq=seq, codec="h264", **fields) for fields in split_frame(data, m)
+        SimpleNamespace(
+            frame_seq=seq,
+            codec="h264",
+            shard_index=index,
+            k=DATA_SHARDS,
+            m=m,
+            frame_bytes=len(data),
+            data=shard,
+        )
+        for index, shard in enumerate(fec.encode(data, DATA_SHARDS, m))
     ]
 
 
@@ -168,19 +185,101 @@ class FakeEncoder:
         return True
 
 
+@pytest.mark.parametrize(
+    ("frame_bytes", "k"),
+    [(1, 1), (1196, 1), (1197, 2), (2500, 3), (9500, 8), (38396, 32), (38397, 32), (90000, 32)],
+)
+def test_a_frame_gets_as_many_data_shards_as_it_would_need_packets(
+    frame_bytes: int, k: int
+) -> None:
+    data = random.Random(frame_bytes).randbytes(frame_bytes)
+    shards = split_frame(data, 0.5)
+    assert {(s["k"], s["m"]) for s in shards} == {(k, -(-k // 2))}
+    assert len(shards) == k + -(-k // 2)
+    assert k == MAX_DATA_SHARDS or len(shards[0]["data"]) <= SHARD_BYTES
+    arrived = {s["shard_index"]: s["data"] for s in shards[-k:]}
+    assert fec.decode(arrived, k, shards[0]["m"], frame_bytes) == data
+
+
+def test_without_parity_a_split_frame_costs_no_extra_packets() -> None:
+    packet_bytes = 1472
+    for frame_bytes in range(200, 30000, 700):
+        shards = split_frame(bytes(frame_bytes), 0.0)
+        assert len(shards) <= -(-frame_bytes // packet_bytes) * 1.25 + 1
+
+
+def test_the_queue_holds_two_of_the_largest_frames() -> None:
+    assert 2 * len(split_frame(bytes(90000), 0.5)) == QUEUE_DEPTH
+
+
+def test_a_copy_of_a_frame_is_split_like_the_original() -> None:
+    protected = ProtectedEncoder(FakeEncoder(), ratio=0.5)
+    data = _frame(1)
+    first = protected.split(1, data)
+    protected.set_ratio(0.0)
+    assert protected.split(1, data) == first
+    assert protected.split(2, data)[0]["m"] == 0
+
+
 def test_parity_is_paid_for_out_of_the_video_bitrate() -> None:
     encoder = FakeEncoder()
-    protected = ProtectedEncoder(encoder, m=2)
-    assert (protected.bitrate_kbps, encoder.bitrate_kbps) == (900, 720)
-    protected.set_bitrate(300)
-    assert (protected.bitrate_kbps, encoder.bitrate_kbps) == (300, 240)
+    protected = ProtectedEncoder(encoder, ratio=0.25)
+    # An average frame has 5 data shards and 2 for parity.
+    assert (protected.bitrate_kbps, encoder.bitrate_kbps) == (900, 642)
+    # One and one: parity can't be less than a whole shard.
+    protected.set_bitrate(150)
+    assert (protected.bitrate_kbps, encoder.bitrate_kbps) == (150, 75)
     protected.set_bitrate(1)
     assert encoder.bitrate_kbps == 1
 
 
+def _sent_kbps(data_kbps: int, ratio: float) -> float:
+    """What an average frame costs, padding aside, by really splitting it."""
+    first = split_frame(bytes(max(1, data_kbps * 1000 // 8 // 15)), ratio)[0]
+    return data_kbps * (first["k"] + first["m"]) / first["k"]
+
+
+@pytest.mark.parametrize("ratio", [0.0, 0.125, 0.25, 0.5])
+def test_the_encoder_gets_the_most_that_keeps_the_target(ratio: float) -> None:
+    encoder = FakeEncoder()
+    protected = ProtectedEncoder(encoder, ratio=ratio)
+    for target_kbps in (150, 200, 215, 250, 290, 300, 450, 750, 1300, 2000, 2500):
+        protected.set_bitrate(target_kbps)
+        fits = [b for b in range(1, target_kbps + 1) if _sent_kbps(b, ratio) <= target_kbps]
+        assert encoder.bitrate_kbps == pytest.approx(max(fits), abs=1), target_kbps
+        assert _sent_kbps(encoder.bitrate_kbps, ratio) <= target_kbps
+
+
+@pytest.mark.parametrize("count", [1, 2, 12, 48])
+def test_shards_leave_one_at_a_time_and_before_the_next_frame(count: int) -> None:
+    sent: list[tuple[int, int]] = []
+    now = 0
+    pacer = ShardPacer(lambda shard: sent.append((shard, now)))
+    pacer.add(list(range(count)), now)
+    assert sent == [(0, 0)], "the first one doesn't wait"
+    for now in range(0, 66 * MS, MS // 4):  # noqa: B007
+        pacer.send_due(now)
+    assert pacer.idle
+    assert [shard for shard, _ in sent] == list(range(count))
+    gaps = [after - before for (_, before), (_, after) in pairwise(sent)]
+    assert all(gap >= min(4 * MS, 45 * MS // count) for gap in gaps)
+
+
+def test_a_late_timer_does_not_send_shards_together() -> None:
+    sent: list[int] = []
+    pacer = ShardPacer(sent.append)
+    pacer.add([1, 2, 3], 0)
+    pacer.send_due(40 * MS)
+    assert sent == [1, 2]
+    pacer.send_due(41 * MS)
+    assert sent == [1, 2], "the spacing counts from the late one"
+    pacer.add([4], 44 * MS)
+    assert sent == [1, 2, 3], "a new frame waits behind the last one"
+
+
 def test_a_protected_encoder_still_acts_like_one() -> None:
     encoder = FakeEncoder()
-    protected = ProtectedEncoder(encoder, m=2)
+    protected = ProtectedEncoder(encoder)
     assert protected.codec == "h264"
     assert protected.drain() == ["unit"]
     assert protected.force_keyframe() is True
@@ -188,25 +287,31 @@ def test_a_protected_encoder_still_acts_like_one() -> None:
 
 
 @pytest.mark.parametrize(
-    ("loss_pct", "m"),
+    ("loss_pct", "eighths"),
     [(0.0, 0), (0.1, 1), (6.25, 1), (6.3, 2), (12.5, 2), (18.7, 3), (19.0, 4), (25.0, 4)]
     + [(25.1, 4), (60.0, 4), (100.0, 4)],
 )
-def test_parity_is_twice_the_loss_and_at_most_half_the_data(loss_pct: float, m: int) -> None:
-    assert parity_for_loss(loss_pct) == m
+def test_parity_is_twice_the_loss_and_at_most_half_the_data(loss_pct: float, eighths: int) -> None:
+    assert ratio_for_loss(loss_pct) == eighths / 8
+
+
+def _measured(protected: ProtectedEncoder, loss_pct: float = 100 * INITIAL_RATIO / 2):
+    """Parity after the first reports, which are ignored, and at time 0."""
+    parity = AdaptiveParity(protected)
+    parity.on_loss(loss_pct, -FIRST_REPORTS_NS)
+    return parity
 
 
 def test_parity_changes_at_most_once_a_second() -> None:
-    encoder = FakeEncoder()
-    protected = ProtectedEncoder(encoder)
-    parity = AdaptiveParity(protected)
+    protected = ProtectedEncoder(FakeEncoder())
+    parity = _measured(protected)
     changes = []
     # The measurement comes twice a second and jumps every time.
     for step in range(20):
         t_ns = step * 500 * MS
-        before = protected.m
+        before = protected.ratio
         parity.on_loss(25.0 if step % 4 < 2 else 0.0, t_ns)
-        if protected.m != before:
+        if protected.ratio != before:
             changes.append(t_ns)
     assert len(changes) >= 5
     assert min(b - a for a, b in pairwise(changes)) >= 1000 * MS
@@ -214,30 +319,48 @@ def test_parity_changes_at_most_once_a_second() -> None:
 
 def test_a_held_back_change_uses_the_newest_measurement() -> None:
     protected = ProtectedEncoder(FakeEncoder())
-    parity = AdaptiveParity(protected)
+    parity = _measured(protected)
     parity.on_loss(0.0, 0)
     parity.on_loss(25.0, 400 * MS)
     parity.on_loss(6.0, 900 * MS)
-    assert protected.m == 0
+    assert protected.ratio == 0
     parity.on_loss(6.0, 1000 * MS)
-    assert protected.m == 1
+    assert protected.ratio == 0.125
 
 
 def test_parity_stays_as_it_is_until_something_is_measured() -> None:
     protected = ProtectedEncoder(FakeEncoder())
-    parity = AdaptiveParity(protected)
-    assert protected.m == PARITY_SHARDS
+    parity = _measured(protected)
     for nonsense in (float("nan"), -1.0, float("inf")):
         parity.on_loss(nonsense, 0)
-    assert protected.m == PARITY_SHARDS
+    assert protected.ratio == INITIAL_RATIO
+
+
+def test_the_first_reports_are_not_taken_for_a_link_without_loss() -> None:
+    protected = ProtectedEncoder(FakeEncoder())
+    parity = AdaptiveParity(protected)
+    # The monitor says 0 until its first probes are old enough to be missed.
+    for t_ns in range(0, FIRST_REPORTS_NS, 500 * MS):
+        parity.on_loss(0.0, t_ns)
+        assert protected.ratio == INITIAL_RATIO
+    parity.on_loss(0.0, FIRST_REPORTS_NS)
+    assert protected.ratio == 0.0
 
 
 def test_the_encoder_gets_what_the_parity_leaves() -> None:
     encoder = FakeEncoder()
-    protected = ProtectedEncoder(encoder, m=0)
+    protected = ProtectedEncoder(encoder, ratio=0.0)
     assert encoder.bitrate_kbps == 900
-    protected.set_parity(4)
-    assert (protected.bitrate_kbps, encoder.bitrate_kbps) == (900, 600)
+    protected.set_ratio(0.5)
+    assert (protected.bitrate_kbps, encoder.bitrate_kbps) == (900, 575)
+
+
+def test_only_error_correction_needs_the_library(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "reed_solomon_leopard", None)
+    shards = {s["shard_index"]: s["data"] for s in split_frame(b"frame", 0.0)}
+    assert fec.decode(shards, len(shards), 0, 5) == b"frame"
+    with pytest.raises(ImportError):
+        split_frame(b"frame", 0.5)
 
 
 def test_the_encoder_side_has_no_ground_truth() -> None:

@@ -11,7 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 from recorded import CODECS, load, load_intra_refresh
-from rover_video.shards import DEADLINE_NS, split_frame
+from rover_video import fec
+from rover_video.shards import DEADLINE_NS
 from rover_video.stream_receiver import PENDING_TIMEOUT_NS, StreamReceiver, newest_picture
 
 T_NS = 1_000_000_000 // 15
@@ -327,10 +328,18 @@ def _send_as_shards(
     """Send one frame as shards; return the bytes that arrived."""
     t_ns = START_NS + seq * T_NS
     received = 0
-    for fields in split_frame(data, m):
-        if fields["shard_index"] not in lost:
-            received += len(fields["data"])
-            msg = SimpleNamespace(frame_seq=seq, codec="h264", **fields)
+    for index, shard in enumerate(fec.encode(data, 8, m)):
+        if index not in lost:
+            received += len(shard)
+            msg = SimpleNamespace(
+                frame_seq=seq,
+                codec="h264",
+                shard_index=index,
+                k=8,
+                m=m,
+                frame_bytes=len(data),
+                data=shard,
+            )
             harness.receiver.on_shard(msg, t_ns)
     harness.receiver.drain(t_ns)
     return received

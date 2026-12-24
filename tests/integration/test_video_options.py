@@ -267,13 +267,14 @@ def test_video_sent_as_shards_is_rebuilt_and_decoded():
             45,
             60.0,
         )
-        assert all(r["fec_k"] == 8 for r in rebuilt)
+        assert all(r["fec_k"] >= 1 for r in rebuilt)
         # Without loss, nearly every shard of a frame has to arrive. A queue too
         # short for a burst would lose most of them.
         whole = [r for r in rebuilt if r["shards_rx"] == r["fec_k"] + r["fec_m"]]
         assert len(whole) >= 0.9 * len(rebuilt), [r["shards_rx"] for r in rebuilt]
         sent = [r for r in stack.records("rover", "video_tx.jsonl") if r["stream"] == "full"]
         assert all("fec_m" in r for r in sent)
-        # It starts with two parity shards. The link monitor reports a link that
-        # loses nothing, so there are none in the end.
+        # It starts with parity. The link monitor reports a link that loses
+        # nothing, so there is none in the end, but its first reports don't count.
+        assert all(r["fec_m"] >= 1 for r in sent[:30]), "the first two seconds"
         stack.wait_for("rover", "video_tx.jsonl", lambda r: r.get("fec_m") == 0, 45, 60.0)

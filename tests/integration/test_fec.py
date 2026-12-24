@@ -88,6 +88,9 @@ def test_lost_shards_are_repaired_and_lost_frames_never_shown() -> None:
         )
         assert all(r["shards_rx"] >= r["fec_k"] for r in light), "rebuilt from too few shards"
         assert shown
+        # Shards that travel in one packet are lost together. Then hardly any
+        # frame loses only a part of them, and parity is useless.
+        assert len(repaired) > missing_frames(light)
         assert wrongly_shown(light) == []
 
         heavy = from_first_keyframe(frames_under_loss(stack, backend, 40.0))
