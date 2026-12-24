@@ -38,6 +38,8 @@ Some details matter in practice:
 
 - **A radio that keeps failing does not make the video switch back and forth.** If it fails within 10 s of a return, the next return takes twice as long, up to eight times.
 - **Waiting for the base at the start is not an outage.** Until `radio24` has answered once, it counts as lost only if `radio900` has been up for a while.
+- **A restart does not change the picture.** `RadioHealth` says when a radio last answered. A governor that restarts during an outage reads there that the radio is lost. It waits for that report, at most 3 s, before its first `VideoMode`. A link monitor that restarts reports both radios down, but without an answer yet, which is no outage.
+- **No health reports, no full video.** If the link monitor stops, nobody would notice an outage. After 3 s the governor switches to small pictures: too little video costs quality, full video on the control radio can cost control of the rover.
 - **The bitrate survives the outage.** The capacity estimate and the target keep their values until 2.5 s after the return, because the receiver reports still contain the pause.
 - **A silent `radio900` does not cut the video.** The receiver reports travel over it, so without them the governor keeps its rates while `radio24` is up.
 - **The governor never sees the emulator's settings.** `test_governor_has_no_ground_truth` checks that for every module.
@@ -91,7 +93,7 @@ The sweep cuts `radio24` for 5 s, once on clean radios and once with normal loss
 | F4 | `video_radio24_pct`: video that used `radio24` while both worked | at least 95, median |
 | F5, F6 | conditions read back, recordings complete | all |
 
-`test_failover.py` checks the same switch with looser limits (2.5 s and 3.5 s). It shows that failover works; the sweep measures how well.
+`test_failover.py` checks the same switch with looser limits (2.5 s and 3.5 s), with `radio900` held to its 250 kbit/s. It shows that failover works; the sweep measures how well.
 
 ## Key decisions and reasoning
 
