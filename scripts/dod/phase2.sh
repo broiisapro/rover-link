@@ -38,7 +38,7 @@ check_failover_analyze() {
   expect_rows results/failover/summary.csv 6
   expect_rows results/failover/summary_phase2.csv 6
 }
-check_failover_gate() { expect_gates 6 results/failover; }
+check_failover_gate() { expect_gates 7 results/failover; }
 
 check_fec_sweep() { expect_last_line "SWEEP COMPLETE: 27/27 cells"; }
 check_fec_analyze() { expect_rows results/fec/summary.csv 27; }
@@ -52,12 +52,22 @@ check_foxglove() { # a skipped test checked nothing
   esac
 }
 
+WEEKLY_MAX_DAYS=8
+
 check_weekly() {
-  case "$(cat "$OUT_FILE")" in
-    "success "*) NOTE="last weekly run: $(sed 's/^success //' "$OUT_FILE")" ;;
-    "") why "the weekly workflow has not finished a run on main yet" ;;
-    *) why "the last weekly run on main ended with \"$(first_line)\"" ;;
-  esac
+  local result days created sha
+  read -r result days created sha <"$OUT_FILE" || true
+  if [ -z "$result" ]; then
+    why "the schedule has not finished a run on main yet"
+  elif [ "$result" != success ]; then
+    why "the last weekly run on main ended with \"$result\""
+  elif [ "$days" -gt "$WEEKLY_MAX_DAYS" ]; then
+    why "the last weekly run on main is $days days old"
+  elif ! git -C "$CLONE" merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then
+    why "the last weekly run measured $sha, which this clone does not contain"
+  else
+    NOTE="last weekly run: $created of ${sha:0:7}"
+  fi
 }
 
 steps() {
@@ -73,7 +83,7 @@ steps() {
     uv run rover-link sweep configs/sweeps/failover.yaml --out results/failover --reps 3 --compose "$DUAL"
   step failover_analyze "sync results/failover" "exit 0, summary.csv and summary_phase2.csv with 6 rows each" \
     uv run rover-link analyze results/failover
-  step failover_gate "sync results/failover/summary.csv" "exit 0, last line exactly \"GATES: 6/6 PASSED\"" \
+  step failover_gate "sync results/failover/summary.csv" "exit 0, last line exactly \"GATES: 7/7 PASSED\"" \
     uv run rover-link gate results/failover --gates configs/gates/phase2_failover.yaml
 
   quiet_step fec_sweep "sync image" "exit 0, last line \"SWEEP COMPLETE: 27/27 cells\"" \
@@ -85,9 +95,11 @@ steps() {
 
   step foxglove "sync image" "exit 0, summary line with \"passed\", nothing skipped" \
     uv run pytest tests/integration -m foxglove -q
-  step weekly clone "exit 0, the last finished weekly run on main succeeded" \
-    gh run list --workflow regression.yml --branch main --status completed --limit 1 \
-    --json conclusion,createdAt --jq '.[] | .conclusion + " " + .createdAt'
+  # Runs started by hand, or by a pull request, don't show that the schedule works.
+  step weekly clone "exit 0, the last scheduled run on main succeeded, at most $WEEKLY_MAX_DAYS days ago" \
+    gh run list --workflow regression.yml --branch main --event schedule --status completed --limit 1 \
+    --json conclusion,createdAt,headSha \
+    --jq '.[] | "\(.conclusion) \((now - (.createdAt | fromdateiso8601)) / 86400 | floor) \(.createdAt) \(.headSha)"'
 }
 
 dod_main phase2 "$@"
