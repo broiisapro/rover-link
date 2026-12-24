@@ -1,7 +1,7 @@
 """Running stall accounting for the video receiver (FR-1.11).
 
-Definitions match PRD section 5: with the nominal interval ``T = 1/15 s``, a
-stall is any gap between consecutive *displayable* frames greater than
+Definitions match the sweep's ``metrics.stall_stats``: with the nominal
+interval ``T = 1/15 s``, a stall is any gap between consecutive *displayable* frames greater than
 ``3T``. The stall time of such a gap is ``gap - T`` (one nominal interval is
 discounted per stall), and the stall percentage is the summed stall time over
 the window duration. Non-displayable frames never end a stall, because only
