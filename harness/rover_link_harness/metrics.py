@@ -222,6 +222,24 @@ def _mean(values: list[float]) -> float:
     return float(np.mean(values)) if values else float("nan")
 
 
+def _failsafe_trips(events: list[dict], t_lo_ns: int, t_hi_ns: int) -> int:
+    """How often the failsafe engaged, counting one already engaged at the start.
+
+    Without that, a rover that stood still for the whole cell had 0 trips.
+    """
+    engaged_before = False
+    trips = 0
+    for event in sorted(events, key=lambda event: event["t_ns"]):
+        if event["event"] not in ("failsafe_engaged", "failsafe_rearmed"):
+            continue
+        engaged = event["event"] == "failsafe_engaged"
+        if event["t_ns"] < t_lo_ns:
+            engaged_before = engaged
+        elif event["t_ns"] <= t_hi_ns:
+            trips += engaged
+    return trips + engaged_before
+
+
 def summarize_cell(cell_dir: Path) -> SummaryRow:
     """Read one cell's streams and return the FR-1.19 summary row.
 
@@ -291,11 +309,7 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
         video_stalls_per_min=stall.per_min,
         video_displayable_fps=stall.displayable_fps,
         video_bitrate_mean_kbps=_mean(bitrate_samples),
-        failsafe_trips=sum(
-            1
-            for record in window(estop_events, t_lo_ns, t_hi_ns, key="t_ns")
-            if record["event"] == "failsafe_engaged"
-        ),
+        failsafe_trips=_failsafe_trips(estop_events, t_lo_ns, t_hi_ns),
         zenoh_reconnects=sum(
             1
             for record in window(zenoh_events, t_lo_ns, t_hi_ns, key="t_ns")
