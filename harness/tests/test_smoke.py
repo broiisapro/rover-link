@@ -10,7 +10,8 @@ import yaml
 from rover_link_harness.cli import app
 from typer.testing import CliRunner
 
-CI_WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
+ROOT = Path(__file__).resolve().parents[2]
+CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
 
 def test_version_output() -> None:
@@ -193,7 +194,7 @@ def test_stack_steps_are_skipped_only_on_a_clear_no() -> None:
         "load sch_netem and probe again": "steps.probe.outputs.available == 'false'",
         "integration tests": f"{stack} && steps.netem.outputs.available != 'false'",
         "integration tests that do not need netem": "steps.netem.outputs.available == 'false'",
-        "smoke gate": f"{stack} && steps.netem.outputs.available != 'false'",
+        "smoke gate": f"matrix.part == 1 && {stack} && steps.netem.outputs.available != 'false'",
         "keep the logs of a failed run": "failure()",
         "summary": f"always() && {stack}",
     }
@@ -206,30 +207,49 @@ def test_stack_steps_are_skipped_only_on_a_clear_no() -> None:
     assert {"probe", "modprobe", "netem"} <= ids
 
 
-def test_runners_without_netem_skip_every_test_that_impairs_the_link(tmp_path: Path) -> None:
-    """Runs the step's own script, with a stand-in for uv that prints its arguments."""
-    (step,) = [
-        step
-        for step in _ci_workflow()["jobs"]["integration-smoke"]["steps"]
-        if step.get("name") == "integration tests that do not need netem"
-    ]
+def _part(tmp_path: Path, part: int, parts: int, *options: str) -> set[str]:
+    """The files one machine would test, from the script itself with a stand-in for uv."""
     fake = tmp_path / "uv"
     fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
     fake.chmod(0o755)
-    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
-    root = CI_WORKFLOW.parents[2]
-    bash = next((b for b in ("/opt/homebrew/bin/bash", "/usr/bin/bash") if Path(b).exists()), None)
-    if bash is None:
-        pytest.skip("needs bash 4 or newer")
+    (tmp_path / "tests").unlink(missing_ok=True)
+    (tmp_path / "tests").symlink_to(ROOT / "tests")
     ran = subprocess.run(
-        [bash, "-e", "-c", step["run"]], cwd=root, env=env, capture_output=True, text=True
+        [ROOT / ".github/integration-tests.sh", str(part), str(parts), *options],
+        cwd=tmp_path,
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
     )
     assert ran.returncode == 0, ran.stderr
-    skipped = set(re.findall(r"^--ignore=(\S+)$", ran.stdout, re.MULTILINE))
+    given = re.findall(r"^tests/integration/test_\w+\.py$", ran.stdout, re.MULTILINE)
+    assert len(given) == len(set(given))
+    return set(given)
+
+
+def test_the_machines_together_run_every_integration_test_once(tmp_path: Path) -> None:
+    job = _ci_workflow()["jobs"]["integration-smoke"]
+    parts = job["strategy"]["matrix"]["part"]
+    assert parts == list(range(1, len(parts) + 1))
+    assert job["env"]["PARTS"] == "${{ strategy.job-total }}"
+    dealt = [_part(tmp_path, part, len(parts)) for part in parts]
+    files = {f"tests/integration/{f.name}" for f in (ROOT / "tests/integration").glob("test_*.py")}
+    assert set().union(*dealt) == files
+    assert sum(map(len, dealt)) == len(files)
+
+
+def test_runners_without_netem_skip_every_test_that_impairs_the_link(tmp_path: Path) -> None:
+    runs = _part(tmp_path, 1, 1, "--without-netem")
     for name in ("netem_apply", "bypass", "sweep_smoke", "session_stability", "zenoh_priority"):
-        assert f"tests/integration/test_{name}.py" in skipped
+        assert f"tests/integration/test_{name}.py" not in runs
     # And the rest does run.
-    assert "tests/integration/test_stack_smoke.py" not in skipped
+    assert "tests/integration/test_stack_smoke.py" in runs
+
+
+def test_a_part_without_tests_fails(tmp_path: Path) -> None:
+    """Without file names pytest would run every test, on every machine."""
+    with pytest.raises(AssertionError, match="has no tests"):
+        _part(tmp_path, 999, 999)
 
 
 # Every word C++20 reserves. A message field with such a name passes every check here
@@ -256,3 +276,61 @@ def test_no_message_field_is_a_reserved_word() -> None:
         if line.strip() and not line.startswith("#")
     ]
     assert [field for field in fields if field[1] in CPP_RESERVED] == []
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _bridge() -> dict:
+    return yaml.safe_load((ROOT / "docker/compose.foxglove.yaml").read_text())["services"]
+
+
+def _bridge_parameters() -> dict:
+    command = _bridge()["foxglove"]["command"]
+    pairs = [command[i + 1].split(":=", 1) for i, word in enumerate(command) if word == "-p"]
+    return {name: yaml.safe_load(value) for name, value in pairs}
+
+
+def _layout_paths() -> set[str]:
+    """Every message path the browser layout subscribes to."""
+    layout = json.loads((ROOT / "dashboards/lichtblick-layout.json").read_text())
+    paths = set()
+    for panel in layout["configById"].values():
+        paths |= {path["value"] for path in panel.get("paths", [])}
+        if "xAxisPath" in panel:
+            paths.add(panel["xAxisPath"]["value"])
+        if "imageMode" in panel:
+            paths.add(panel["imageMode"]["imageTopic"])
+    return paths
+
+
+def test_browser_dashboard_pulls_nothing_extra_over_the_radio() -> None:
+    topics = yaml.safe_load((ROOT / "configs/topics.yaml").read_text())["topics"]
+    at_base = {topic["name"] for topic in topics if "base" in (topic["pub"], *topic["sub"])}
+    offered = _bridge_parameters()["topic_whitelist"]
+    assert len(offered) == len(set(offered))
+    assert set(offered) <= at_base
+    assert set(offered) == {re.split(r"[.{]", path)[0] for path in _layout_paths()}
+
+
+def test_browser_dashboard_reads_fields_that_exist() -> None:
+    types = {
+        topic["name"]: topic["type"].split("/")[-1]
+        for topic in yaml.safe_load((ROOT / "configs/topics.yaml").read_text())["topics"]
+    }
+    for path in _layout_paths():
+        topic, *names = re.findall(r"^[^.{]+|(?<=[.{])\w+", path)
+        if names:
+            source = ROOT / f"ros_ws/src/rover_link_msgs/msg/{types[topic]}.msg"
+            fields = set(re.findall(r"^\S+ (\w+)$", source.read_text(), re.MULTILINE))
+            assert set(names) <= fields, path
+
+
+def test_browser_dashboard_can_only_read_and_only_from_this_computer() -> None:
+    # Without this list the bridge would also accept messages from the browser.
+    assert _bridge_parameters()["capabilities"] == ["connectionGraph"]
+    assert all(port.startswith("127.0.0.1:") for port in _bridge()["base"]["ports"])
+    base = yaml.safe_load((ROOT / "docker/compose.yaml").read_text())["services"]["base"]
+    assert "ports" not in base
+    own = _bridge()["foxglove"]["environment"]
+    assert own == {name: base["environment"][name] for name in own}

@@ -167,8 +167,7 @@ if ! ss -tln 2>/dev/null | awk '{print $4}' | grep -qE '[:.]7447$'; then
   exit 1
 fi
 
-# Session-event scraper. Provisional patterns for rmw_zenoh 0.2.11 (Zenoh
-# 1.8.0) at zenoh_transport=debug:
+# Session-event scraper. Patterns for rmw_zenoh 0.2.13 (Zenoh 1.10.1) at zenoh_transport=debug:
 #   open:  "New transport opened between <self> and <remote> - whatami: <kind>"
 #   close: "Closing transport with peer: <remote>"
 # Only router-to-router transports are radio-link events; local client
@@ -264,8 +263,27 @@ set -m
 ros2 launch rover_link_bringup "${side}.launch.py" &
 launch_pid=$!
 
+# RL_EXTRA_LAUNCH="<package> <launch file>" starts a second launch file next to
+# this side's own nodes. If the image does not have it, or if it ends early, the
+# side keeps running: driving by hand must not depend on it.
+extra_pid=""
+if [ -n "${RL_EXTRA_LAUNCH:-}" ]; then
+  read -r extra_package extra_file <<<"$RL_EXTRA_LAUNCH"
+  extra_prefix="$(ros2 pkg prefix "$extra_package" 2>/dev/null || true)"
+  if [ -n "$extra_prefix" ] && [ -f "$extra_prefix/share/$extra_package/launch/$extra_file" ]; then
+    echo "entrypoint: also launching $extra_package $extra_file"
+    ros2 launch "$extra_package" "$extra_file" &
+    extra_pid=$!
+  else
+    echo "entrypoint: $extra_package $extra_file is not in this image; continuing without it"
+  fi
+fi
+
 forward_sigint() {
   kill -INT "$launch_pid" 2>/dev/null || true
+  if [ -n "$extra_pid" ]; then
+    kill -INT "$extra_pid" 2>/dev/null || true
+  fi
 }
 trap forward_sigint INT TERM
 
@@ -276,6 +294,12 @@ status=0
 while kill -0 "$launch_pid" 2>/dev/null; do
   wait "$launch_pid" || status=$?
 done
+if [ -n "$extra_pid" ]; then
+  kill -INT "$extra_pid" 2>/dev/null || true
+  while kill -0 "$extra_pid" 2>/dev/null; do
+    wait "$extra_pid" || true
+  done
+fi
 
 kill -TERM "$scraper_pid" 2>/dev/null || true
 kill -TERM -- "-$router_pid" 2>/dev/null || true
