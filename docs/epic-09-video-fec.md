@@ -4,7 +4,7 @@
 
 Choose the erasure-coding library that a later change will use to protect video frames, and record what was checked. Epic 02 notes that packet loss turns into a larger share of lost frames (10 % packet loss measured about 24 % frame loss). The plan is to split each frame into `k` data shards plus `m` parity shards, send each shard as its own ROS message, and rebuild the frame from any `k` of them.
 
-This document covers the library only. Nothing here measures video quality, stalls or delivery over a lossy link, and it claims no improvement in any of them.
+This document covers the library and the module that wraps it (`rover_video/fec.py`). Nothing sends shards yet. Nothing here measures video quality, stalls or delivery over a lossy link, and it claims no improvement in any of them.
 
 **Choice: `reed-solomon-leopard==0.2.1`** (MIT; the Rust code compiled into it is permissive, see below).
 
@@ -166,16 +166,14 @@ Rejected, beyond the reasons in the table:
 
 ## Interfaces for future epics
 
-- Add `reed-solomon-leopard==0.2.1` to `docker/requirements-ros.txt` in the change that first uses it.
-- Handle `m = 0` in our own code: the package rejects zero parity shards, so send the data shards alone.
-- Pad every shard to the same even length and send the original frame length, which `decode` needs to cut the padding off.
-- Count the shards before decoding and return `None` below `k`; also turn the package's `ValueError` into `None`.
-- **A damaged shard is not detected.** Changing one shard gave wrong output with no error. The package only fills in missing shards, so shards from different frames must never be mixed. Returning "never a wrong frame" for damaged input needs a checksum over the frame.
+- `rover_video.fec.encode(frame, k, m)` returns `k` data shards and then `m` parity shards, all of the same even length. With `m = 0`, which the package rejects, it returns the data shards alone.
+- `rover_video.fec.decode(shards, k, m, frame_bytes)` takes the shards that arrived, keyed by index, and the original frame length. It returns the exact frame or `None`, and does not raise on numbers that make no sense, because they come from the network.
+- **A damaged shard is not detected.** Changing one shard gave wrong output with no error. The package only fills in missing shards, so shards from different frames must never be mixed. So `encode` stores a CRC-32 of the frame behind it, which adds 4 bytes before padding, and `decode` returns `None` when it does not match.
 
 ## Not yet built, not yet measured
 
-- Not built: the encoder and decoder functions, the shard message, the choice of `m` from measured loss, a frame checksum, and the dependency itself.
-- Not checked: installing and importing the wheel inside the Linux image, and speed there or on rover hardware.
+- Not built: sending and receiving shards, and the choice of `m` from measured loss.
+- Not checked: speed inside the Linux image or on rover hardware.
 - Not checked: real H.264 frames, keyframes above 25 kB for timing, and `m = 3` for timing (recovery at `m = 3` was tested).
 - Not checked: the added cost of sending 8 to 12 ROS messages per frame, which may well exceed the coding time.
 - Not measured: any effect on frame loss, stalls, latency or picture quality. Parity adds up to 50 % to the video data sent, so on a link with little spare capacity it could make things worse.
