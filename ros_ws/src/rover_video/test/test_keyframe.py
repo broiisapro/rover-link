@@ -123,3 +123,14 @@ def test_rejected_requests_do_not_push_the_window_forward() -> None:
 def test_constants_match_the_issue() -> None:
     assert REQUEST_INTERVAL_S == pytest.approx(0.15)
     assert ENCODER_MIN_INTERVAL_S == pytest.approx(0.2)
+
+
+def test_a_repeated_request_is_accepted_again_after_the_limit() -> None:
+    """A start lost on the way back is asked for again and reaches the encoder."""
+    requester = KeyframeRequester()
+    limiter = ForceKeyframeLimiter()
+    requester.on_frame(1, True, 0)
+    sent = [requester.on_frame(3, False, 0)]
+    sent += [requester.poll(t_ms * MS) for t_ms in range(50, 1000, 50)]
+    accepted = [limiter.allow(request.t_sent_ns) for request in sent if request is not None]
+    assert accepted == [True, False, True, False, True, False, True]

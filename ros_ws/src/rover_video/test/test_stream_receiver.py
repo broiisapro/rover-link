@@ -10,7 +10,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from recorded import CODECS, load
+from recorded import CODECS, load, load_intra_refresh
 from rover_video.stream_receiver import PENDING_TIMEOUT_NS, StreamReceiver, newest_picture
 
 T_NS = 1_000_000_000 // 15
@@ -262,3 +262,59 @@ def test_a_late_old_frame_is_not_taken_for_a_restart() -> None:
     harness.receive(10, frames[1].data, "h264", True)
     harness.receive(41, frames[2].data, "h264", True)
     assert harness.displayable() == {40: True, 41: True}
+
+
+def _shown_after_losing(*lost: int, first: int = 0) -> list[int]:
+    """Play the intra-refresh recording; number the frames like it does, from 0.
+
+    Its cycles start at 10, 20 and 30 and each one completes nine frames later.
+    """
+    harness = Harness()
+    for index, frame in enumerate(load_intra_refresh()):
+        if index >= first and index not in lost:
+            harness.receive(index, frame.data, "h264", claimed_keyframe=frame.keyframe)
+    assert [r["frame_seq"] for r in harness.records if r["keyframe"]] == ([0] if first == 0 else [])
+    assert set(harness.records[0]) == {
+        "frame_seq",
+        "t_recv_ns",
+        "t_decoded_ns",
+        "decode_ok",
+        "displayable",
+        "keyframe",
+        "stream",
+    }
+    return [seq for seq, shown in harness.displayable().items() if shown]
+
+
+def test_intra_refresh_shows_nothing_until_a_whole_cycle_after_a_loss() -> None:
+    assert _shown_after_losing() == list(range(35))
+    assert _shown_after_losing(4) == [*range(4), *range(19, 35)]
+
+
+def test_intra_refresh_ignores_the_cycle_that_was_running_at_the_loss() -> None:
+    assert _shown_after_losing(12) == [*range(12), *range(29, 35)]
+    assert _shown_after_losing(10) == [*range(10), *range(29, 35)], "the start itself was lost"
+
+
+def test_intra_refresh_starts_over_at_a_second_loss() -> None:
+    assert _shown_after_losing(4, 15) == [*range(4), *range(29, 35)]
+    assert _shown_after_losing(4, 19) == [*range(4), *range(29, 35)], "the last frame of the cycle"
+
+
+def test_intra_refresh_joined_late_waits_for_a_whole_cycle() -> None:
+    assert _shown_after_losing(first=3) == list(range(19, 35))
+
+
+def test_requests_repeat_until_a_cycle_starts_and_then_stop() -> None:
+    harness = Harness()
+    asked: list[tuple[int, str]] = []
+    for index, frame in enumerate(load_intra_refresh()):
+        if index in (4, 15):
+            continue
+        before = len(harness.requests)
+        harness.receive(index, frame.data, "h264", frame.keyframe)
+        harness.receiver.poll_keyframe_request(START_NS + index * T_NS)
+        asked += [(index, request.reason) for request in harness.requests[before:]]
+    # A repeat is due after 150 ms, so with every third frame. The cycles that
+    # start at 10 and 20 end the asking, although the one from 10 is cut short.
+    assert asked == [(0, "startup"), (5, "gap"), (8, "retry"), (16, "gap"), (19, "retry")]

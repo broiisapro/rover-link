@@ -199,8 +199,9 @@ class ReceiverCore:
         keyframe: bool,
         decode_ok: bool,
         t_decoded_ns: int | None,
+        recovery_frame_cnt: int | None = None,
     ) -> FrameRecord:
-        displayable = self._displayable.update(frame_seq, keyframe, decode_ok)
+        displayable = self._displayable.update(frame_seq, keyframe, decode_ok, recovery_frame_cnt)
         self._stall.add_frame(t_recv_ns, displayable)
         return FrameRecord(
             frame_seq=int(frame_seq),

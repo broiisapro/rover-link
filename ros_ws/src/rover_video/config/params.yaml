@@ -20,6 +20,15 @@
     # unless low_rate_key_int is below the keyframe interval above.
     low_rate_key_int: 0
     low_rate_kbps: 0
+    # Experimental, h264 only: refresh the picture gradually instead of sending
+    # keyframes. A band of intra blocks crosses the picture once per keyframe
+    # interval, so there are no large frames after the first one. After a lost
+    # frame nothing is displayable until a cycle that started later is complete,
+    # which can take almost two intervals, and longer when the decoder holds
+    # pictures back after the loss. Asking for a keyframe does not shorten that
+    # at intervals below 40 frames. low_rate_key_int is ignored while this is
+    # on; with h265 the node warns and runs without it.
+    intra_refresh: false
     # Smaller picture at a low bitrate: while the current target is at or below
     # low_res_kbps, the picture is scaled down to this size, so each frame needs
     # fewer packets and is lost less often, at the cost of detail. The full size

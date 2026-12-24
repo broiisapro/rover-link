@@ -5,6 +5,11 @@
 with the pipeline's own settings (``ultrafast``, ``zerolatency``) at a keyframe
 interval of ``n``. ``keyframe`` is ffprobe's packet flag, so it does not depend
 on the code under test.
+
+``data/h264_intra_refresh.json`` is the same picture as 35 access units encoded
+with the ``intra_refresh`` settings at an interval of 10: one IDR, then refresh
+cycles starting at frames 10, 20 and 30 (counted from 0). ffprobe flags the
+start of a cycle like a keyframe, so ``keyframe`` is true for those too.
 """
 
 from __future__ import annotations
@@ -26,7 +31,15 @@ class RecordedFrame:
 
 
 def load(codec: str, key_int: int) -> list[RecordedFrame]:
-    recording = json.loads((DATA_DIR / f"{codec}_keyint{key_int}.json").read_text())
+    return _read(f"{codec}_keyint{key_int}.json")
+
+
+def load_intra_refresh() -> list[RecordedFrame]:
+    return _read("h264_intra_refresh.json")
+
+
+def _read(name: str) -> list[RecordedFrame]:
+    recording = json.loads((DATA_DIR / name).read_text())
     return [
         RecordedFrame(frame["keyframe"], base64.b64decode(frame["data"]))
         for frame in recording["frames"]

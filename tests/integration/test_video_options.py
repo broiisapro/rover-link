@@ -204,6 +204,24 @@ def test_shorter_keyframe_interval_follows_the_bitrate():
         assert all(record["keyframe"] for record in received)
 
 
+def test_intra_refresh_shows_frames_without_further_keyframes():
+    with option_stack({"intra_refresh": True}) as stack:
+        asked_ns = time.time_ns()
+        # Four and a half refresh cycles of the tuned profile.
+        stack.wait_for(
+            "base",
+            "video_rx.jsonl",
+            lambda r: r["stream"] == "full" and r["t_recv_ns"] > asked_ns and r["displayable"],
+            45,
+            60.0,
+        )
+        # The base may have joined after the first frame, so it may have none.
+        for side, name in (("rover", "video_tx.jsonl"), ("base", "video_rx.jsonl")):
+            full = [record for record in stack.records(side, name) if record["stream"] == "full"]
+            keyframes = {record["frame_seq"] for record in full if record["keyframe"]}
+            assert keyframes <= {1}, f"{name} of the {side}"
+
+
 def test_picture_size_follows_the_bitrate():
     settings = {"low_res_kbps": 300, "low_res_width": 320, "low_res_height": 240}
     with option_stack(settings) as stack:
