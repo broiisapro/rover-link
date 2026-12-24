@@ -21,6 +21,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/VideoShard.msg"
   "msg/RadioHealth.msg"
   "msg/VideoMode.msg"
+  "msg/ResumeTeleop.msg"
+  "msg/LinkMode.msg"
+  "msg/Breadcrumb.msg"
 )
 
 ament_export_dependencies(rosidl_default_runtime)
