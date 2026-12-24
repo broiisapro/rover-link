@@ -13,8 +13,9 @@ pipeline carries the decisions out.
 
 from __future__ import annotations
 
-# The normal settings return only above the threshold by more than this, so a
-# target that hovers around the threshold does not switch back and forth.
+# The normal settings return only above the threshold by more than this, so small
+# changes around it don't switch. The governor's own steps are larger (up 200
+# kbit/s, down 15 %): near the threshold those still switch back and forth.
 HYSTERESIS_PERCENT = 10
 
 

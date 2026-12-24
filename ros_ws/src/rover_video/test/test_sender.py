@@ -69,6 +69,18 @@ def test_only_the_full_stream_is_sent_by_default() -> None:
     ]
 
 
+def test_thumbnails_made_before_the_switch_are_not_sent_after_it() -> None:
+    rig = Rig()
+    for index in range(4):
+        rig.tick(index * THUMB_NS, full=[_unit(True)], thumbnails=[_unit(True)])
+    rig.sender.set_mode("thumbnail")
+    assert rig.tick(2 * S_NS, thumbnails=[_unit(True)]) == [("thumbnail", 1)]
+
+
+def test_the_thumbnail_limit_leaves_room_on_the_control_radio() -> None:
+    assert THUMBNAIL_MAX_KBPS <= 60
+
+
 def test_thumbnail_mode_sends_no_full_frame() -> None:
     rig = Rig()
     rig.tick(0, full=[_unit(True)])

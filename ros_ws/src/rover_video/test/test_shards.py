@@ -35,12 +35,15 @@ def _frame(seq: int) -> bytes:
     return random.Random(seq).randbytes(1000 + seq)
 
 
-def _shards(seq: int, data: bytes | None = None, m: int = M) -> list[SimpleNamespace]:
+def _shards(
+    seq: int, data: bytes | None = None, m: int = M, t_sent_ns: int = 0
+) -> list[SimpleNamespace]:
     data = _frame(seq) if data is None else data
     return [
         SimpleNamespace(
             frame_seq=seq,
             codec="h264",
+            t_sent_ns=t_sent_ns,
             shard_index=index,
             k=DATA_SHARDS,
             m=m,
@@ -164,6 +167,15 @@ def test_a_restarted_encoder_starts_again_from_one() -> None:
     assert _feed(assembler, _shards(501)[:3]) == []
     assert _feed(assembler, _shards(1), 10 * MS) == [1]
     assert _feed(assembler, _shards(2), 20 * MS) == [2]
+
+
+def test_a_restart_after_a_few_frames_is_noticed_too() -> None:
+    assembler = ShardAssembler()
+    for seq in range(1, 6):
+        assert _feed(assembler, _shards(seq)) == [seq]
+    assert _feed(assembler, _shards(3, t_sent_ns=33 * MS)) == [], "a copy"
+    assert _feed(assembler, _shards(2, t_sent_ns=2000 * MS), 2000 * MS) == [2]
+    assert _feed(assembler, _shards(3, t_sent_ns=2066 * MS), 2066 * MS) == [3]
 
 
 class FakeEncoder:
