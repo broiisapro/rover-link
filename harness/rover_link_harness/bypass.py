@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Protocol
 
 from rover_link_harness.compose import Compose, ComposeError
+from rover_link_harness.impair.base import ImpairError
 from rover_link_harness.impair.netem import NetemBackend, build_netem_args
 from rover_link_harness.schemas import ConditionParams
 from rover_link_harness.sweep import load_matrix
@@ -165,6 +166,21 @@ def evaluate(
         teleop_resume_ms=round(teleop_resume_ms, 1) if teleop_resume_ms is not None else None,
         passed=passed,
     )
+
+
+def timed_tc(compose: Compose, backend: NetemBackend, side: str, command: str, *args: str) -> int:
+    """Run ``tc`` in a container and return that container's time right after it.
+
+    The events carry the containers' time. The host learns that the command has
+    run only when ``docker exec`` returns, which on a slow machine took longer
+    than the watchdog's 500 ms.
+    """
+    interface = backend.interface(side)
+    script = f"{command} && date +%s%N"
+    result = compose.exec_in(side, ["sh", "-c", script, "sh", interface, *args])
+    if result.returncode != 0 or not result.stdout.strip().isdigit():
+        raise ImpairError(f"{side}: tc failed: {one_line(result.stderr or result.stdout)}")
+    return int(result.stdout)
 
 
 def one_line(text: str | None) -> str:
@@ -312,18 +328,10 @@ class ComposeBypassIO:
         return start_ns
 
     def _timed(self, side: str, command: str, *args: str) -> int:
-        """Run ``tc`` in a container and return that container's time right after it.
-
-        The events carry the containers' time. The host learns that the command
-        has run only when ``docker exec`` returns, which on a slow machine took
-        longer than the watchdog's 500 ms.
-        """
-        interface = self.backend.interface(side)
-        script = f"{command} && date +%s%N"
-        result = self.compose.exec_in(side, ["sh", "-c", script, "sh", interface, *args])
-        if result.returncode != 0 or not result.stdout.strip().isdigit():
-            raise BypassError(f"{side}: tc failed: {one_line(result.stderr or result.stdout)}")
-        return int(result.stdout)
+        try:
+            return timed_tc(self.compose, self.backend, side, command, *args)
+        except ImpairError as exc:
+            raise BypassError(str(exc)) from exc
 
     def sleep(self, seconds: float) -> None:
         self._sleep(seconds)
