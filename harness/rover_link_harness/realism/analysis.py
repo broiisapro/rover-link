@@ -36,9 +36,11 @@ from rover_link_harness.analysis import find_cells
 from rover_link_harness.compose import SIDES
 from rover_link_harness.metrics import (
     delivery_ratio,
+    displayable_ns,
     latency_ms,
     percentile,
     summarize_cell,
+    window,
 )
 from rover_link_harness.realism.predictor import loss_pct, windows
 from rover_link_harness.realism.sweep import PLAYER_LOG, SCHEDULE_FILE, SOURCE_FILE
@@ -209,13 +211,10 @@ def stalled_ms(shown_ms: Sequence[float], start_ms: float, end_ms: float, last_m
 
 
 def _shown_ms(video_rx: Sequence[dict], t_zero_ns: int, last_ms: float) -> list[float]:
-    """When each displayable frame arrived for the first time."""
-    first: dict[int, dict] = {}
-    for record in sorted(video_rx, key=lambda record: record["t_recv_ns"]):
-        if record["t_recv_ns"] >= t_zero_ns:
-            first.setdefault(record["frame_seq"], record)
-    times = [(r["t_recv_ns"] - t_zero_ns) / 1e6 for r in first.values() if r["displayable"]]
-    return sorted(time for time in times if time <= last_ms)
+    """When each displayable frame arrived for the first time, as ``stall_stats`` counts them."""
+    until_ns = t_zero_ns + round(last_ms * 1_000_000)
+    measured = window(video_rx, t_zero_ns, until_ns, key="t_recv_ns")
+    return [(at_ns - t_zero_ns) / 1e6 for at_ns in displayable_ns(measured)]
 
 
 def analyze_cell(cell: Path) -> tuple[RealismRow, list[WindowRow]]:
@@ -259,23 +258,25 @@ def analyze_cell(cell: Path) -> tuple[RealismRow, list[WindowRow]]:
     received = _records(cell / "rover" / "teleop_rx.jsonl")
     last_ms = duration_s * 1000
     video = _records(cell / "base" / "video_rx.jsonl")
+    # As in summarize_cell: thumbnails have frame numbers of their own.
+    video = [frame for frame in video if frame.get("stream", "full") == "full"]
     shown = _shown_ms(video, zero_ns, last_ms)
     rows = []
-    for window in windows(steps, duration_s):
+    for part in windows(steps, duration_s):
         # Both ends count in the metrics, so a command sent on an edge is kept out of one.
-        span = (zero_ns + window.start_ms * 1_000_000, zero_ns + window.end_ms * 1_000_000 - 1)
+        span = (zero_ns + part.start_ms * 1_000_000, zero_ns + part.end_ms * 1_000_000 - 1)
         # As in stall_stats: a receiver that logged nothing at all may not have run.
-        stood = stalled_ms(shown, window.start_ms, window.end_ms, last_ms) if video else math.nan
+        stood = stalled_ms(shown, part.start_ms, part.end_ms, last_ms) if video else math.nan
         rows.append(
             WindowRow(
                 condition_id=row.condition_id,
                 trace_id=row.trace_id,
                 profile=row.profile,
                 rep=row.rep,
-                **vars(window),
+                **vars(part),
                 teleop_p95_ms=percentile(latency_ms(sent, received, *span), 95),
                 teleop_delivery=delivery_ratio(sent, received, *span),
-                video_stall_pct=100 * stood / (window.end_ms - window.start_ms),
+                video_stall_pct=100 * stood / (part.end_ms - part.start_ms),
             )
         )
     return row, rows

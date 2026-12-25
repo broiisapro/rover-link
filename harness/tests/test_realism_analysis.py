@@ -225,6 +225,29 @@ def test_stalls_agree_with_the_metric_for_a_whole_run():
     assert 100 * sum(windows) / 30_000 == pytest.approx(whole.pct, abs=1e-3)
 
 
+@pytest.mark.parametrize("what", ["encoder starts again", "only thumbnails go on"])
+def test_the_windows_count_the_same_frames_as_the_run(tmp_path, what):
+    calm = steps_from([(30, 0, 2000)])
+    cell = write_cell(tmp_path, "t", calm, latency_ms=lambda step: 110.0)
+    path = cell / "base" / "video_rx.jsonl"
+    frames = [json.loads(line) for line in path.read_text().splitlines()]
+    at = [(frame["t_recv_ns"] - T_ZERO_NS) / 1e9 for frame in frames]
+    if what == "encoder starts again":
+        first = frames[next(n for n, s in enumerate(at) if s >= 10)]["frame_seq"]
+        changes = [{"frame_seq": f["frame_seq"] - first} for f in frames]
+        expected = [0, 0, 0]
+    else:
+        changes = [{"stream": "thumbnail"}] * len(frames)
+        expected = [0, 99, 100]
+    frames = [f | new if s >= 10 else f for f, new, s in zip(frames, changes, at, strict=True)]
+    path.write_text("".join(json.dumps(frame) + "\n" for frame in frames))
+
+    row, windows = analyze_cell(cell)
+    stalls = [window.video_stall_pct for window in windows]
+    assert stalls == pytest.approx(expected, abs=1.5)
+    assert sum(stalls) / 3 == pytest.approx(row.video_stall_pct, abs=0.5)
+
+
 def test_a_picture_that_never_comes_back_stands_still():
     shown = [n * FRAME for n in range(150)]
     assert stalled_ms(shown, 0, 10_000, 30_000) == pytest.approx(0, abs=1)
