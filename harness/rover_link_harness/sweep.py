@@ -477,10 +477,10 @@ class HostStatsCollector:
 
     def finish(self, t_start_ns: int, t_end_ns: int) -> dict:
         self.stop()
-        samples = self.load_samples or [0.0]
         return {
-            "load_avg_max": max(samples),
-            "load_avg_samples": list(samples),
+            # None, not 0.0: no reading must not look like an idle machine.
+            "load_avg_max": max(self.load_samples, default=None),
+            "load_avg_samples": list(self.load_samples),
             "docker_stats": list(self.docker_stats),
             "t_start_ns": t_start_ns,
             "t_end_ns": t_end_ns,

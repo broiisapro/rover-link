@@ -226,10 +226,9 @@ def router_restarts(cell_dir: Path) -> int:
 
 
 def is_contended(cell_dir: Path) -> bool:
-    stats = _host_stats(cell_dir)
-    if not stats:
-        return False
-    return float(stats.get("load_avg_max", 0.0)) > CONTENDED_LOAD_AVG
+    """Whether the machine was too busy for a result, or nobody knows that it wasn't."""
+    load = (_host_stats(cell_dir) or {}).get("load_avg_max")
+    return load is None or not float(load) <= CONTENDED_LOAD_AVG
 
 
 def _mean(values: list[float]) -> float:
@@ -269,7 +268,7 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
     ``readback_ok`` requires a matching ``tc -j`` readback for both
     sides, ``bag_ok`` requires both bags to be readable with a non-empty
     ``/rl/rover/state`` and ``/rl/link/quality/rover``, and ``contended`` is
-    ``load_avg_max > 8`` from ``host_stats.json``.
+    ``load_avg_max > 8`` from ``host_stats.json``, or no load in that file.
     """
     condition = ConditionJson.model_validate_json((cell_dir / "condition.json").read_text())
     t_lo_ns = condition.t_warm_ns

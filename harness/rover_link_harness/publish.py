@@ -120,7 +120,7 @@ def check_publication(
 
     problems: list[str] = []
     for column, spoiled, what in (
-        ("contended", True, "contended cells (load average over 8 while they ran)"),
+        ("contended", True, "contended cells (load average over 8, or not known, while they ran)"),
         ("readback_ok", False, "cells whose link was not impaired as asked"),
         ("bag_ok", False, "cells without a complete recording"),
     ):
