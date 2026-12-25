@@ -57,7 +57,7 @@ UV = r"""
 echo "uv $*" >> "$FAKE/calls"
 [ "$1" = run ] || exit 0
 shift
-table() { for ((i = 0; i <= $2; i++)); do echo a,contended,b; done > "$1"; }
+table() { { echo a,contended,b; for ((i = 0; i < $2; i++)); do echo 1,False,1; done; } > "$1"; }
 case "$1 $2 $3" in
   "rover-link probe "*) say probe "netem: available" ;;
   "rover-link bypass-check "*)

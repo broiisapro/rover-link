@@ -5,9 +5,11 @@ records ``stale`` on every command; this filter is what the simulator uses to
 decide acting on it: a command whose ``t_sent_ns`` is more than the threshold
 in the past is discarded and counted, anything else becomes the new command.
 
-Two more are refused. One sent well in the future means that the two clocks
-differ, and then the age of a command says nothing: an old one could look fresh.
-One with an impossible velocity (``limits.py``) also ends the command before it.
+Three more are refused. One sent before the last one was overtaken on the way.
+The send time decides that, because a restarted driver counts from zero again.
+One sent well in the future means that the two clocks differ, and then the age of
+a command says nothing: an old one could look fresh. One with an impossible
+velocity (``limits.py``) also ends the command before it.
 
 An accepted command drives the rover for a limited time only. Heartbeats can keep
 arriving while commands don't, and a rover that nobody steers must stand still.
@@ -35,6 +37,8 @@ class CommandFilter:
     since_ns: int = 0
     #: Commands sent earlier are refused: they are from before control was given back.
     not_before_ns: int = 0
+    #: When the newest command so far was sent, also if its velocity was impossible.
+    newest_sent_ns: int = 0
     linear_x: float = 0.0
     angular_z: float = 0.0
     last_seq: int = -1
@@ -61,6 +65,12 @@ class CommandFilter:
         if t_sent_ns - now_ns > MAX_AHEAD_NS:
             self.discarded += 1
             return False
+        # A newest command from the future means that the clock was set back since:
+        # its time says nothing then, and waiting for it could take hours.
+        if t_sent_ns < self.newest_sent_ns <= now_ns + MAX_AHEAD_NS:
+            self.discarded += 1
+            return False
+        self.newest_sent_ns = t_sent_ns
         if not is_possible(linear_x, angular_z):
             self.discarded += 1
             self.linear_x = self.angular_z = 0.0

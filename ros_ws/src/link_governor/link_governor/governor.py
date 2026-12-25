@@ -34,6 +34,7 @@ from link_governor.congestion import LossMonitor
 from link_governor.failover import THUMBNAIL, FailoverControl, VideoLink
 from link_governor.science import ScienceFloor, ScienceHold
 from link_governor.settings import GovernorSettings
+from link_governor.ticks import TickTimes
 
 if TYPE_CHECKING:
     from rover_link_msgs.msg import LinkQuality, ReceiverReport
@@ -124,6 +125,7 @@ class GovernorCore:
             else None
         )
         self._video_share_kbps = 0.0
+        self._ticks = TickTimes()
         science = cfg.classes.get(TopicClass.SCIENCE)
         self.science: ScienceFloor | None = None
         if self.settings.science_floor and cfg.enabled and science and science.reserve_kbps > 0:
@@ -282,7 +284,8 @@ class GovernorCore:
             )
         allocation = self._allocate(capacity_kbps, hold)
         self._video_share_kbps = allocation[TopicClass.VIDEO]
-        self.abr.step(report, link, allocation[TopicClass.VIDEO], now_s, signals=signals)
+        due_s = self._ticks.due(now_s)
+        self.abr.step(report, link, allocation[TopicClass.VIDEO], due_s, signals=signals)
         tier_hz = tier_hz_for(allocation[TopicClass.TELEMETRY], self.cfg.telemetry_tiers)
         science_kbps = allocation[TopicClass.SCIENCE]
         if hold is not None and not hold.waiting:

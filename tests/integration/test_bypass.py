@@ -86,7 +86,12 @@ def test_bypass_check_passes_on_the_tuned_stack(tmp_path):
         "t_blackout_start_ns",
         "t_blackout_end_ns",
         "passed",
+        "git_sha",
+        "image_id",
+        "load_avg_max",
     }
+    assert "unknown" not in (payload["git_sha"], payload["image_id"])
+    assert payload["load_avg_max"] is not None
     assert payload["passed"] is True
     assert payload["blackout_delivered"] == 0
     assert payload["failsafe_ms"] is not None and payload["failsafe_ms"] <= 600.0

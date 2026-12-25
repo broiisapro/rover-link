@@ -9,6 +9,7 @@ from __future__ import annotations
 import time
 
 import pytest
+from gi.repository import GLib, Gst
 from rover_video.decoder import THUMB_HEIGHT, THUMB_WIDTH, VideoDecoder, build_decode_description
 from rover_video.pipeline import EncoderPipeline
 
@@ -104,5 +105,21 @@ def test_garbage_access_units_produce_no_output(codec: str) -> None:
             decoder.push(garbage, index, False)
         time.sleep(0.5)
         assert decoder.drain() == []
+    finally:
+        decoder.stop()
+
+
+def test_an_error_on_the_bus_marks_the_decoder_as_failed() -> None:
+    decoder = VideoDecoder("h264")
+    decoder.start()
+    try:
+        assert decoder.failed is False
+        decoder._pipeline.post_message(
+            Gst.Message.new_error(decoder._pipeline, GLib.Error("broken on purpose"), "test")
+        )
+        deadline = time.monotonic() + 10.0
+        while not decoder.failed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert decoder.failed is True
     finally:
         decoder.stop()

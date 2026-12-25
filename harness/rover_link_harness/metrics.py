@@ -2,6 +2,7 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from mcap.reader import make_reader
@@ -86,6 +87,23 @@ def percentile(x: np.ndarray, q: float) -> float:
     return float(np.percentile(x, q, method="linear"))
 
 
+def displayable_ns(video_rx: list[dict]) -> list[int]:
+    """When each displayable frame arrived for the first time, in order; copies left out.
+
+    An encoder that starts again counts from 1 again, so an old number is a copy
+    only when it comes within ``COPY_MAX_NS`` of the last frame with that number.
+    """
+    last_recv_ns: dict[int, int] = {}
+    arrived_ns: list[int] = []
+    for record in sorted(video_rx, key=lambda record: record["t_recv_ns"]):
+        seq, t_ns = record["frame_seq"], record["t_recv_ns"]
+        copy = seq in last_recv_ns and t_ns - last_recv_ns[seq] <= COPY_MAX_NS
+        last_recv_ns[seq] = t_ns
+        if record["displayable"] and not copy:
+            arrived_ns.append(t_ns)
+    return arrived_ns
+
+
 def stall_stats(
     video_rx: list[dict], t_lo_ns: int, t_hi_ns: int, fps: float = 15.0, k: float = 3.0
 ) -> StallStats:
@@ -100,10 +118,8 @@ def stall_stats(
     frames in the window divided by the measured duration.
 
     Frames are windowed by ``t_recv_ns`` and deduplicated by ``frame_seq``
-    (first receipt) because displayability is known only on the receive side. An
-    encoder that starts again counts from 1 again, so an old number is a copy only
-    when it comes within ``COPY_MAX_NS`` of the last frame with that number.
-    Receive time, not decode time, is the frame's stamp here: ``t_decoded_ns``
+    (first receipt, see ``displayable_ns``) because displayability is known only on
+    the receive side. Receive time, not decode time, is the frame's stamp here: ``t_decoded_ns``
     is nullable in the schema and decoder queueing only delays it further, so
     arrival is the one wall-clock stamp of the display pipeline that always
     exists. When the receiver logged nothing at all, not even outside the window,
@@ -114,14 +130,7 @@ def stall_stats(
     if duration_ns <= 0 or not video_rx:
         return StallStats(float("nan"), float("nan"), 0.0)
 
-    last_recv_ns: dict[int, int] = {}
-    displayable_recv_ns: list[int] = []
-    for record in sorted(frames, key=lambda record: record["t_recv_ns"]):
-        seq, t_ns = record["frame_seq"], record["t_recv_ns"]
-        copy = seq in last_recv_ns and t_ns - last_recv_ns[seq] <= COPY_MAX_NS
-        last_recv_ns[seq] = t_ns
-        if record["displayable"] and not copy:
-            displayable_recv_ns.append(t_ns)
+    displayable_recv_ns = displayable_ns(frames)
     frame_interval_ns = 1_000_000_000 / fps
     edges = [t_lo_ns, *displayable_recv_ns, t_hi_ns]
     stall_gaps = [
@@ -226,10 +235,9 @@ def router_restarts(cell_dir: Path) -> int:
 
 
 def is_contended(cell_dir: Path) -> bool:
-    stats = _host_stats(cell_dir)
-    if not stats:
-        return False
-    return float(stats.get("load_avg_max", 0.0)) > CONTENDED_LOAD_AVG
+    """Whether the machine was too busy for a result, or nobody knows that it wasn't."""
+    load = (_host_stats(cell_dir) or {}).get("load_avg_max")
+    return load is None or not float(load) <= CONTENDED_LOAD_AVG
 
 
 def _mean(values: list[float]) -> float:
@@ -239,6 +247,24 @@ def _mean(values: list[float]) -> float:
 def profile_label(profile: str, variant: str | None) -> str:
     """What the profile column says: ``tuned``, or ``tuned:key3`` for a variant."""
     return profile if variant is None else f"{profile}:{variant}"
+
+
+def cell_settings(cell: Any, warmup_s: float, duration_s: float) -> dict[str, Any]:
+    """How a cell was measured, or is planned: all of it except the repetition.
+
+    ``cell`` is a ``ConditionJson`` or a ``CellSpec``; they share these fields.
+    """
+    return {
+        "condition_id": cell.condition_id,
+        "profile": profile_label(cell.profile, cell.variant),
+        "params": cell.params.model_dump(mode="json"),
+        "params_override": cell.params_override,
+        "networks": cell.networks
+        and {radio: params.model_dump(mode="json") for radio, params in cell.networks.items()},
+        "events": cell.events and [event.model_dump(mode="json") for event in cell.events],
+        "warmup_s": float(warmup_s),
+        "duration_s": float(duration_s),
+    }
 
 
 def _failsafe_trips(events: list[dict], t_lo_ns: int, t_hi_ns: int) -> int:
@@ -269,7 +295,7 @@ def summarize_cell(cell_dir: Path) -> SummaryRow:
     ``readback_ok`` requires a matching ``tc -j`` readback for both
     sides, ``bag_ok`` requires both bags to be readable with a non-empty
     ``/rl/rover/state`` and ``/rl/link/quality/rover``, and ``contended`` is
-    ``load_avg_max > 8`` from ``host_stats.json``.
+    ``load_avg_max > 8`` from ``host_stats.json``, or no load in that file.
     """
     condition = ConditionJson.model_validate_json((cell_dir / "condition.json").read_text())
     t_lo_ns = condition.t_warm_ns

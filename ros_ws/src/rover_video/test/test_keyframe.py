@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from rover_video.keyframe import (
+    BREAK_REASON,
     ENCODER_MIN_INTERVAL_S,
     GAP_REASON,
     REQUEST_INTERVAL_S,
@@ -134,3 +135,14 @@ def test_a_repeated_request_is_accepted_again_after_the_limit() -> None:
     sent += [requester.poll(t_ms * MS) for t_ms in range(50, 1000, 50)]
     accepted = [limiter.allow(request.t_sent_ns) for request in sent if request is not None]
     assert accepted == [True, False, True, False, True, False, True]
+
+
+def test_a_break_asks_once_and_repeats_until_a_keyframe() -> None:
+    requester = KeyframeRequester()
+    requester.on_frame(1, True, 0)
+    request = requester.on_break(10)
+    assert request is not None and request.reason == BREAK_REASON
+    assert requester.on_break(20) is None
+    assert requester.poll(10 + 150_000_000) is not None
+    requester.on_frame(2, True, 200_000_000)
+    assert requester.poll(900_000_000) is None
