@@ -184,3 +184,19 @@ def test_a_keyframe_repairs_a_failure_from_before_the_first_cycle() -> None:
     assert tracker.update(2, keyframe=False, decode_ok=False) is False
     assert tracker.update(3, keyframe=True, decode_ok=True) is True
     assert tracker.update(4, keyframe=False, decode_ok=True, recovery_frame_cnt=3) is True
+
+
+def test_frames_after_a_break_wait_for_a_keyframe_without_a_gap_in_the_numbers() -> None:
+    tracker = DisplayableTracker()
+    assert tracker.update(1, keyframe=True, decode_ok=True) is True
+    assert tracker.update(2, keyframe=False, decode_ok=True, after_break=True) is False
+    assert tracker.update(3, keyframe=False, decode_ok=True) is False
+    assert tracker.update(4, keyframe=True, decode_ok=True) is True
+    assert tracker.update(5, keyframe=True, decode_ok=True, after_break=True) is True
+
+
+def test_a_break_ends_a_running_refresh_cycle() -> None:
+    tracker = _refreshing_tracker()
+    assert _feed(tracker, [3, 4, 5], starts=(4,)) == []
+    assert tracker.update(6, keyframe=False, decode_ok=True, after_break=True) is False
+    assert _feed(tracker, range(7, 12)) == []

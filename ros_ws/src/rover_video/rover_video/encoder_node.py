@@ -69,7 +69,7 @@ from rover_video.duplicate import TUNED_PROFILES, FrameDuplicator, duplicate_lim
 from rover_video.keyframe import ForceKeyframeLimiter
 from rover_video.low_rate import LowRateInterval, SmallPicture
 from rover_video.pipeline import KEY_INT_MAX, AccessUnit, EncoderPipeline
-from rover_video.sender import FULL, THUMBNAIL, VideoSender
+from rover_video.sender import FULL, THUMBNAIL, PipelineRestarter, VideoSender
 from rover_video.shard_qos import SHARD_TOPIC, shard_qos
 from rover_video.shards import AdaptiveParity, ProtectedEncoder, ShardPacer
 
@@ -438,6 +438,10 @@ class EncoderNode(Node):
             )
         else:
             self.get_logger().info("error correction: off")
+        self._restarters = [
+            PipelineRestarter(pipeline, self.get_logger().warning)
+            for pipeline in (self._pipeline, self._thumbnail_pipeline)
+        ]
         self._timer = self.create_timer(DRAIN_PERIOD_S, self._drain)
 
     def _send_frame(
@@ -468,7 +472,10 @@ class EncoderNode(Node):
             self._pacer_timer.cancel()
 
     def _drain(self) -> None:
-        self._sender.drain(now_ns())
+        now = now_ns()
+        for restarter in self._restarters:
+            restarter.poll(now)
+        self._sender.drain(now)
 
     def _on_loss(self, msg: LinkQuality | RadioHealth) -> None:
         loss_pct = video_loss_pct(msg)

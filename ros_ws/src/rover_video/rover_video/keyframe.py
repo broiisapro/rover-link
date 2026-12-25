@@ -1,7 +1,7 @@
 """Receiver-driven keyframe requests.
 
 A lost access unit makes every following frame non-displayable until the next
-keyframe (FR-1.11), and the encoder only emits a keyframe every
+keyframe, and the encoder only emits a keyframe every
 ``key-int-max`` frames. The base-side receiver therefore watches the
 ``frame_seq`` stream: as soon as it sees a gap it asks the rover for a
 keyframe, repeats the request every 150 ms until a keyframe actually arrives,
@@ -40,6 +40,7 @@ ENCODER_MIN_INTERVAL_S = 0.2
 STARTUP_REASON = "startup"
 GAP_REASON = "gap"
 RETRY_REASON = "retry"
+BREAK_REASON = "break"
 
 
 @dataclass(frozen=True)
@@ -111,6 +112,13 @@ class KeyframeRequester:
         if not self._waiting:
             self._last_good_seq = seq
         return None
+
+    def on_break(self, t_ns: int) -> KeyframeRequest | None:
+        """Ask for a keyframe although no number is missing, unless one was asked for."""
+        if self._waiting:
+            return None
+        self._waiting = True
+        return self._request(int(t_ns), BREAK_REASON)
 
     def poll(self, t_ns: int) -> KeyframeRequest | None:
         """Repeat the pending request on the interval, or return None."""

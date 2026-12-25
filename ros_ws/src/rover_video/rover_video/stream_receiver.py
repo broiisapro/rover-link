@@ -21,9 +21,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from rover_video.clock import was_set_back
+from rover_video.clock import elapsed, was_set_back
 from rover_video.keyframe import KeyframeRequest, KeyframeRequester
-from rover_video.nal import is_keyframe, recovery_frame_cnt
+from rover_video.nal import CODECS, is_keyframe, recovery_frame_cnt
 from rover_video.receiver import (
     DuplicateFilter,
     ReceiverCore,
@@ -39,6 +39,8 @@ PENDING_TIMEOUT_NS = 1_000_000_000
 THUMBNAIL_TIMEOUT_NS = 10_000_000_000
 # Thumbnails that arrived this recently mean the full stream is paused.
 PAUSE_WINDOW_NS = 2_000_000_000
+# How long to wait before a decoder that broke or did not start is replaced.
+DECODER_RETRY_NS = 1_000_000_000
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,7 @@ class _Pending:
     t_recv_ns: int
     recovery_frame_cnt: int | None
     shards: ShardedFrame | None
+    after_break: bool
 
 
 class StreamReceiver:
@@ -58,7 +61,8 @@ class StreamReceiver:
     ``send_request`` one keyframe request; without it the stream asks for none,
     which suits thumbnails, where every picture is a keyframe. ``stream`` is the
     name written into every record. A frame that the decoder does not return
-    within ``pending_timeout_ns`` has failed.
+    within ``pending_timeout_ns`` has failed. A decoder whose ``push`` raises, or
+    that says it ``failed``, is replaced, and the next frames wait for a keyframe.
     """
 
     def __init__(
@@ -86,6 +90,8 @@ class StreamReceiver:
         self._duplicate_logged = False
         self._decoder: Any | None = None
         self._decoder_message_count = 0
+        self._decoder_lost_ns: int | None = None
+        self.unknown_codec_count = 0
         self._pending: dict[int, _Pending] = {}
         self._next_index = 0
         self._assembler = ShardAssembler()
@@ -97,9 +103,12 @@ class StreamReceiver:
 
     def on_frame(self, msg: Any, t_recv_ns: int) -> None:
         """Account for one received ``VideoFrame`` and queue it for decoding."""
-        self._shard_loss.clear()
         data = bytes(msg.data)
         codec = str(msg.codec) or "h264"
+        if not self._is_known(codec):
+            self._stats.note_bytes(int(t_recv_ns), len(data))
+            return
+        self._shard_loss.clear()
         self._receive(
             int(msg.frame_seq), codec, data, t_recv_ns, len(data), t_sent_ns=int(msg.t_sent_ns)
         )
@@ -107,11 +116,20 @@ class StreamReceiver:
     def on_shard(self, msg: Any, t_recv_ns: int) -> None:
         """Account for one received ``VideoShard`` and take the frames it completes."""
         self._stats.note_bytes(int(t_recv_ns), len(msg.data))
-        if not is_possible(msg):
+        if not is_possible(msg) or not self._is_known(str(msg.codec)):
             return
         self._shard_loss.note(msg, int(t_recv_ns))
         for frame in self._assembler.on_shard(msg, int(t_recv_ns)):
             self._receive_rebuilt(frame, t_recv_ns)
+
+    def _is_known(self, codec: str) -> bool:
+        """Whether this codec can be read; anyone can publish on the topic."""
+        if codec in CODECS:
+            return True
+        self.unknown_codec_count += 1
+        if self.unknown_codec_count == 1:
+            self._log_warning(f"dropping video with unknown codec {codec!r}")
+        return False
 
     def _receive_rebuilt(self, frame: ShardedFrame, t_recv_ns: int) -> None:
         # Its bytes were counted shard by shard.
@@ -141,6 +159,7 @@ class StreamReceiver:
         recovery = recovery_frame_cnt(codec, data)
         if self._dedupe.is_restart(frame_seq, t_sent_ns):
             self._restart(frame_seq, t_recv_ns if shards is None else shards.first_ns)
+        after_break = self._dedupe.is_after_break(frame_seq, t_sent_ns)
         self._stats.note_frame(frame_seq, t_recv_ns, nbytes)
         # The start of a refresh cycle answers a request just like a keyframe.
         answer = keyframe or recovery is not None
@@ -154,17 +173,21 @@ class StreamReceiver:
                 self._log_info(f"duplicate video frame_seq={frame_seq}; ignoring the copy")
             return
 
-        pending = _Pending(frame_seq, keyframe, int(t_recv_ns), recovery, shards)
-        if not self._ensure_decoder(codec):
+        # A new decoder has none of the pictures that this frame may build on.
+        after_break |= self._decoder is None or self._decoder.codec != codec
+        pending = _Pending(frame_seq, keyframe, int(t_recv_ns), recovery, shards, after_break)
+        if not self._ensure_decoder(codec, int(t_recv_ns)):
             self._complete(pending, decode_ok=False, t_decoded_ns=None)
             return
+        if after_break and not answer:
+            self._request(self._requester.on_break(int(t_recv_ns)))
         index = self._next_index
         self._next_index += 1
         self._pending[index] = pending
         try:
             self._decoder.push(data, index, keyframe)
         except RuntimeError as exc:
-            self._log_warning(f"decoder push failed: {exc}")
+            self._replace_decoder(int(t_recv_ns), str(exc))
 
     def drain(self, now_ns: int) -> None:
         """Complete decoded frames and give up on the ones that timed out."""
@@ -173,6 +196,8 @@ class StreamReceiver:
         if self._decoder is not None:
             for picture in self._decoder.drain():
                 self._complete_until(picture)
+            if self._decoder.failed:
+                self._replace_decoder(now_ns, "error on its bus")
         self._fail_pending(lambda _, p: p.t_recv_ns + self._pending_timeout_ns < now_ns)
         self._write_settled(now_ns)
 
@@ -200,6 +225,13 @@ class StreamReceiver:
             self._decoder.stop()
             self._decoder = None
 
+    def _replace_decoder(self, now_ns: int, reason: str) -> None:
+        """Give up a broken decoder; :meth:`_ensure_decoder` makes the next one."""
+        self._log_warning(f"decoder failed, starting a new one: {reason}")
+        self._stop_decoder()
+        self._decoder_lost_ns = now_ns
+        self._fail_pending(lambda _index, _pending: True)
+
     def _restart(self, frame_seq: int, since_ns: int) -> None:
         """Forget the old frame numbers, or every new frame looks like a copy."""
         self._log_info(
@@ -215,16 +247,21 @@ class StreamReceiver:
         if request is not None and self._send_request is not None:
             self._send_request(request)
 
-    def _ensure_decoder(self, codec: str) -> bool:
+    def _ensure_decoder(self, codec: str, now_ns: int) -> bool:
         if self._decoder is not None and self._decoder.codec == codec:
             return True
         if self._decoder is not None:
             self._log_info(f"codec changed to {codec}; rebuilding the decoder")
             self._stop_decoder()
             self._fail_pending(lambda _index, _pending: True)
+        elif self._decoder_lost_ns is not None and not elapsed(
+            now_ns, self._decoder_lost_ns, DECODER_RETRY_NS
+        ):
+            return False
         # A new decoder counts its bus messages from zero.
         self._decoder_message_count = 0
         self._decoder = self._make_decoder(codec)
+        self._decoder_lost_ns = now_ns if self._decoder is None else None
         return self._decoder is not None
 
     def _complete_until(self, picture: Any) -> None:
@@ -251,6 +288,7 @@ class StreamReceiver:
             decode_ok,
             t_decoded_ns,
             pending.recovery_frame_cnt,
+            pending.after_break,
         )
         self._unwritten.append((record.to_json(), pending.shards))
         if pending.shards is None and len(self._unwritten) == 1:
