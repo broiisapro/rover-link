@@ -98,3 +98,32 @@ def test_rssi_monotonic_in_distance_mean():
     # P0 = -40 dBm at d0 = 1 m and n = 2.7 -> -67 dBm at 10 m, -94 at 100 m.
     assert means[1] == pytest.approx(-67.0, abs=0.5)
     assert means[2] == pytest.approx(-94.0, abs=0.5)
+
+
+@pytest.mark.parametrize("set_back_s", [2, 3600])
+def test_a_clock_set_back_leaves_no_old_samples(set_back_s):
+    window = LinkWindow(window_s=5.0, echo_timeout_s=0.5)
+
+    def second(seq: int, t_s: int, rtt_ms: float) -> None:
+        window.add_probe_sent(seq, t_s * 10**9)
+        window.add_echo(seq, t_s * 10**9 + 1_000_000, rtt_ms)
+        window.add_rx_bytes(125_000, t_s * 10**9)
+
+    for seq in range(1, 11):
+        second(seq, 10_000 + seq, 900.0)
+        window.stats((10_000 + seq) * 10**9 + 600_000_000)  # the node asks all the time
+    start_s = 10_010 - set_back_s
+    for seq in range(11, 31):
+        second(seq, start_s + seq - 10, 10.0)
+        stats = window.stats((start_s + seq - 10) * 10**9 + 600_000_000)
+        assert stats.rx_kbps <= 1000.0  # five seconds of 1000 kbit/s, never more
+    assert (stats.rtt_p50_ms, stats.rtt_p95_ms, stats.probe_loss_pct) == (10.0, 10.0, 0.0)
+
+
+def test_an_answer_that_overtook_a_clock_change_has_no_round_trip_time():
+    window = LinkWindow(window_s=5.0, echo_timeout_s=0.0)
+    window.add_probe_sent(1, 1_000_000_000)
+    assert window.add_echo(1, 1_000_000_000, -3_600_000.0) is True
+    stats = window.stats(1_100_000_000)
+    assert math.isnan(stats.rtt_p50_ms)
+    assert stats.probe_loss_pct == 0.0  # it did arrive

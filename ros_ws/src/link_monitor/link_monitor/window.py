@@ -48,6 +48,7 @@ class LinkWindow:
         self._sent: dict[int, int] = {}
         self._echoed: dict[int, int] = {}
         self._rx: deque[tuple[int, int]] = deque()
+        self._asked_ns = 0  # the time of the last question
 
     def add_probe_sent(self, seq: int, t_ns: int) -> None:
         """Record that this side sent a probe with the given sequence number."""
@@ -64,7 +65,8 @@ class LinkWindow:
         if key in self._echoed:
             return False
         self._echoed[key] = int(t_ns)
-        self._rtts.append((int(t_ns), float(rtt_ms)))
+        if not rtt_ms < 0:  # the clock was set back while the probe was away
+            self._rtts.append((int(t_ns), float(rtt_ms)))
         return True
 
     def add_rx_bytes(self, nbytes: int, t_ns: int) -> None:
@@ -74,6 +76,17 @@ class LinkWindow:
 
     def _cutoff_ns(self, now_ns: int) -> int:
         return int(now_ns) - int(round(self.window_s * 1e9))
+
+    def _start_again_if_set_back(self, now_ns: int) -> None:
+        """Empty the window when the clock was set back.
+
+        The old samples would stay until the clock is past them again, and be
+        counted together with the new ones until then.
+        """
+        if now_ns < self._asked_ns:
+            for samples in (self._rtts, self._rx, self._sent, self._echoed):
+                samples.clear()
+        self._asked_ns = now_ns
 
     def _prune(self, cutoff_ns: int) -> None:
         while self._rtts and self._rtts[0][0] < cutoff_ns:
@@ -101,6 +114,7 @@ class LinkWindow:
         now = int(now_ns)
         deadline = now - int(round(self.echo_timeout_s * 1e9))
         cutoff = self._cutoff_ns(now)
+        self._start_again_if_set_back(now)
         self._prune(cutoff)
         sent = [seq for seq, t_ns in self._sent.items() if cutoff <= t_ns <= deadline]
         if not sent:
@@ -112,6 +126,7 @@ class LinkWindow:
         """Snapshot the window at ``now_ns``."""
         now = int(now_ns)
         cutoff = self._cutoff_ns(now)
+        self._start_again_if_set_back(now)
         self._prune(cutoff)
 
         rtts = np.fromiter((rtt for _, rtt in self._rtts), dtype=float)

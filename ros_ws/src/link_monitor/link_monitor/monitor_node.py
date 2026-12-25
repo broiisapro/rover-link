@@ -23,6 +23,7 @@ from functools import partial
 import rclpy
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.clock import Clock, ClockType
 from rclpy.exceptions import ParameterException
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
@@ -177,11 +178,17 @@ class MonitorNode(Node):
                 callback_group=fast_group,
             )
 
-        self.create_timer(PROBE_PERIOD_S, self._send_probe, callback_group=fast_group)
-        self.create_timer(QUALITY_PERIOD_S, self._publish_quality, callback_group=fast_group)
+        # A timer on the wall clock stands still for as long as that was set back.
+        timer = partial(
+            self.create_timer,
+            callback_group=fast_group,
+            clock=Clock(clock_type=ClockType.STEADY_TIME),
+        )
+        timer(PROBE_PERIOD_S, self._send_probe)
+        timer(QUALITY_PERIOD_S, self._publish_quality)
         if self.radios:
-            self.create_timer(PROBE_PERIOD_S, self._probe_radios, callback_group=fast_group)
-            self.create_timer(HEALTH_PERIOD_S, self._publish_health, callback_group=fast_group)
+            timer(PROBE_PERIOD_S, self._probe_radios)
+            timer(HEALTH_PERIOD_S, self._publish_health)
         self.get_logger().info(
             f"monitor for {side} probing {self.peer}, RSSI {self.core.rssi.source}"
         )
