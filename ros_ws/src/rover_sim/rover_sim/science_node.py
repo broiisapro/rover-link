@@ -13,9 +13,11 @@ appended to ``science_tx.jsonl`` with its serialized size.
 from __future__ import annotations
 
 import os
+import time
 
 import rclpy
 from rcl_interfaces.msg import SetParametersResult
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
 from rclpy.serialization import serialize_message
 from rover_link_common import events
@@ -60,14 +62,16 @@ def main() -> None:
         state = {"seq": 0, "earliest_next_ns": 0}
 
         def publish_sample() -> None:
-            now_ns = events.now_ns()
-            if now_ns < state["earliest_next_ns"]:
+            # Paced by a clock that is never set, unlike the stamps.
+            steady_ns = time.monotonic_ns()
+            if steady_ns < state["earliest_next_ns"]:
                 return
             sample = source.next_sample(state["seq"])
             if sample is None:
-                state["earliest_next_ns"] = now_ns + RETRY_PERIOD_NS
+                state["earliest_next_ns"] = steady_ns + RETRY_PERIOD_NS
                 return
             payload, checksum = sample
+            now_ns = events.now_ns()
             message = ScienceSample(
                 seq=state["seq"], t_sent_ns=now_ns, crc32=checksum, payload=payload
             )
@@ -80,7 +84,7 @@ def main() -> None:
                 }
             )
             state["seq"] += 1
-            state["earliest_next_ns"] = now_ns + NOMINAL_PERIOD_NS
+            state["earliest_next_ns"] = steady_ns + NOMINAL_PERIOD_NS
 
         def on_set_parameters(params: list) -> SetParametersResult:
             for parameter in params:
@@ -96,7 +100,9 @@ def main() -> None:
             return SetParametersResult(successful=True)
 
         node.add_on_set_parameters_callback(on_set_parameters)
-        node.create_timer(RETRY_PERIOD_NS / 1e9, publish_sample)
+        # A timer on the wall clock stands still for as long as that was set back.
+        steady = Clock(clock_type=ClockType.STEADY_TIME)
+        node.create_timer(RETRY_PERIOD_NS / 1e9, publish_sample, clock=steady)
         node.get_logger().info(
             f"science: seed={seed}, budget={'enabled' if budget.enabled else 'disabled'}"
         )

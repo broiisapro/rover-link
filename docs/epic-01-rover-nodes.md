@@ -12,7 +12,7 @@ streams these nodes produce are the input to the harness analysis.
 
 | Node (side) | Behaviour | Streams |
 |---|---|---|
-| `rover_teleop/driver_node` (base) | `TeleopCommand` at 20 Hz on `/rl/teleop/cmd` from `configs/teleop_profile.yaml`, expanded with seeded jitter; one wall-clock timer publishes and logs | `teleop_tx.jsonl` |
+| `rover_teleop/driver_node` (base) | `TeleopCommand` at 20 Hz on `/rl/teleop/cmd` from `configs/teleop_profile.yaml`, expanded with seeded jitter; one timer publishes and logs | `teleop_tx.jsonl` |
 | `rover_teleop/heartbeat_node` (base) | `Heartbeat` at 10 Hz on `/rl/estop/heartbeat`; one `EStop` on `/rl/estop/cmd` (reliable, transient-local, depth 1) whenever `estop_engaged` changes, plus the initial state at startup | — |
 | `rover_teleop/teleop_receiver_node` (rover) | records every command with the wall-clock receive stamp and `stale = age > 300 ms` | `teleop_rx.jsonl` |
 | `rover_teleop/base_logger_node` (base) | records rover state and science samples, verifying the sample CRC-32 | `telemetry_rx.jsonl`, `science_rx.jsonl` |
@@ -133,11 +133,17 @@ outage stays behind the plan by the distance it missed.
     command before it in place.
   - One simulation step covers at most 0.5 s, and the timers don't depend on the
     wall clock, so a pause isn't driven in one jump.
+  - The timers of `heartbeat_node`, `driver_node` and `science_node` don't depend
+    on it either. Before, a clock set back by a minute meant a minute without
+    heartbeats and commands. Heartbeats can also still engage the stop after
+    that: a last clear that is stamped in the future no longer hides them.
   - An operator stop during a return with Nav2 ends the return. Lifting the stop
     doesn't start it again; that takes a new mode.
 - **Three limits remain.**
-  - If the base's clock is set back, heartbeats count as older than the last
-    clear, and only the reliable command engages the stop.
+  - If only the base's clock is set back, its commands count as too old and the
+    rover stands still, and heartbeats count as older than the last clear, so
+    only the reliable command engages the stop. A stop from before any clock was
+    set back can't be lifted until the base's clock has caught up.
   - A restarted `sim_node` begins at (0, 0) again, wherever the rover was.
   - It also obeys the operator until it hears a mode, which a mode manager
     repeats once a second without a guarantee that it arrives. If none arrives

@@ -24,6 +24,7 @@ from collections.abc import Callable
 
 import rclpy
 from rcl_interfaces.msg import ParameterDescriptor, SetParametersResult
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
 from rover_link_common import events
 from rover_link_common.classes import TopicClass
@@ -163,7 +164,9 @@ def main() -> None:
             repeat_timer.cancel()
             sender.repeat()
 
-        repeat_timer = node.create_timer(BURST_GAP_S, repeat)
+        # A timer on the wall clock stands still for as long as that was set back.
+        steady = Clock(clock_type=ClockType.STEADY_TIME)
+        repeat_timer = node.create_timer(BURST_GAP_S, repeat, clock=steady)
         repeat_timer.cancel()
 
         def beat() -> None:
@@ -171,8 +174,8 @@ def main() -> None:
             if fixed["heartbeat_burst"]:
                 repeat_timer.reset()
 
-        node.create_timer(period, beat)
-        node.create_timer(1.0 / REPUBLISH_HZ, publish_estop)
+        node.create_timer(period, beat, clock=steady)
+        node.create_timer(1.0 / REPUBLISH_HZ, publish_estop, clock=steady)
         publish_estop()
         node.get_logger().info(
             f"heartbeat and e-stop command ready: {fixed['heartbeat_hz']:g} Hz, "
