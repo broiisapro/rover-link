@@ -87,6 +87,23 @@ def percentile(x: np.ndarray, q: float) -> float:
     return float(np.percentile(x, q, method="linear"))
 
 
+def displayable_ns(video_rx: list[dict]) -> list[int]:
+    """When each displayable frame arrived for the first time, in order; copies left out.
+
+    An encoder that starts again counts from 1 again, so an old number is a copy
+    only when it comes within ``COPY_MAX_NS`` of the last frame with that number.
+    """
+    last_recv_ns: dict[int, int] = {}
+    arrived_ns: list[int] = []
+    for record in sorted(video_rx, key=lambda record: record["t_recv_ns"]):
+        seq, t_ns = record["frame_seq"], record["t_recv_ns"]
+        copy = seq in last_recv_ns and t_ns - last_recv_ns[seq] <= COPY_MAX_NS
+        last_recv_ns[seq] = t_ns
+        if record["displayable"] and not copy:
+            arrived_ns.append(t_ns)
+    return arrived_ns
+
+
 def stall_stats(
     video_rx: list[dict], t_lo_ns: int, t_hi_ns: int, fps: float = 15.0, k: float = 3.0
 ) -> StallStats:
@@ -101,10 +118,8 @@ def stall_stats(
     frames in the window divided by the measured duration.
 
     Frames are windowed by ``t_recv_ns`` and deduplicated by ``frame_seq``
-    (first receipt) because displayability is known only on the receive side. An
-    encoder that starts again counts from 1 again, so an old number is a copy only
-    when it comes within ``COPY_MAX_NS`` of the last frame with that number.
-    Receive time, not decode time, is the frame's stamp here: ``t_decoded_ns``
+    (first receipt, see ``displayable_ns``) because displayability is known only on
+    the receive side. Receive time, not decode time, is the frame's stamp here: ``t_decoded_ns``
     is nullable in the schema and decoder queueing only delays it further, so
     arrival is the one wall-clock stamp of the display pipeline that always
     exists. When the receiver logged nothing at all, not even outside the window,
@@ -115,14 +130,7 @@ def stall_stats(
     if duration_ns <= 0 or not video_rx:
         return StallStats(float("nan"), float("nan"), 0.0)
 
-    last_recv_ns: dict[int, int] = {}
-    displayable_recv_ns: list[int] = []
-    for record in sorted(frames, key=lambda record: record["t_recv_ns"]):
-        seq, t_ns = record["frame_seq"], record["t_recv_ns"]
-        copy = seq in last_recv_ns and t_ns - last_recv_ns[seq] <= COPY_MAX_NS
-        last_recv_ns[seq] = t_ns
-        if record["displayable"] and not copy:
-            displayable_recv_ns.append(t_ns)
+    displayable_recv_ns = displayable_ns(frames)
     frame_interval_ns = 1_000_000_000 / fps
     edges = [t_lo_ns, *displayable_recv_ns, t_hi_ns]
     stall_gaps = [

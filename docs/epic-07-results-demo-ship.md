@@ -34,7 +34,7 @@ uv run python -m rover_link_harness.publish publish results/full results/publish
 uv run python -m rover_link_harness.publish readme results/published README.md
 ```
 
-`publish` refuses a set with a contended cell, a cell whose impairment was not read back as asked, a cell without a complete recording, a missing cell, cells from more than one commit, fewer than 3 repetitions, or run counts that disagree with its own `meta.json`. `readme` rewrites only the text between the two result markers; with `--check` it writes nothing and fails when the block is out of date.
+`publish` refuses a set with a contended cell, a cell whose impairment was not read back as asked, a cell without a complete recording, a missing cell, a cell whose link settings or times are not those of the sweep file, cells from more than one commit, image, backend or seed or from an unknown one, fewer than 3 repetitions, or run counts that disagree with its own `meta.json`. It also refuses a bypass check that did not pass, ran on a busy machine, or belongs to another commit or image; a column that says nothing counts as a no. A set that was analyzed before 24 December 2026 has to be analyzed again, because its `meta.json` lacks what these checks read. `readme` rewrites only the text between the two result markers; with `--check` it writes nothing and fails when the block is out of date.
 
 **3. Show.** The Pages workflow is started by hand. It builds the page from the committed set. Its input `rrd_url` is the address of the demo recording, which the workflow copies next to the page as `demo.rrd`. Without that input the page is deployed, but the viewer on it stays empty.
 
