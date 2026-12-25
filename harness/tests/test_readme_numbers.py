@@ -40,6 +40,15 @@ BYPASS = {
     "t_blackout_start_ns": 1_700_000_100_000_000_000,
     "t_blackout_end_ns": 1_700_000_105_000_000_000,
     "passed": True,
+    "git_sha": "1" * 40,
+    "image_id": "sha256:1",
+    "load_avg_max": 2.5,
+}
+ORIGIN = {
+    "git_shas": ["1" * 40],
+    "image_ids": ["sha256:1"],
+    "backends": ["netem"],
+    "seeds": [42],
 }
 
 
@@ -90,7 +99,7 @@ def variant_matrix(tmp_path: Path) -> Path:
 
 
 @pytest.fixture()
-def full_sweep(fixture_sweep: Path, tmp_path: Path) -> Path:
+def full_sweep(fixture_sweep: Path, variant_matrix: Path, tmp_path: Path) -> Path:
     """An analyzed full-matrix set, three repetitions, plus a variant of the tuned profile."""
     matrix = load_matrix(FULL_MATRIX)
     template = pd.read_csv(fixture_sweep / "summary.csv").iloc[0].to_dict()
@@ -118,6 +127,7 @@ def full_sweep(fixture_sweep: Path, tmp_path: Path) -> Path:
     source.mkdir()
     pd.DataFrame(rows, columns=list(SUMMARY_COLUMNS)).to_csv(source / "summary.csv", index=False)
     meta = {"run_count": len(rows), "condition_count": len(matrix.conditions), "reps": 3}
+    meta |= ORIGIN | {"settings": publish.matrix_settings(load_matrix(variant_matrix))}
     (source / "meta.json").write_text(json.dumps(meta))
     (source / publish.BYPASS_FILE).write_text(json.dumps(BYPASS))
     plots.write_plots(rows, source)

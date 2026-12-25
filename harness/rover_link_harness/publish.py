@@ -10,12 +10,14 @@ Two module entry points, run with ``python -m rover_link_harness.publish``
 ``publish`` copies ``summary.csv``, ``report.md``, ``meta.json``, the three
 plots and (when the sweep ran the bypass check) ``bypass.json`` into the
 published directory. Before copying it refuses a set that could not back the
-resume line: any row marked ``contended``, any whose impairment was not read
-back as asked or whose recording is incomplete, a set from more than one commit
-or backend, a sweep that does not cover the
-whole matrix in ``configs/sweeps/full.yaml`` (same conditions, profiles and
-repetitions for every cell), fewer than ``MIN_REPS`` repetitions per cell, or
-run counts in ``meta.json`` that are missing or disagree with ``summary.csv``.
+resume line: any row not marked as free of contention, any whose impairment was
+not read back as asked or whose recording is incomplete, a set from more than one
+or an unknown commit, image, backend or seed, a sweep that does not cover the
+whole matrix in ``configs/sweeps/full.yaml`` (same conditions, link settings,
+times, profiles and repetitions for every cell), fewer than ``MIN_REPS``
+repetitions per cell, or run counts in ``meta.json`` that are missing or disagree
+with ``summary.csv``. A bypass check has to have passed on an idle machine, on the
+commit and image of the sweep.
 Variants listed in the matrix (``tuned:<name>``) follow the same rules, but the
 resume line and both tables show only the profiles themselves.
 ``--allow-partial`` publishes anyway; it exists for tests and for a clearly
@@ -49,6 +51,7 @@ import yaml
 
 from rover_link_harness import plots
 from rover_link_harness.compose import find_repo_root
+from rover_link_harness.metrics import CONTENDED_LOAD_AVG, cell_settings
 from rover_link_harness.report import (
     COUNT_KEYS,
     REPORT_FILE,
@@ -69,6 +72,8 @@ PLOT_FILES: tuple[str, ...] = (plots.TELEOP_PLOT, plots.VIDEO_PLOT, plots.TELEME
 BEGIN_MARKER = "<!-- results:begin -->"
 END_MARKER = "<!-- results:end -->"
 MIN_REPS = 3
+# What a sweep writes when it could not find out its commit or image.
+UNKNOWN = "unknown"
 DEFAULT_MATRIX = Path("configs") / "sweeps" / "full.yaml"
 DEFAULT_GATES = Path("configs") / "gates" / "phase1.yaml"
 PROFILES: tuple[str, ...] = ("baseline", "tuned")
@@ -99,12 +104,92 @@ class ReadmeResult:
     changed: bool
 
 
-def _is_true(value: Any) -> bool:
-    return str(value).strip().lower() in ("true", "1")
+def _says(value: Any, wanted: bool) -> bool:
+    """Whether a flag has this value. An empty or unknown one has neither."""
+    return str(value).strip().lower() in (("true", "1") if wanted else ("false", "0"))
 
 
 def _label(row: dict) -> str:
     return f"{row.get('condition_id')}/{row.get('profile')}#{row.get('rep')}"
+
+
+def matrix_settings(matrix: Matrix) -> list[dict[str, Any]]:
+    """How the matrix wants each condition and profile measured."""
+    return [
+        cell_settings(cell, matrix.warmup_s, matrix.duration_s) for cell in expand_cells(matrix)
+    ]
+
+
+def check_origin(meta: dict[str, Any]) -> list[str]:
+    """All cells have to come from one commit, image, backend and seed, and a known one."""
+    problems = []
+    for key, what, how in (
+        ("git_shas", "commit", "from"),
+        ("image_ids", "image", "with"),
+        ("backends", "backend", "with"),
+        ("seeds", "seed", "with"),
+    ):
+        values = [str(value) for value in meta.get(key) or []]
+        if not values or UNKNOWN in values:
+            problems.append(f"meta.json does not say which {what} the cells were measured with")
+        elif len(values) > 1:
+            problems.append(f"measured {how} {len(values)} {what}s: {', '.join(values)}")
+    return problems
+
+
+def check_settings(meta: dict[str, Any], planned: list[dict[str, Any]]) -> list[str]:
+    """Every planned cell has to have been measured as planned.
+
+    ``planned`` may name only some of the settings; those are compared.
+    """
+    found: dict[tuple[str, str], list[dict]] = {}
+    for measured in meta.get("settings") or []:
+        found.setdefault((measured["condition_id"], measured["profile"]), []).append(measured)
+
+    unknown, changed = [], []
+    for plan in planned:
+        cell = f"{plan['condition_id']}/{plan['profile']}"
+        same = found.get((plan["condition_id"], plan["profile"]))
+        if not same:
+            unknown.append(cell)
+            continue
+        differ = [key for key in plan if any(each.get(key) != plan[key] for each in same)]
+        if differ:
+            changed.append(f"{cell} ({', '.join(differ)})")
+
+    def some(cells: list[str]) -> str:
+        return ", ".join(sorted(cells)[:5]) + (" ..." if len(cells) > 5 else "")
+
+    problems = []
+    if unknown:
+        problems.append(
+            f"meta.json does not have the settings of {len(unknown)} cells, "
+            f"analyze again: {some(unknown)}"
+        )
+    if changed:
+        problems.append(
+            f"{len(changed)} cells were not measured as the matrix says: {some(changed)}"
+        )
+    return problems
+
+
+def check_bypass(bypass: dict[str, Any], meta: dict[str, Any]) -> list[str]:
+    """The blackout check has to have passed, on an idle machine and on the same version."""
+    problems = []
+    if bypass.get("passed") is not True:
+        problems.append("did not pass")
+    load = bypass.get("load_avg_max")
+    if not _finite(load):
+        problems.append("does not say how busy the machine was")
+    elif float(load) > CONTENDED_LOAD_AVG:
+        problems.append(f"ran on a busy machine (load {float(load):.1f})")
+    for key, others, what in (
+        ("git_sha", "git_shas", "commit"),
+        ("image_id", "image_ids", "image"),
+    ):
+        if bypass.get(key) not in (meta.get(others) or []):
+            problems.append(f"is from another {what} than the cells")
+    return [f"{BYPASS_FILE} {problem}" for problem in problems]
 
 
 def check_publication(
@@ -119,23 +204,17 @@ def check_publication(
         return []
 
     problems: list[str] = []
-    for column, spoiled, what in (
-        ("contended", True, "contended cells (load average over 8 while they ran)"),
-        ("readback_ok", False, "cells whose link was not impaired as asked"),
-        ("bag_ok", False, "cells without a complete recording"),
+    for column, wanted, what in (
+        ("contended", False, "contended cells (load average over 8, or not known, while they ran)"),
+        ("readback_ok", True, "cells whose link was not impaired as asked"),
+        ("bag_ok", True, "cells without a complete recording"),
     ):
-        cells = [_label(row) for row in rows if _is_true(row.get(column)) is spoiled]
+        cells = [_label(row) for row in rows if not _says(row.get(column), wanted)]
         if cells:
             problems.append(
                 f"{len(cells)} {what}: " + ", ".join(cells[:5]) + (" ..." if len(cells) > 5 else "")
             )
-    for key, mixed in (
-        ("git_shas", "measured from {} commits"),
-        ("backends", "measured with {} backends"),
-    ):
-        values = meta.get(key) or []
-        if len(values) > 1:
-            problems.append(f"{mixed.format(len(values))}: {', '.join(values)}")
+    problems += check_origin(meta)
 
     expected = {(cell.condition_id, cell.profile_label()) for cell in expand_cells(matrix)}
     counts = Counter((str(row.get("condition_id")), str(row.get("profile"))) for row in rows)
@@ -153,6 +232,13 @@ def check_publication(
             + ", ".join(f"{condition}/{profile}" for condition, profile in extra[:5])
             + (" ..." if len(extra) > 5 else "")
         )
+
+    present = [
+        plan
+        for plan in matrix_settings(matrix)
+        if (plan["condition_id"], plan["profile"]) not in missing
+    ]
+    problems += check_settings(meta, present)
 
     problems += [f"meta.json has no {key}" for key in COUNT_KEYS if meta.get(key) is None]
     if meta.get("run_count") is not None and int(meta["run_count"]) != len(rows):
@@ -208,6 +294,9 @@ def publish(
     rows = read_summary(source)
     meta = read_meta(source) or {}
     problems = check_publication(rows, meta, matrix, allow_partial=allow_partial)
+    bypass = read_bypass(source)
+    if bypass is not None and not allow_partial:
+        problems += check_bypass(bypass, meta)
     if problems:
         raise PublishError(
             "refusing to publish: "
@@ -224,7 +313,7 @@ def publish(
     for name in PLOT_FILES:
         shutil.copyfile(source / PLOTS_DIR / name, out / PLOTS_DIR / name)
         copied.append(f"{PLOTS_DIR}/{name}")
-    if (source / BYPASS_FILE).is_file():
+    if bypass is not None:
         shutil.copyfile(source / BYPASS_FILE, out / BYPASS_FILE)
         copied.append(BYPASS_FILE)
     elif (out / BYPASS_FILE).exists():

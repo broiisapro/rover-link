@@ -256,6 +256,18 @@ def test_nothing_displayable_is_one_long_stall() -> None:
         assert (stats.per_min, stats.displayable_fps) == (2.0, 0.0)
 
 
+def test_displayable_ns_is_the_first_arrival_of_each_frame_in_order() -> None:
+    def frame(seq: int, t_ms: int, displayable: bool = True) -> dict:
+        return {"frame_seq": seq, "t_recv_ns": t_ms * 1_000_000, "displayable": displayable}
+
+    first, copy, bad, late = frame(1, 100), frame(1, 200), frame(2, 300, False), frame(3, 50)
+    restarted = frame(1, 5_000)  # the same number long after: another frame
+
+    arrived = metrics.displayable_ns([restarted, first, copy, bad, late])
+
+    assert arrived == [50_000_000, 100_000_000, 5_000_000_000]
+
+
 def test_stall_stats_nan_when_the_receiver_logged_nothing() -> None:
     """Then nobody knows whether there was a picture: the receiver may not have run."""
     stats = metrics.stall_stats([], 0, 1_000_000_000)
