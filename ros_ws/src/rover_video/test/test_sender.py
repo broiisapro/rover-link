@@ -9,7 +9,7 @@ from recorded import load_intra_refresh
 from rover_video.displayable import DisplayableTracker
 from rover_video.duplicate import FrameDuplicator
 from rover_video.nal import is_keyframe, recovery_frame_cnt
-from rover_video.sender import THUMBNAIL_MAX_KBPS, ByteRateLimit, VideoSender
+from rover_video.sender import THUMBNAIL_MAX_KBPS, ByteRateLimit, PipelineRestarter, VideoSender
 
 S_NS = 1_000_000_000
 FRAME_NS = S_NS // 15
@@ -212,3 +212,31 @@ def test_an_idr_resumes_an_intra_refresh_stream_without_a_gap() -> None:
     rig.sender.set_mode("thumbnail")
     rig.sender.set_mode("full")
     assert rig.tick(S_NS, full=[units[5], units[0], units[1]]) == [("full", 3), ("full", 4)]
+
+
+class BreakingPipeline:
+    def __init__(self) -> None:
+        self.last_error: str | None = None
+        self.calls: list[str] = []
+
+    def stop(self) -> None:
+        self.calls.append("stop")
+
+    def start(self) -> None:
+        self.calls.append("start")
+        self.last_error = None
+
+
+def test_a_failed_encoder_is_started_again_at_most_once_a_second() -> None:
+    pipeline = BreakingPipeline()
+    warnings: list[str] = []
+    restarter = PipelineRestarter(pipeline, warnings.append)
+    second = 1_000_000_000
+    restarter.poll(0)
+    assert pipeline.calls == []
+
+    for now_ns in range(0, 3 * second, second // 10):
+        pipeline.last_error = "broken"
+        restarter.poll(now_ns)
+    assert pipeline.calls == ["stop", "start"] * 3
+    assert len(warnings) == 3

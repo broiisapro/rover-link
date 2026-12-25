@@ -115,6 +115,11 @@ class VideoDecoder:
         return self._pipeline is not None
 
     @property
+    def failed(self) -> bool:
+        """True after an error on the bus, which stops the pipeline for good."""
+        return self.last_error is not None
+
+    @property
     def message_count(self) -> int:
         """How many bus warnings or errors the pipeline has reported."""
         return self._message_count

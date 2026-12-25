@@ -29,13 +29,18 @@ FIRST_FRAME_NS = 3 * 1_000_000_000 // 15
 # alone decide when the rover's clock was set back.
 RESTART_GAP_NS = 500_000_000
 RESTART_FRAMES = 30
+# A frame sent this long after the one before it is not trusted to build on it,
+# even with the next number: an encoder that restarts can continue the count by
+# chance. A stream that was paused on purpose comes back with a keyframe anyway.
+BREAK_GAP_NS = 1_000_000_000
 
 
 def is_restart(last_seq: int, last_sent_ns: int, frame_seq: int, t_sent_ns: int) -> bool:
     """Whether a frame after ``last_seq`` comes from an encoder that started again.
 
     Not noticed when the first frame that arrives has a higher number than the
-    last one before the restart; that looks like a gap or the next frame.
+    last one before the restart. That looks like a gap, or like the next frame,
+    which is what :meth:`DuplicateFilter.is_after_break` is for.
     """
     back = last_seq - frame_seq
     return back > RESTART_FRAMES or (back >= 0 and t_sent_ns - last_sent_ns > RESTART_GAP_NS)
@@ -235,6 +240,14 @@ class DuplicateFilter:
             self._highest, self._highest_sent_ns, int(frame_seq), int(t_sent_ns)
         )
 
+    def is_after_break(self, frame_seq: int, t_sent_ns: int) -> bool:
+        """True when the next number comes too late to be sure it is the next frame."""
+        return (
+            self._highest is not None
+            and int(frame_seq) == self._highest + 1
+            and int(t_sent_ns) - self._highest_sent_ns > BREAK_GAP_NS
+        )
+
 
 class ReceiverCore:
     """Displayability and stall accounting over completed frames.
@@ -259,8 +272,11 @@ class ReceiverCore:
         decode_ok: bool,
         t_decoded_ns: int | None,
         recovery_frame_cnt: int | None = None,
+        after_break: bool = False,
     ) -> FrameRecord:
-        displayable = self._displayable.update(frame_seq, keyframe, decode_ok, recovery_frame_cnt)
+        displayable = self._displayable.update(
+            frame_seq, keyframe, decode_ok, recovery_frame_cnt, after_break
+        )
         self._stall.add_frame(t_recv_ns, displayable)
         return FrameRecord(
             frame_seq=int(frame_seq),

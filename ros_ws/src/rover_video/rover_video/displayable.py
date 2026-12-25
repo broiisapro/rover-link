@@ -1,4 +1,4 @@
-"""Displayability of received video frames (FR-1.11).
+"""Displayability of received video frames.
 
 A frame is displayable only if it decoded without error **and** no
 ``frame_seq`` gap has occurred since the last keyframe received. After any
@@ -17,6 +17,10 @@ the requirement is written ("until the next keyframe received"); the frames
 after it are displayable only if they decode cleanly themselves, which is why
 the receiver's ``decode_ok`` decision has to be honest about decoder errors
 and warnings.
+
+Consecutive numbers do not always mean an unbroken stream. When the encoder or
+the decoder was started again, the caller says so with ``after_break``, and the
+frame counts like the first one after a gap.
 
 A stream with intra refresh has no later keyframe to wait for. There a whole
 refresh cycle ends the suppression: one whose start was received after the gap
@@ -60,16 +64,20 @@ class DisplayableTracker:
         keyframe: bool,
         decode_ok: bool,
         recovery_frame_cnt: int | None = None,
+        after_break: bool = False,
     ) -> bool:
         """Feed one received frame and return whether it is displayable.
 
         ``recovery_frame_cnt`` is set on a frame that starts a refresh cycle.
+        ``after_break`` says that the frames before this one are no reference
+        for it, although no number is missing.
         """
         frame_seq = int(frame_seq)
         if self._last_seq is not None and frame_seq <= self._last_seq:
             return False
 
-        if self._last_seq is not None and frame_seq > self._last_seq + 1:
+        gap = self._last_seq is not None and frame_seq > self._last_seq + 1
+        if gap or after_break:
             self._gap_since_keyframe = True
             self._refresh_left = None
         if keyframe:

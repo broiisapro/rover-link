@@ -25,6 +25,7 @@ picture is a reference, so that is a number of frames.
 
 from __future__ import annotations
 
+CODECS = ("h264", "h265")
 START_CODE = b"\x00\x00\x01"
 
 H264_SLICE_TYPES = range(1, 6)
