@@ -115,9 +115,8 @@ def timeoverlay_available() -> bool:
     """Whether the timestamp overlay element exists in this GStreamer install.
 
     ``timeoverlay`` lives in the pango plugin (Ubuntu package
-    ``gstreamer1.0-x``), which the image does not install. The pipeline
-    includes it whenever it is present and degrades to no burned-in timestamp
-    otherwise; see docs/epic-02-video-pipeline.md for the recorded gap.
+    ``gstreamer1.0-x``), which the image installs. Without it, on another
+    machine, the pipeline runs with no burned-in timestamp.
     """
     return Gst.ElementFactory.find("timeoverlay") is not None
 
@@ -293,6 +292,7 @@ class EncoderPipeline:
         if self._pipeline is not None:
             raise PipelineError("pipeline is already running")
 
+        self.last_error = None
         description = build_pipeline_description(
             self.codec,
             self.bitrate_kbps,
