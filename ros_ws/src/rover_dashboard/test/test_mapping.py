@@ -184,11 +184,11 @@ def test_class_rates_use_a_one_second_window() -> None:
 
     mapper.handle("/rl/rover/state", "telemetry", _rover_state(), T0)
     mapper.handle("/rl/link/quality/rover", "link", _link_quality(), T0 + 500_000_000)
-    mapper.emit_class_rates(T0 + 999_000_000)
+    mapper.emit_rates(T0 + 999_000_000)
     assert recorder.scalar("/classes/rx_hz/telemetry") == pytest.approx(1.0)
     assert recorder.scalar("/classes/rx_hz/link") == pytest.approx(1.0)
 
-    mapper.emit_class_rates(T0 + 2 * RATE_WINDOW_NS)
+    mapper.emit_rates(T0 + 2 * RATE_WINDOW_NS)
     assert recorder.scalar("/classes/rx_hz/telemetry") == pytest.approx(0.0)
     assert recorder.scalar("/classes/rx_hz/link") == pytest.approx(0.0)
     assert recorder.scalar("/classes/rx_hz/science") == pytest.approx(0.0)
