@@ -348,6 +348,25 @@ def test_a_drive_that_starts_at_the_wrong_time_fails_the_cell(rig, capsys, relea
     assert "the drive did not start with the schedule" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(("late_ms", "ok"), [(0, True), (49, True), (51, False), (400, False)])
+def test_measuring_has_to_begin_with_step_0(rig, monkeypatch, capsys, late_ms, ok):
+    """Outages and windows are looked up by the time since then."""
+    apply = realism.TracePlayers.apply
+
+    def slow(self, cond):
+        readback = apply(self, cond)
+        rig.factory.clock.now += late_ms * 1_000_000
+        return readback
+
+    monkeypatch.setattr(realism.TracePlayers, "apply", slow)
+    assert rig() == (0 if ok else 1)
+    cell = rig.factory.out_root / "raca-car-1" / "tuned" / "rep01"
+    assert (cell / "done.marker").exists() == ok
+    assert (f"measuring began {late_ms} ms after step 0" in capsys.readouterr().err) == (not ok)
+    # The files stay, because they show what happened.
+    assert (cell / "schedule.jsonl").is_file() and (cell / "condition.json").is_file()
+
+
 def drop_last_step(side, lines):
     return [*lines[:-2], {**lines[-1], "steps_applied": len(lines) - 2}]
 
@@ -496,9 +515,14 @@ def test_order_and_count(rig, capsys):
     matrix = {"profiles": ["baseline", "tuned"], "traces": ["raca-car-1", "synthetic-outages"]}
     assert rig(matrix, reps=2) == 0
     done = [line for line in capsys.readouterr().out.splitlines() if line.startswith("DONE")]
-    assert len(done) == 8
-    assert done[0] == "DONE: raca-car-1 baseline rep01"
-    assert done[-1] == "DONE: synthetic-outages tuned rep02"
+    # The profiles take turns. With all runs of one of them first, a machine that
+    # slowly gets busier would look like a difference between them.
+    assert done == [
+        f"DONE: {trace} {profile} rep{rep:02d}"
+        for trace in ("raca-car-1", "synthetic-outages")
+        for rep in (1, 2)
+        for profile in ("baseline", "tuned")
+    ]
 
 
 def test_a_cell_is_finished_only_with_its_schedule(rig, monkeypatch, capsys):

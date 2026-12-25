@@ -15,7 +15,7 @@ The sweeps of phase 1 hold the link still: one loss, one delay and one rate for 
 
 | Source | Used | Licence | In the repository |
 |---|---|---|---|
-| Mahimahi cellular traces | six LTE traces, all recorded while driving | not confirmed | no, downloaded when needed |
+| Mahimahi cellular traces | six LTE traces from four recordings, all made while driving | not confirmed | no, downloaded when needed |
 | Raca et al., "Beyond Throughput" (4G) | six: standing still, on foot, two by car, bus, train | CC BY 4.0 | yes, 0.6 MB |
 | Synthetic | two, one of them with outages | Apache-2.0, like the project | made from a fixed seed |
 
@@ -58,19 +58,20 @@ A scenario in `configs/scenarios/mobility/` names a scripted drive, a channel an
 
 The lengths are those for seed 42.
 
-The planned position gives the signal, and the signal gives rate and loss for every 100 ms. The plan is computed with the rover's own drive and motion code, so the two can't drift apart. It was compared with a 600 m drive recorded from the running stack without impairment: at most 0.11 m off along the route and 0.22 m sideways.
+The planned position gives the signal, and the signal gives rate and loss for every 100 ms. The plan is computed with the rover's own drive and motion code, so the two can't drift apart. It was compared with a 600 m drive recorded from the running stack without impairment: at most 0.11 m off along the route and 0.22 m sideways. The recording is `harness/tests/fixtures/realism/out_and_back_600m_seed42.csv`, and `test_path_matches_the_recorded_drive` repeats the comparison with wider limits.
 
 ## Key decisions and reasoning
 
 - **Traces are rescaled and not replayed as they are.** Phone networks often carry more than the link this project is built for: nine of the twelve traces are above 4000 kbit/s for more than half of the time, and there the emulated link would hardly be limited.
 - **An outage is never scaled away.** A link that is gone is not a slow link.
 - **Unclear licence, no copy.** Nothing says under which terms Mahimahi's recordings may be passed on. A test compares every file in git with their hashes.
-- **Excerpts are left out.** Mahimahi's `*-LTE-short` files are pieces of the `*-LTE-driving` ones; using both would count one recording twice.
+- **Excerpts are left out.** Mahimahi's `*-LTE-short` files are pieces of the `*-LTE-driving` ones; using both would count one recording twice. The T-Mobile and the Verizon traces are used in both directions, though (see the limitations).
 - **Everything is seeded.** The same seed gives the same drive, and with the seed in the scenario's file the same shadowing and fading.
 
 ## Known limitations
 
 - After rescaling, the numbers say nothing about the network a trace came from.
+- The six Mahimahi traces come from four recordings. By their names and lengths, `down` and `up` of T-Mobile are the two directions of one drive (both 7.9 minutes), and so are those of Verizon (22.7 and 22.8 minutes). The files don't say so themselves. Each still counts as a trace of its own in the results, so those two drives weigh double: four of the fifteen traces and scenarios.
 - A second at zero in a Raca trace may be a lost link or a pause in the recorded download. The files don't tell the two apart, so all of them count as outages.
 - No train recording in that dataset stays on LTE. The one used has the largest share, 85 %.
 - The packet-error curves are notional. Their order and spacing follow the textbook, their values describe no radio.
