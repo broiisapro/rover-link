@@ -17,8 +17,8 @@ heartbeat_node:
 driver_node:
   ros__parameters:
     # Drive to run, by its name under `drives` in configs/teleop_profile.yaml.
-    # Empty runs the default drive, which every published result uses. Read once
-    # at startup.
+    # Empty runs the default drive, which the sweeps use unless a scenario names
+    # another. Read once at startup.
     teleop_profile: ""
     # true keeps the rover still. Changing it to false, also at runtime, starts
     # the drive from its beginning.
