@@ -24,6 +24,7 @@ from rover_link_harness.sweep import (
     load_matrix,
     run_cell,
     run_cells,
+    stop_bags,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -597,6 +598,37 @@ def test_a_full_disk_fails_the_cell_and_brings_the_stack_down(tmp_path, monkeypa
     assert run_cells(factory.context(), cells) == 1
     assert failures and not (factory.out_root / cells[0].relpath() / "done.marker").exists()
     assert downs.count("down") >= 2
+
+
+@pytest.mark.parametrize(
+    ("side", "line", "ok"),
+    [
+        ("rover", '{"event":"router_exited","t_ns":1,"code":139}', False),
+        ("base", '{"event":"router_exited","t_ns":1,"code":0}', False),
+        # A planned restart, and what the nodes saw of it, belong to the measurement.
+        ("rover", '{"event":"router_restarted","t_ns":1}', True),
+        ("base", '{"event":"session_lost","t_ns":1}', True),
+    ],
+)
+def test_a_cell_whose_router_died_fails(tmp_path, monkeypatch, side, line, ok):
+    factory = ContextFactory(tmp_path)
+    cell = expand_cells(load_matrix(QUICK), reps=1)[0]
+
+    def stop_after_the_event(*args, **kwargs):
+        (run_dir,) = (factory.repo / "runs" / "test-run").iterdir()
+        (run_dir / side).mkdir(exist_ok=True)
+        (run_dir / side / "zenoh_events.jsonl").write_text(line + "\n")
+        return stop_bags(*args, **kwargs)
+
+    monkeypatch.setattr("rover_link_harness.sweep.stop_bags", stop_after_the_event)
+
+    done, reason = run_cell(factory.context(), cell)
+
+    assert done is ok
+    assert (factory.out_root / cell.relpath() / "done.marker").exists() is ok
+    if not ok:
+        code = json.loads(line)["code"]
+        assert reason == f"the router on {side} ended by itself with code {code}"
 
 
 def test_stop_bags_kills_after_timeout(tmp_path):

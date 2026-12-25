@@ -46,7 +46,8 @@ A condition with ``networks`` needs the profile ``tuned-dual`` and the other way
 round; one file is either about one link or about two radios. ``params`` and the
 summary columns then describe ``radio900``, which carries teleop. When each event
 really happened is in ``network_events.jsonl``; one that comes more than a second
-late fails the cell.
+late fails the cell. So does a router that ends without being asked to
+(``router_exited`` in ``zenoh_events.jsonl``).
 
 Runs write under ``runs/<run_id>/cell<NNN>/``. The containers see all of ``runs/``,
 so nothing there says what the link does: ``condition.json`` and
@@ -90,7 +91,7 @@ from rover_link_harness.failover import EVENTS_FILE, INTERFACE_BYTES, sampler_co
 from rover_link_harness.impair.base import ImpairBackend, ImpairError
 from rover_link_harness.impair.dual import RADIOS, DualNetemBackend
 from rover_link_harness.impair.netem import NetemBackend
-from rover_link_harness.metrics import is_contended, profile_label
+from rover_link_harness.metrics import is_contended, profile_label, router_exit
 from rover_link_harness.render_zenoh import TOPICS_PATH
 from rover_link_harness.schemas import (
     ConditionJson,
@@ -858,6 +859,9 @@ def _run_cell(ctx: CellContext, cell: CellSpec, private_dir: Path) -> tuple[bool
                     raise ComposeError(f"the byte counters on {side} recorded nothing")
         backend.clear()
         applied = False
+        exited = router_exit(run_dir_host)
+        if exited is not None:
+            raise ComposeError(exited)
         finished = True
     except Exception as exc:  # keep the sweep alive on any cell-level error
         message = str(exc).strip()
