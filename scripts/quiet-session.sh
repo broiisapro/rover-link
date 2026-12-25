@@ -298,7 +298,7 @@ notes_on() { # notes_on <block>: everything about its last attempt that needs a 
   sed -n 's/^ERROR: cell /  - cell /p' "$OUT/logs/$1.$attempt.log" 2>/dev/null
   case "$contended" in
     - | 0) ;;
-    *) printf -- '- %s: contended cells: %s (load above 8 while they ran), their numbers do not count\n' "$1" "$contended" ;;
+    *) printf -- '- %s: contended cells: %s (load above 8 or not known while they ran), their numbers do not count\n' "$1" "$contended" ;;
   esac
   # One attempt may have measured only some of the cells.
   cat "$OUT/logs/$1".*.log 2>/dev/null | sed -n "s/^NOT QUIET: /- $1: started on a busy machine: /p"

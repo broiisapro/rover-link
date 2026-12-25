@@ -11,12 +11,13 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 from rover_link_harness import analysis, publish
 from rover_link_harness.report import render_resume_line
-from rover_link_harness.sweep import Variant, load_matrix
+from rover_link_harness.sweep import HostStatsCollector, RealClock, Variant, load_matrix
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 GENERATOR = FIXTURES / "quick_sweep" / "make_quick_sweep.py"
@@ -101,6 +102,27 @@ def test_check_publication_refuses_contended_rows() -> None:
 
     assert len(problems) == 1
     assert "2 contended cells" in problems[0]
+
+
+def test_a_cell_whose_load_could_not_be_read_is_not_published(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("rover_link_harness.sweep.read_load", lambda compose: None)
+    compose = SimpleNamespace(
+        compose_output=lambda *args: subprocess.CompletedProcess(args, returncode=1)
+    )
+    collector = HostStatsCollector(compose=compose, clock=RealClock())
+    collector.sample_once()
+    tree = build_tree(tmp_path / "sweep")
+    cell = tree / "c00_clean_d50" / "baseline" / "rep01"
+    (cell / "host_stats.json").write_text(json.dumps(collector.finish(0, 1)))
+
+    meta = analysis.analyze(tree)
+    rows = pd.read_csv(tree / "summary.csv").to_dict("records")
+    problems = publish.check_publication(rows, meta, load_matrix(QUICK_MATRIX))
+
+    assert [line for line in problems if "contended cells" in line] == [
+        "1 contended cells (load average over 8, or not known, while they ran): "
+        "c00_clean_d50/baseline#1"
+    ]
 
 
 @pytest.mark.parametrize(

@@ -168,7 +168,8 @@ messages still in flight at teardown are never counted as lost.
 - **netem caveats.** netem's randomness cannot be seeded, so the full sweep
   repeats every cell three times and reports medians; the plots draw the min–max
   range over repetitions. A cell is marked `contended` when the host load
-  average exceeds 8 while it runs, and a published set refuses contended rows.
+  average exceeds 8 while it runs or could not be read, and a published set
+  refuses contended rows.
   The Docker VM's kernel must have `sch_netem`, which Docker Desktop's does;
   `rover-link probe` checks it, and there is no fallback without it.
 
