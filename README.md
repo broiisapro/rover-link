@@ -25,8 +25,10 @@ about how much Rover Link helps.
 
 ## Run it in 5 commands
 
-Docker Desktop with at least 8 GB and 6 CPUs for the VM, `uv` (Homebrew) and
-about 10 GB of free disk. No API keys, no paid services, no hardware.
+An ARM machine such as a Mac with Apple silicon (the image is built for
+`linux/arm64` only), Docker Desktop with at least 8 GB and 6 CPUs for the VM,
+`uv` (Homebrew) and about 10 GB of free disk. No API keys, no paid services, no
+rover hardware.
 
 ```bash
 # 1. clone and enter the repository
@@ -59,6 +61,7 @@ base container while the recording is written at the same time.
 ```bash
 uv run rover-link probe              # is kernel netem available in this Docker VM?
 make sweep-quick                     # 6 conditions x 2 profiles x 30 s, about 12 minutes
+uv run rover-link bypass-check --out results/quick/bypass.json   # the failsafe gate reads this
 uv run rover-link analyze results/quick
 uv run rover-link gate results/quick --gates configs/gates/phase1.yaml
 ```
@@ -66,10 +69,15 @@ uv run rover-link gate results/quick --gates configs/gates/phase1.yaml
 `make sweep-full` runs the matrix meant for publication
 (`configs/sweeps/full.yaml`: 17 conditions × both profiles × three repetitions of
 60 s, 102 cells and more than two hours, resumable where it stopped). Run sweeps
-on an otherwise idle machine: a busy one distorts the timing. `make test-host` runs the harness unit tests, including the named
-classic-bug tests; `make test-ros` builds and tests the ROS packages in the
-image; `make test-integration` runs the Docker-backed checks, including the
-bypass check that proves no traffic escapes the impaired network.
+on an otherwise idle machine: a busy one distorts the timing. With
+`RL_WAIT_QUIET=5` in front, a sweep waits before each cell until the load average
+is below 5; after half an hour it runs the cell anyway.
+
+`make test-host` runs the harness unit tests, including the named classic-bug
+tests; `make test-ros` builds and tests the ROS packages in the image;
+`make test-integration` runs the Docker-backed checks on the image from
+`make image`, including the bypass check that proves no traffic escapes the
+impaired network.
 
 ## Architecture
 
@@ -119,7 +127,8 @@ The QoS matrix is one file (`configs/profiles/<profile>/qos_profiles.yaml`) and
 one accessor; the Zenoh priorities are rendered from the same file into the
 session config. A unit test refuses any publisher/subscriber pair that ROS 2
 would silently drop. `docs/architecture.md` has the detailed notes and the
-per-epic documents in `docs/` record what each part measured.
+per-epic documents in `docs/` record how each part was built. The numbers in them
+come from checks during development; they are not published results.
 
 ## How it's measured
 
@@ -133,8 +142,10 @@ messages still in flight at teardown are never counted as lost.
   timestamp is wall-clock `time.time_ns()` in both containers, never ROS time
   and never `use_sim_time`. p50/p95 use `numpy.percentile(..., method="linear")`
   over delivered samples only, and delivery is reported separately, so loss can
-  never silently improve latency. Below 5 % delivery the latency cells are NaN
-  and the gates fail.
+  never silently improve latency. Below 5 % delivery the latency cells are NaN.
+  A gate fails when the profile it judges has a NaN. When only the profile it is
+  compared with has one, because less than 5 % arrived there, that profile counts
+  as the worse one, and the gate line says so.
 - **Delivery** is the fraction of unique sequence numbers sent in the window
   that arrived at the other side; duplicates and unknown sequences are ignored.
   Telemetry delivery at 20 % per-direction loss has an ideal of about 80 % for a
@@ -224,10 +235,11 @@ uv run rover-link analyze results/fec
 uv run rover-link gate results/fec --gates configs/gates/phase2_fec.yaml
 ```
 
-The gates compare `tuned:fec_on` with `tuned:fec_off`. A third variant,
-`tuned:fec_small`, also sends a smaller picture; no gate judges it. The target is
-fewer video stalls with error correction than without it at 10 % loss. **Not
-measured yet.**
+The gates compare `tuned:fec_on` with `tuned:fec_off`. No gate judges the other
+three variants: `tuned:fec_small` also sends a smaller picture, and
+`tuned:aware_off` and `tuned:fec_aware` are the same pair with a governor that
+tells steady loss from congestion. The target is fewer video stalls with error
+correction than without it at 10 % loss. **Not measured yet.**
 
 ### Autonomy handoff
 
@@ -294,7 +306,7 @@ All of it, deliberately, so the whole experiment is reproducible on one machine:
 | Radio link | Linux `tc netem` on the Docker network between the containers: delay, jitter, Bernoulli or Gilbert–Elliott loss and rate caps, independently per direction |
 | Two radios | two Docker networks, each with its own `tc netem` settings: 250 kbit/s for control and 10 Mbit/s for science and video |
 | Changing link | public LTE mobility traces, rescaled, and textbook channel models, replayed as a schedule of netem settings |
-| RSSI | a log-distance path-loss model with seeded log-normal noise, computed from the simulated rover's distance to base, labelled `rssi_source="simulated"` |
+| RSSI | a log-distance path-loss model with seeded log-normal noise, computed from the simulated rover's distance to base, labelled `rssi_source="simulated"`; in the modelled drives it comes from the channel model, with correlated shadowing and fading, labelled `simulated:channel-model` |
 | Camera | a GStreamer test pattern encoded to H.264 (or H.265) in-process; no camera hardware |
 | Autonomy | Nav2 drives the same simulated rover through an empty world, with no map and no obstacle sensor |
 | Traffic | the driving profile, science payloads and noise are seeded and synthetic |
