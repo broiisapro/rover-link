@@ -57,8 +57,9 @@ def test_stale_command_rejected():
     assert filt.linear_x == 0.0
     assert filt.angular_z == 0.0
 
+    earlier_ns = now_ns - 250_000_000
     assert filt.offer(
-        now_ns=now_ns, seq=1, t_sent_ns=now_ns - 100_000_000, linear_x=0.5, angular_z=0.0
+        now_ns=earlier_ns, seq=1, t_sent_ns=earlier_ns - 100_000_000, linear_x=0.5, angular_z=0.0
     )
     assert filt.linear_x == 0.5
     assert filt.last_seq == 1

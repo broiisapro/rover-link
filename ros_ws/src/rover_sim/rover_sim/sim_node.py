@@ -1,7 +1,8 @@
 """Rover simulator node.
 
 Integrates differential-drive kinematics at 50 Hz from the latest accepted
-``TeleopCommand``; commands older than 300 ms are discarded with a log line.
+``TeleopCommand``; commands older than 300 ms, or sent before the one already
+accepted, are discarded with a log line.
 A link-loss watchdog zeroes the commanded velocity when no heartbeat arrives
 for 500 ms and re-arms after 1.0 s of continuous healthy heartbeats; an
 operator e-stop wins, arrives by ``EStop(engaged=true)`` or by any heartbeat,
@@ -179,7 +180,7 @@ def main() -> None:
             )
             if not accepted:
                 node.get_logger().warning(
-                    f"discarded stale or impossible command seq={message.seq} "
+                    f"discarded stale, overtaken or impossible command seq={message.seq} "
                     f"age_ms={(now_ns - message.t_sent_ns) / 1e6:.1f} "
                     f"v={message.linear_x:g} w={message.angular_z:g}"
                 )
