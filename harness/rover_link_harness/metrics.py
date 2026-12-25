@@ -2,6 +2,7 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from mcap.reader import make_reader
@@ -238,6 +239,24 @@ def _mean(values: list[float]) -> float:
 def profile_label(profile: str, variant: str | None) -> str:
     """What the profile column says: ``tuned``, or ``tuned:key3`` for a variant."""
     return profile if variant is None else f"{profile}:{variant}"
+
+
+def cell_settings(cell: Any, warmup_s: float, duration_s: float) -> dict[str, Any]:
+    """How a cell was measured, or is planned: all of it except the repetition.
+
+    ``cell`` is a ``ConditionJson`` or a ``CellSpec``; they share these fields.
+    """
+    return {
+        "condition_id": cell.condition_id,
+        "profile": profile_label(cell.profile, cell.variant),
+        "params": cell.params.model_dump(mode="json"),
+        "params_override": cell.params_override,
+        "networks": cell.networks
+        and {radio: params.model_dump(mode="json") for radio, params in cell.networks.items()},
+        "events": cell.events and [event.model_dump(mode="json") for event in cell.events],
+        "warmup_s": float(warmup_s),
+        "duration_s": float(duration_s),
+    }
 
 
 def _failsafe_trips(events: list[dict], t_lo_ns: int, t_hi_ns: int) -> int:

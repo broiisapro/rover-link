@@ -24,6 +24,8 @@ GENERATOR = FIXTURES / "quick_sweep" / "make_quick_sweep.py"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 QUICK_MATRIX = REPO_ROOT / "configs" / "sweeps" / "quick.yaml"
 FULL_MATRIX = REPO_ROOT / "configs" / "sweeps" / "full.yaml"
+# Of the sweep that GENERATOR writes.
+SAMPLE_WARMUP_S, SAMPLE_DURATION_S = 2.0, 10
 GATES = REPO_ROOT / "configs" / "gates" / "phase1.yaml"
 
 BYPASS = {
@@ -33,6 +35,16 @@ BYPASS = {
     "t_blackout_start_ns": 1_700_000_100_000_000_000,
     "t_blackout_end_ns": 1_700_000_105_000_000_000,
     "passed": True,
+    "git_sha": "1" * 40,
+    "image_id": "sha256:" + "1" * 64,
+    "load_avg_max": 2.5,
+}
+# Where a set comes from, as ``analyze`` writes it. The same as in BYPASS.
+ORIGIN = {
+    "git_shas": ["1" * 40],
+    "image_ids": ["sha256:" + "1" * 64],
+    "backends": ["netem"],
+    "seeds": [42],
 }
 
 EXPECTED_RESUME_LINE = (
@@ -82,7 +94,8 @@ def full_meta(matrix, *, reps: int = 3) -> dict:
         "reps": reps,
         "condition_count": len(matrix.conditions),
         "run_count": len(matrix.conditions) * len(matrix.profiles) * reps,
-    }
+        "settings": publish.matrix_settings(matrix),
+    } | ORIGIN
 
 
 def test_check_publication_accepts_a_complete_three_rep_matrix() -> None:
@@ -115,11 +128,7 @@ def test_a_cell_whose_load_could_not_be_read_is_not_published(tmp_path, monkeypa
     cell = tree / "c00_clean_d50" / "baseline" / "rep01"
     (cell / "host_stats.json").write_text(json.dumps(collector.finish(0, 1)))
 
-    meta = analysis.analyze(tree)
-    rows = pd.read_csv(tree / "summary.csv").to_dict("records")
-    problems = publish.check_publication(rows, meta, load_matrix(QUICK_MATRIX))
-
-    assert [line for line in problems if "contended cells" in line] == [
+    assert problems_of(tree) == [
         "1 contended cells (load average over 8, or not known, while they ran): "
         "c00_clean_d50/baseline#1"
     ]
@@ -147,6 +156,8 @@ def test_check_publication_refuses_a_cell_that_was_not_measured_properly(column,
     [
         ("git_shas", ["aaa", "bbb"], "measured from 2 commits: aaa, bbb"),
         ("backends", ["netem", "other"], "measured with 2 backends: netem, other"),
+        ("image_ids", ["sha256:1", "sha256:2"], "measured with 2 images: sha256:1, sha256:2"),
+        ("seeds", [42, 7], "measured with 2 seeds: 42, 7"),
     ],
 )
 def test_check_publication_refuses_a_mixed_set(key, values, says) -> None:
@@ -155,6 +166,120 @@ def test_check_publication_refuses_a_mixed_set(key, values, says) -> None:
 
     assert publish.check_publication(matrix_rows(matrix), meta | {key: values[:1]}, matrix) == []
     assert publish.check_publication(matrix_rows(matrix), meta | {key: values}, matrix) == [says]
+
+
+@pytest.mark.parametrize("values", [None, [], ["unknown"]])
+@pytest.mark.parametrize(
+    ("key", "what"),
+    [("git_shas", "commit"), ("image_ids", "image"), ("backends", "backend"), ("seeds", "seed")],
+)
+def test_check_publication_refuses_a_set_of_unknown_origin(key, what, values) -> None:
+    matrix = load_matrix(QUICK_MATRIX)
+    meta = full_meta(matrix) | {key: values}
+
+    assert publish.check_publication(matrix_rows(matrix), meta, matrix) == [
+        f"meta.json does not say which {what} the cells were measured with"
+    ]
+
+
+@pytest.mark.parametrize("value", [None, float("nan"), "", "unknown"])
+@pytest.mark.parametrize("column", ["contended", "readback_ok", "bag_ok"])
+def test_check_publication_refuses_a_cell_that_does_not_say_it_is_good(column, value) -> None:
+    matrix = load_matrix(QUICK_MATRIX)
+    rows = matrix_rows(matrix)
+    rows[0][column] = value
+
+    problems = publish.check_publication(rows, full_meta(matrix), matrix)
+
+    assert len(problems) == 1
+    assert problems[0].endswith(": c00_clean_d50/baseline#1")
+
+
+def edit_condition(cell: Path, **changes) -> None:
+    path = cell / "condition.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | changes))
+
+
+def problems_of(tree: Path) -> list[str]:
+    """What is wrong with a sweep of the quick matrix, besides that it ran only once."""
+    meta = analysis.analyze(tree)["meta"]
+    rows = pd.read_csv(tree / "summary.csv").to_dict("records")
+    # The sample is shorter than a real sweep: see make_quick_sweep.py.
+    times = {"warmup_s": SAMPLE_WARMUP_S, "duration_s": SAMPLE_DURATION_S}
+    matrix = load_matrix(QUICK_MATRIX).model_copy(update=times)
+    problems = publish.check_publication(rows, meta, matrix)
+    return [line for line in problems if not line.startswith("only 1 repetition")]
+
+
+def test_the_cells_must_have_been_measured_as_the_matrix_says(tmp_path: Path) -> None:
+    tree = build_tree(tmp_path / "sweep")
+    assert problems_of(tree) == []
+
+    cell = tree / "c03_l20_d100_r2000" / "tuned" / "rep01"
+    params = json.loads((cell / "condition.json").read_text())["params"]
+    edit_condition(cell, params=params | {"loss_pct": 1})
+    short = tree / "c00_clean_d50" / "baseline" / "rep01"
+    began = json.loads((short / "condition.json").read_text())["t_warm_ns"]
+    edit_condition(short, t_end_ns=began + 3_000_000_000)
+
+    # The readback problem is there too, because only the asked loss was changed here.
+    _, line = problems_of(tree)
+    assert line.startswith("2 cells were not measured as the matrix says: ")
+    assert "c00_clean_d50/baseline (duration_s)" in line
+    assert "c03_l20_d100_r2000/tuned (params)" in line
+
+
+def test_a_set_without_the_settings_of_its_cells_is_not_published() -> None:
+    matrix = load_matrix(QUICK_MATRIX)
+    meta = full_meta(matrix)
+
+    for settings in (None, [], meta["settings"][1:]):
+        problems = publish.check_publication(
+            matrix_rows(matrix), meta | {"settings": settings}, matrix
+        )
+        assert len(problems) == 1
+        assert "meta.json does not have the settings of" in problems[0]
+
+
+def test_an_image_built_half_way_through_a_sweep_is_noticed(tmp_path: Path) -> None:
+    tree = build_tree(tmp_path / "sweep")
+    edit_condition(
+        tree / "c00_clean_d50" / "tuned" / "rep01", image_id="sha256:" + "2" * 64, seed=7
+    )
+
+    images = f"sha256:{'1' * 64}, sha256:{'2' * 64}"
+    assert problems_of(tree) == [
+        f"measured with 2 images: {images}",
+        "measured with 2 seeds: 7, 42",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("changes", "says"),
+    [
+        ({"passed": False, "blackout_delivered": 37}, "did not pass"),
+        ({"passed": None}, "did not pass"),
+        ({"load_avg_max": 91.0}, "ran on a busy machine (load 91.0)"),
+        ({"load_avg_max": None}, "does not say how busy the machine was"),
+        ({"git_sha": "2" * 40}, "is from another commit than the cells"),
+        ({"git_sha": None}, "is from another commit than the cells"),
+        ({"image_id": "sha256:2"}, "is from another image than the cells"),
+    ],
+)
+def test_a_blackout_check_that_does_not_belong_to_the_set_is_refused(changes, says) -> None:
+    assert publish.check_bypass(BYPASS, ORIGIN) == []
+    assert publish.check_bypass(BYPASS | changes, ORIGIN) == [f"bypass.json {says}"]
+
+
+def test_publish_refuses_a_failed_blackout_check(tmp_path: Path) -> None:
+    source = build_tree(tmp_path / "sweep")
+    failed = BYPASS | {"passed": False, "blackout_delivered": 37, "failsafe_ms": 140.0}
+    (source / publish.BYPASS_FILE).write_text(json.dumps(failed))
+
+    with pytest.raises(publish.PublishError, match=r"bypass\.json did not pass"):
+        publish.publish(source, tmp_path / "out", matrix_path=QUICK_MATRIX, repo_root=REPO_ROOT)
+    with pytest.raises(ValueError, match="failed blackout check"):
+        render_resume_line(publish.read_summary(source), publish.read_bypass(source))
 
 
 def test_check_publication_refuses_a_missing_cell() -> None:

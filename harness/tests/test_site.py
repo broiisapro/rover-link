@@ -23,6 +23,7 @@ import yaml
 from rover_link_harness import analysis, publish, site
 from rover_link_harness.failover import FAILOVER_COLUMNS
 from rover_link_harness.schemas import SUMMARY_COLUMNS
+from rover_link_harness.sweep import Matrix
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GENERATOR = Path(__file__).resolve().parent / "fixtures" / "quick_sweep" / "make_quick_sweep.py"
@@ -336,6 +337,12 @@ def test_workflow_is_manual_and_deploys_pages() -> None:
 # --- later phases -----------------------------------------------------------
 
 REPS = (1, 2, 3)
+ORIGIN = {
+    "git_shas": ["1" * 40],
+    "image_ids": ["sha256:1"],
+    "backends": ["netem"],
+    "seeds": [42],
+}
 RADIOS = {"radio900": {"loss_pct": 1}, "radio24": {"loss_pct": 5}}
 SWEEPS = {
     "failover": {
@@ -359,6 +366,8 @@ SWEEPS = {
     },
     "realism": {
         "kind": "realism",
+        "duration_s": 120,
+        "warmup_s": 5,
         "profiles": ["baseline", "tuned"],
         "traces": ["raca-car-1", {"id": "raca-train-1", "offset_s": 190}],
         "scenarios": ["crater_descent"],
@@ -420,7 +429,18 @@ def write_sweep(folder: Path, cells: list[tuple[str, str, dict]]) -> None:
     write_csv(folder / "summary.csv", rows, SUMMARY_COLUMNS)
     conditions = {condition for condition, _, _ in cells}
     meta = {"run_count": len(rows), "condition_count": len(conditions), "reps": len(REPS)}
+    matrix = next(
+        matrix
+        for matrix in (Matrix.model_validate(SWEEPS[name]) for name in ("failover", "fec"))
+        if conditions <= {condition.id for condition in matrix.conditions}
+    )
+    meta |= ORIGIN | {"settings": publish.matrix_settings(matrix)}
     (folder / "meta.json").write_text(json.dumps(meta))
+
+
+def edit_meta(folder: Path, **changes: object) -> None:
+    path = folder / "meta.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | changes))
 
 
 def write_failover(folder: Path) -> None:
@@ -469,6 +489,8 @@ def write_handoff(folder: Path, **changes: object) -> None:
         "deadline_s": 60,
         "tolerance_m": 1.0,
         "contended": False,
+        "git_sha": "1" * 40,
+        "image_ids": {"rover-link:nav": "sha256:1"},
         "line": "SCENARIO PASSED: reached breadcrumb within 1.0 m in 37 s (T <= 60); link restored",
     }
     (folder / "scenario.json").write_text(json.dumps(result | changes))
@@ -492,7 +514,13 @@ def write_realism(folder: Path) -> None:
     windows = [cell | {"start_ms": start} for cell in cells for start in (0, 10_000)]
     write_csv(folder / "windows_realism.csv", windows)
     (folder / "report.md").write_text(REALISM_REPORT)
-    (folder / "meta.json").write_text("{}")
+    settings = [
+        {"condition_id": name, "profile": profile, "warmup_s": 5.0, "duration_s": 120.0}
+        for name in names
+        for profile in ("baseline", "tuned")
+    ]
+    meta = ORIGIN | {"backends": ["trace-player"], "settings": settings}
+    (folder / "meta.json").write_text(json.dumps(meta))
     (folder / "plots" / "static_vs_trace.png").write_bytes(b"made-up plot")
 
 
@@ -753,6 +781,41 @@ BROKEN: dict[str, tuple[str, Callable[[Path], object], str]] = {
         HANDOFF,
         lambda d: replace_text(d / "scenario.json", '"contended": false, ', ""),
         "does not say that the machine was idle",
+    ),
+    "handoff: no commit": (
+        HANDOFF,
+        lambda d: replace_text(d / "scenario.json", "1" * 40, "unknown"),
+        "scenario.json does not say which commit and images it was measured with",
+    ),
+    "handoff: an image is not known": (
+        HANDOFF,
+        lambda d: replace_text(d / "scenario.json", "sha256:1", "unknown"),
+        "scenario.json does not say which commit and images it was measured with",
+    ),
+    "handoff: no images": (
+        HANDOFF,
+        lambda d: replace_text(d / "scenario.json", '{"rover-link:nav": "sha256:1"}', "{}"),
+        "scenario.json does not say which commit and images it was measured with",
+    ),
+    "realism: from two commits": (
+        REALISM,
+        lambda d: edit_meta(d, git_shas=["1" * 40, "2" * 40]),
+        "measured from 2 commits",
+    ),
+    "realism: from two images": (
+        REALISM,
+        lambda d: edit_meta(d, image_ids=["sha256:1", "sha256:2"]),
+        "measured with 2 images",
+    ),
+    "realism: nothing about where it comes from": (
+        REALISM,
+        lambda d: (d / "meta.json").write_text("{}"),
+        "meta.json does not say which commit the cells were measured with",
+    ),
+    "realism: shorter runs than planned": (
+        REALISM,
+        lambda d: replace_text(d / "meta.json", '"duration_s": 120.0', '"duration_s": 3.0'),
+        "6 cells were not measured as the matrix says: crater_descent/baseline (duration_s)",
     ),
     "realism: contended": (
         REALISM,

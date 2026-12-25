@@ -30,7 +30,15 @@ from rover_link_harness.compose import Compose, ComposeError
 from rover_link_harness.impair.base import ImpairError
 from rover_link_harness.impair.netem import NetemBackend, build_netem_args
 from rover_link_harness.schemas import ConditionParams
-from rover_link_harness.sweep import PARAMS_ENV, RealClock, check_params, load_matrix
+from rover_link_harness.sweep import (
+    PARAMS_ENV,
+    RealClock,
+    check_params,
+    default_git_sha,
+    default_image_id,
+    load_matrix,
+    read_load,
+)
 
 BYPASS_MATRIX = Path("configs") / "sweeps" / "bypass.yaml"
 EXCLUSION_NS = 50_000_000
@@ -61,7 +69,7 @@ class BypassResult:
     passed: bool
 
     def to_json(self) -> dict:
-        """Return exactly the ``bypass.json`` keys (the resume time is a pass condition)."""
+        """The keys of ``bypass.json`` about the blackout (the resume time is a pass condition)."""
         return {
             "blackout_delivered": self.blackout_delivered,
             "failsafe_ms": self.failsafe_ms,
@@ -90,6 +98,14 @@ class BypassIO(Protocol):
     def now_ns(self) -> int: ...
 
     def read_streams(self) -> tuple[list[dict], list[dict], list[dict]]: ...
+
+    def load(self) -> float | None:
+        """The machine's load average, or None when it can't be read."""
+        ...
+
+    def versions(self) -> tuple[str, str]:
+        """The commit and the image."""
+        ...
 
     def stop(self) -> None: ...
 
@@ -369,6 +385,13 @@ class ComposeBypassIO:
     def read_streams(self) -> tuple[list[dict], list[dict], list[dict]]:
         return self._streams()
 
+    def load(self) -> float | None:
+        return read_load(self.compose)
+
+    def versions(self) -> tuple[str, str]:
+        image_id = default_image_id(self.compose.run, self.compose.env, self.compose)
+        return default_git_sha(self.compose.repo_root), image_id
+
     def stop(self) -> None:
         try:
             self.compose.down()
@@ -377,7 +400,12 @@ class ComposeBypassIO:
 
 
 def run_check(io: BypassIO, out: Path, duration_s: float = 5.0) -> BypassResult:
-    """Run the blackout once, write ``bypass.json`` and return the result."""
+    """Run the blackout once, write ``bypass.json`` and return the result.
+
+    The file also says which commit and image were checked and how busy the machine
+    was, so that a result can't pass for one of another sweep.
+    """
+    loads = [io.load()]
     io.start()
     try:
         io.wait_for_teleop()
@@ -396,8 +424,15 @@ def run_check(io: BypassIO, out: Path, duration_s: float = 5.0) -> BypassResult:
             t_clear_ns=t_clear_ns,
             post_clear_ns=int(POST_CLEAR_S * 1e9),
         )
+        loads.append(io.load())
+        git_sha, image_id = io.versions()
+        written = result.to_json() | {
+            "git_sha": git_sha,
+            "image_id": image_id,
+            "load_avg_max": None if None in loads else max(loads),
+        }
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_json(), indent=2) + "\n", encoding="utf-8")
+        out.write_text(json.dumps(written, indent=2) + "\n", encoding="utf-8")
         return result
     finally:
         io.stop()
