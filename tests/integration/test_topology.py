@@ -557,3 +557,21 @@ def test_a_router_that_lost_track_is_restarted_and_everything_flows(recovery_sta
     time.sleep(5)
     end = _sizes(stack)
     assert [name for name in start if end[name] <= start[name]] == []
+
+
+@pytest.mark.docker
+def test_a_router_that_dies_is_recorded(recovery_stack):
+    """Leaves the stack without a link, so it has to stay the last test on it."""
+    stack = recovery_stack
+    path = f"{stack.env['RL_RUN_DIR']}/base/zenoh_events.jsonl"
+    pid = _router_pid(stack, "base").split("/")[2]
+    _shell(stack, "base", f"kill -9 {pid}")
+    deadline = time.monotonic() + 10
+    while True:
+        events = [json.loads(line) for line in _shell(stack, "base", f"cat {path}").splitlines()]
+        ends = [event for event in events if event["event"] == "router_exited"]
+        if ends or time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
+    assert len(ends) == 1
+    assert ends[0]["code"] != 0
