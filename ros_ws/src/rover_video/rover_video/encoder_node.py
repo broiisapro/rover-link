@@ -49,6 +49,7 @@ from __future__ import annotations
 import os
 
 import rclpy
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rover_link_common.classes import TopicClass
@@ -397,12 +398,14 @@ class EncoderNode(Node):
         self._pipeline.start()
         self._thumbnail_pipeline = EncoderPipeline.for_thumbnails(self._on_pipeline_warning)
         self._thumbnail_pipeline.start()
+        # A timer on the wall clock stands still for as long as that is set back.
+        steady = Clock(clock_type=ClockType.STEADY_TIME)
         self._protected: ProtectedEncoder | None = None
         if bool(self.get_parameter("fec_enabled").value):
             self._protected = ProtectedEncoder(self._pipeline)
             self._parity = AdaptiveParity(self._protected)
             self._pacer = ShardPacer(self._shard_publisher.publish)
-            self._pacer_timer = self.create_timer(PACER_PERIOD_S, self._send_shards)
+            self._pacer_timer = self.create_timer(PACER_PERIOD_S, self._send_shards, clock=steady)
             self._pacer_timer.cancel()
             message_type, topic = loss_source(profile)
             self._loss_subscription = self.create_subscription(
@@ -442,7 +445,7 @@ class EncoderNode(Node):
             PipelineRestarter(pipeline, self.get_logger().warning)
             for pipeline in (self._pipeline, self._thumbnail_pipeline)
         ]
-        self._timer = self.create_timer(DRAIN_PERIOD_S, self._drain)
+        self._timer = self.create_timer(DRAIN_PERIOD_S, self._drain, clock=steady)
 
     def _send_frame(
         self, stream: str, unit: AccessUnit, frame_seq: int, codec: str, bitrate_kbps: int

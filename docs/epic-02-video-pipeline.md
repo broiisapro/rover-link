@@ -113,7 +113,7 @@ By how much either changed the result is not known. In a short local trial on 24
 
 **A fault found on the way.** The H.265 stream carried its headers only in the very first frame. A receiver that missed that frame decoded 0 of the 44 that followed (in-process, real encoder and decoder). The headers now come with every keyframe.
 
-**A clock that is set back** used to stop requested keyframes and thumbnails, and made the receiver's rates wrong, for as long as the step was. Now waits end at once and the statistics start again (`rover_video/clock.py`). Checked in unit tests, not with a real clock step on a stack.
+**A clock that is set back** used to stop requested keyframes and thumbnails, and made the receiver's rates wrong, for as long as the step was. Now waits end at once and the statistics start again (`rover_video/clock.py`), and the timers of both nodes run on a clock that is never set. Checked in unit tests, not with a real clock step on a stack.
 
 **With H.265, every bitrate change drops about four frames** (in-process, real encoder): the encoder starts again and loses the frames it holds. Options that change the bitrate more often pay this each time.
 

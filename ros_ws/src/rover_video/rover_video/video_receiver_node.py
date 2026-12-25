@@ -39,6 +39,7 @@ import os
 from collections.abc import Callable
 
 import rclpy
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.time import Time
@@ -133,11 +134,13 @@ class VideoReceiverNode(Node):
         self._thumbnails = self._make_stream(THUMBNAIL, None)
         self._published_picture: DecodedFrame | None = None
 
-        self._drain_timer = self.create_timer(DRAIN_PERIOD_S, self._drain)
-        self._stats_timer = self.create_timer(STATS_PERIOD_S, self._publish_stats)
-        self._thumb_timer = self.create_timer(THUMB_PERIOD_S, self._publish_thumb)
+        # A timer on the wall clock stands still for as long as that is set back.
+        steady = Clock(clock_type=ClockType.STEADY_TIME)
+        self._drain_timer = self.create_timer(DRAIN_PERIOD_S, self._drain, clock=steady)
+        self._stats_timer = self.create_timer(STATS_PERIOD_S, self._publish_stats, clock=steady)
+        self._thumb_timer = self.create_timer(THUMB_PERIOD_S, self._publish_thumb, clock=steady)
         self._keyframe_timer = self.create_timer(
-            KEYFRAME_POLL_PERIOD_S, self._poll_keyframe_request
+            KEYFRAME_POLL_PERIOD_S, self._poll_keyframe_request, clock=steady
         )
         self.get_logger().info("video receiver started")
 
