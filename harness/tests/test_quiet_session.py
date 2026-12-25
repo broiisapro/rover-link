@@ -25,6 +25,9 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "quiet-session.sh"
 # Only ends a test that hangs. How fast the script is on a busy machine is not tested.
 HANG_S = 180
+# In a block: change the load whole. While a file is written in place it is empty for a
+# moment, and a sample taken then finds the next number of the line, 9.00.
+SET_LOAD = 'echo {} > "$FAKE/next" && mv -f "$FAKE/next" "$FAKE/loads"'
 # In a fake: say that it is running and wait until the test lets it go on.
 HOLD = 'touch "$FAKE/holding"; until [ -e "$FAKE/go" ]; do sleep 0.02; done'
 
@@ -523,7 +526,7 @@ def test_a_session_started_in_the_background_interrupts_its_sweep(session):
 def test_a_busy_machine(session):
     session.planned(
         # The load rises during the first block and falls while the next one waits.
-        {"name": "busy", "command": 'echo 7.25 > "$FAKE/loads"; sleep 0.6', "minutes": 1},
+        {"name": "busy", "command": SET_LOAD.format("7.25") + "; sleep 0.6", "minutes": 1},
         {"name": "calm", "command": "true", "minutes": 1},
     )
     (session.fake / "loads").write_text("5.00\n")
@@ -677,7 +680,7 @@ def test_a_session_never_mixes_two_versions(session):
 
 def test_a_command_on_a_busy_machine_is_pointed_out(session):
     """The load is known to be low only before it starts. A blackout check at 91 says nothing."""
-    busy = 'echo {} > "$FAKE/loads"; sleep 0.6; echo 1.50 > "$FAKE/loads"'
+    busy = f"{SET_LOAD}; sleep 0.6; {SET_LOAD.format('1.50')}"
     session.planned(
         {"name": "loud", "command": busy.format("91.00"), "minutes": 1},
         {"name": "calm", "command": busy.format("7.90"), "minutes": 1},
