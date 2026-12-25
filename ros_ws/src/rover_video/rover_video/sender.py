@@ -35,6 +35,7 @@ MODES = (FULL, THUMBNAIL)
 # may never use more than this, whatever their encoder produces.
 THUMBNAIL_MAX_KBPS = 60
 RATE_WINDOW_NS = 1_000_000_000
+RESTART_INTERVAL_NS = 1_000_000_000
 
 
 class ByteRateLimit:
@@ -51,6 +52,33 @@ class ByteRateLimit:
             return False
         self._sent.append((now_ns, nbytes))
         return True
+
+
+class PipelineRestarter:
+    """Starts an encoder again that stopped with an error, at most once a second.
+
+    The new one starts with a keyframe, and its frames continue the numbers of
+    the old one. An encoder that can't even start raises its error, which ends
+    the node: better than a rover that seems to run and sends no video.
+    """
+
+    def __init__(self, pipeline: Any, log_warning: Callable[[str], None]) -> None:
+        self._pipeline = pipeline
+        self._log_warning = log_warning
+        self._restarted_ns: int | None = None
+
+    def poll(self, now_ns: int) -> None:
+        error = self._pipeline.last_error
+        if error is None:
+            return
+        if self._restarted_ns is not None and not elapsed(
+            now_ns, self._restarted_ns, RESTART_INTERVAL_NS
+        ):
+            return
+        self._restarted_ns = now_ns
+        self._log_warning(f"encoder stopped, starting it again: {error}")
+        self._pipeline.stop()
+        self._pipeline.start()
 
 
 class VideoSender:

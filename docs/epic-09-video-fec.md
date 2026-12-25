@@ -1,6 +1,6 @@
 # Epic 09 — Video error correction
 
-**Status: 24 December 2026.** Built and shown to repair frames on running stacks. Off by default: whether it is worth switching on has not been measured on a quiet machine yet, see [Still to be measured](#still-to-be-measured).
+**Status: 24 December 2026.** Built and shown to repair frames on running stacks. Off by default: whether it is worth switching on has not been measured on a quiet machine yet, see [Still to be measured](#still-to-be-measured). Unless a run is linked, the numbers here come from local tests and trials and are not published results.
 
 ## Goal
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 import time
 
 import pytest
+from gi.repository import GLib, Gst
 from rover_video.pipeline import (
     DEFAULT_HORIZONTAL_SPEED,
     DEFAULT_PATTERN,
@@ -22,6 +23,7 @@ from rover_video.pipeline import (
     build_pipeline_description,
     timeoverlay_available,
 )
+from rover_video.sender import PipelineRestarter
 
 MEDIA_TIMEOUT_S = 90.0
 
@@ -190,3 +192,29 @@ def test_force_keyframe_produces_keyframe_before_the_regular_interval() -> None:
     forced = [index for index, unit in enumerate(units[1:], start=1) if unit.keyframe]
     assert forced, "no keyframe arrived after force_keyframe()"
     assert forced[0] < KEY_INT_MAX, f"first keyframe at {forced[0]}, not forced early"
+
+
+def test_a_pipeline_started_again_after_an_error_begins_with_a_keyframe() -> None:
+    pipeline = EncoderPipeline("h264", 400)
+    pipeline.start()
+    try:
+        last_pts_ns = _collect_until(pipeline, 0.5)[-1].pts_ns
+        pipeline._pipeline.post_message(
+            Gst.Message.new_error(pipeline._pipeline, GLib.Error("broken on purpose"), "test")
+        )
+        deadline = time.monotonic() + 10.0
+        while pipeline.last_error is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert "broken on purpose" in (pipeline.last_error or "")
+
+        PipelineRestarter(pipeline, lambda _: None).poll(time.time_ns())
+        assert pipeline.last_error is None
+        assert pipeline.bitrate_kbps == 400
+        pipeline.set_bitrate(300)
+        # Timestamps start again, which tells new frames from leftover ones.
+        unit = pipeline.get_au(timeout=10.0)
+        while unit is not None and unit.pts_ns >= last_pts_ns:
+            unit = pipeline.get_au(timeout=10.0)
+        assert unit is not None and unit.keyframe
+    finally:
+        pipeline.stop()
