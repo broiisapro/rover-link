@@ -47,11 +47,18 @@ HEADING = "## Static sweep vs trace-driven"
 PLOT_FILE = "static_vs_trace.png"
 MAIN_RANGE = (Scaling().min_kbit, Scaling().max_kbit)
 
-SOURCE_NOTE = (
-    "The recorded traces come from phone networks and are rescaled; they are not "
-    "rover radios. The scenarios are textbook channel models. The numbers say how "
-    "much a changing link differs from a fixed one, not how a rover's radio behaves."
-)
+# What the links of a report are: in its text, and in the caption of the plot.
+SOURCES = {
+    "recorded": (
+        "The recorded traces come from phone networks and are rescaled; they are not rover radios.",
+        "phone-network traces, rescaled",
+    ),
+    "synthetic": (
+        "The synthetic traces are generated from a fixed seed and are recordings of nothing.",
+        "generated traces",
+    ),
+    "scenario": ("The scenarios are textbook channel models.", "channel models"),
+}
 
 Range = tuple[int, int]
 
@@ -66,6 +73,26 @@ class Pair:
     static_id: str
     predicted: Metrics
     observed: Metrics
+
+
+def _sources(rows: Iterable[dict]) -> list[tuple[str, str]]:
+    modes = {row["mobility_mode"] for row in rows}
+    kinds = {mode if mode in SOURCES else "recorded" for mode in modes}
+    return [SOURCES[kind] for kind in SOURCES if kind in kinds]
+
+
+def source_note(rows: Iterable[dict]) -> str:
+    return " ".join(
+        [
+            *(sentence for sentence, _ in _sources(rows)),
+            "The numbers say how much a changing link differs from a fixed one, "
+            "not how a rover's radio behaves.",
+        ]
+    )
+
+
+def plot_note(rows: Iterable[dict]) -> str:
+    return "; ".join(["One point per ten seconds", *(short for _, short in _sources(rows))])
 
 
 def _groups(rows: Iterable[dict], *columns: str) -> dict[tuple, list[dict]]:
@@ -221,7 +248,7 @@ def _unusable(rows: Sequence[dict]) -> list[str]:
     ]
 
 
-def plot(pairs: Sequence[Pair], path: Path) -> None:
+def plot(pairs: Sequence[Pair], path: Path, note: str) -> None:
     """Predicted against measured, a point per window; on the line they agree."""
     fig, axes = plt.subplots(1, 2, figsize=(9.6, 4.4), dpi=100)
     colors = profile_colors(pair.profile for pair in pairs)
@@ -265,7 +292,6 @@ def plot(pairs: Sequence[Pair], path: Path) -> None:
         ax.set_ylabel("Measured on the changing link")
         ax.set_title(title)
         ax.grid(True, alpha=0.3)
-    note = "One point per ten seconds; phone-network traces, rescaled, and channel models"
     if left_out:
         note += f"; {left_out} without a number on one side are not shown"
     fig.suptitle(note, fontsize=9)
@@ -286,7 +312,7 @@ def render(rows: Sequence[dict], pairs: Sequence[Pair], missing: Sequence[str] =
     main_rows = at_range(rows, MAIN_RANGE)
     names = {row["condition_id"] for row in main_rows}
     main_pairs = [pair for pair in pairs if pair.condition_id in names]
-    lines = ["# Rover Link: traces and scenarios", "", EMULATION_NOTE, "", SOURCE_NOTE, ""]
+    lines = ["# Rover Link: traces and scenarios", "", EMULATION_NOTE, "", source_note(rows), ""]
     lines += [SEEDING_NOTE.split(";")[0] + "; the tables show medians.", ""]
     unusable = _unusable(rows)
     if unusable:
@@ -324,14 +350,16 @@ def render(rows: Sequence[dict], pairs: Sequence[Pair], missing: Sequence[str] =
 def main(*, dir: str, compare: str) -> int:
     directory = Path(dir)
     rows, windows = load(directory)
-    names = {row["condition_id"] for row in at_range(rows, MAIN_RANGE)}
+    main_rows = at_range(rows, MAIN_RANGE)
+    names = {row["condition_id"] for row in main_rows}
     if not names:
         raise ValueError(f"no results at {MAIN_RANGE[0]} to {MAIN_RANGE[1]} kbit/s in {directory}")
     pairs = pair_up(windows, compare)
     # Published results come without the plan.
     planned = read_plan(directory) if (directory / PLAN_FILE).is_file() else []
     missing = missing_runs(planned, rows)
-    plot([p for p in pairs if p.condition_id in names], directory / PLOTS_DIR / PLOT_FILE)
+    shown = [pair for pair in pairs if pair.condition_id in names]
+    plot(shown, directory / PLOTS_DIR / PLOT_FILE, plot_note(main_rows))
     (directory / REPORT_FILE).write_text(render(rows, pairs, missing), encoding="utf-8")
     print(f"report: {directory / REPORT_FILE}")
     return 0

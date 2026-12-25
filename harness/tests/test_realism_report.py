@@ -219,6 +219,28 @@ def test_runs_that_can_not_be_used_are_named_at_the_top(tmp_path, options):
     assert "Do not quote these numbers.** 1 runs" in top and "t tuned rep02" in top
 
 
+@pytest.mark.parametrize(
+    ("modes", "said", "not_said"),
+    [
+        (["car", "scenario"], ["phone networks", "channel models"], ["generated"]),
+        (["synthetic"], ["generated"], ["phone networks", "channel models"]),
+        (["train", "synthetic"], ["phone networks", "generated"], ["channel models"]),
+    ],
+)
+def test_generated_traces_are_not_called_recorded(modes, said, not_said):
+    rows = [{"mobility_mode": mode} for mode in modes]
+    text = report.source_note(rows)
+    assert "not how a rover's radio behaves" in text
+    for word in said:
+        assert word in text
+    for word in not_said:
+        assert word not in text
+    caption = report.plot_note(rows)
+    assert ("phone-network traces, rescaled" in caption) == ("phone networks" in said)
+    assert ("generated traces" in caption) == ("generated" in said)
+    assert ("channel models" in caption) == ("channel models" in said)
+
+
 def test_what_can_not_be_compared_is_refused(tmp_path):
     folder = results(tmp_path / "r")
     with pytest.raises(ValueError, match="contended"):
