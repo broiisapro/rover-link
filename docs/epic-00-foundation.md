@@ -44,6 +44,15 @@ Create every shared file and freeze every contract before parallel work starts, 
 
 The image now pins rmw_zenoh 0.2.13 (Zenoh 1.10.1). Until then the version was not pinned, so new images had already moved on from the 0.2.11 named above while the baseline profile still held the stock files of 0.2.11. The October measurements were made with 0.2.11.
 
+## Later note (24 December 2026): what has grown since
+
+The text above describes the first version. Today:
+
+- The CLI has 16 commands, not 14.
+- `rover_link_msgs` has 19 messages, not twelve, and `configs/topics.yaml` has 27 topics, not 17. `docs/architecture.md` lists them all.
+- The log patterns in the start script are checked against rmw_zenoh 0.2.13 and are no longer provisional.
+- The Zenoh files of the tuned profile are tuned. Only `baseline` holds stock copies.
+
 ## Later note (24 December 2026): where CI runs
 
-The self-hosted macOS runners are gone. `host-tests`, `ros-build-test` and `integration-smoke` now run on GitHub's `ubuntu-24.04-arm` machines for every pull request that is ready for review, for every push to `main`, and by hand. Three machines share the integration tests, dealt out by `.github/integration-tests.sh`. The tests that need the image with Nav2 run once a week in `regression.yml`. They run side by side, and a fourth job, `required`, passes only when all three did. `runs/` is kept in the repository because Docker on Linux creates a missing mount source as root, and the harness could then not write into it.
+The self-hosted macOS runners are gone. `host-tests`, `ros-build-test` and `integration-smoke` now run on GitHub's `ubuntu-24.04-arm` machines for every pull request that is ready for review, for every push to `main`, and by hand. Three machines share the integration tests, dealt out by `.github/integration-tests.sh`. The tests that need the image with Nav2 run once a week in `regression.yml`. They run side by side. A small job, `changes`, looks first at what a pull request touches; if it is only documents, the other jobs skip the image and the stack. The last job, `required`, passes only when all four did. `runs/` is kept in the repository because Docker on Linux creates a missing mount source as root, and the harness could then not write into it.

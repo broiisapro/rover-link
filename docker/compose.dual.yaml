@@ -1,5 +1,5 @@
 # Two emulated radios instead of one. Layered over compose.yaml:
-#   uv run rover-link up --profile tuned --compose docker/compose.dual.yaml
+#   uv run rover-link up --profile tuned-dual
 #
 # radio900 stands for a slow long-range control radio, radio24 for a fast video
 # radio. Both are plain internal networks here; what makes them slow or lossy is
