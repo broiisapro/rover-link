@@ -210,6 +210,8 @@ def render_resume_line(rows: list[dict[str, Any]], bypass: dict[str, Any] | None
         f"Rover Link — teleop p95 {teleop_ms} ms at 20% loss ({stock}); "
         f"video stalls cut {stall_cut}% under an 800 kbit/s cap"
     )
+    if bypass and bypass.get("passed") is False:
+        raise ValueError("resume line refuses a failed blackout check (bypass.json)")
     failsafe_ms = bypass.get("failsafe_ms") if bypass else None
     if failsafe_ms is not None:
         line += f"; failsafe {round_half_up(float(failsafe_ms))} ms"

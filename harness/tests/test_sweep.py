@@ -664,3 +664,15 @@ def test_host_stats_collector_parses_uptime_and_stats(tmp_path):
     assert stats["load_avg_max"] == 3.5
     assert stats["t_start_ns"] == 1000
     assert stats["t_end_ns"] == 2000
+
+
+def test_host_stats_say_so_when_the_load_could_not_be_read(tmp_path, monkeypatch):
+    monkeypatch.setattr("rover_link_harness.sweep.read_load", lambda compose: None)
+    factory = ContextFactory(tmp_path)
+    collector = HostStatsCollector(compose=factory.compose, clock=factory.clock)
+    collector.sample_once()
+
+    stats = collector.finish(1000, 2000)
+
+    assert stats["load_avg_max"] is None
+    assert stats["load_avg_samples"] == []

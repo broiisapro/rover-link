@@ -88,7 +88,7 @@ highest() { # highest <file with one load per line>
 contended_cells() { # contended_cells <summary.csv>: how many cells do not count
   awk -F , '
     NR == 1 { for (i = 1; i <= NF; i++) if ($i == "contended") column = i; next }
-    column && $column == "True" { n++ }
+    column && $column != "False" { n++ }
     END { print (column ? n + 0 : "unknown") }' "$1"
 }
 

@@ -410,6 +410,12 @@ def _handoff_section(folder: Path, sweeps: Path) -> tuple[str, ...]:
         raise ValueError(f"{SCENARIO_FILE} is about {result.get('name')!r}, not {SCENARIO_NAME!r}")
     if result.get("contended") is not False:
         raise ValueError(f"{SCENARIO_FILE} does not say that the machine was idle (contended)")
+    images = result.get("image_ids")
+    versions = [result.get("git_sha"), *(images.values() if isinstance(images, dict) else [])]
+    if len(versions) < 2 or not all(versions) or publish.UNKNOWN in versions:
+        raise ValueError(
+            f"{SCENARIO_FILE} does not say which commit and images it was measured with"
+        )
     passed = result.get("passed")
     if not isinstance(passed, bool):
         raise ValueError(f"{SCENARIO_FILE} does not say whether it passed")
@@ -522,6 +528,15 @@ def _realism_section(folder: Path, sweeps: Path) -> tuple[str, ...]:
             f"the same number for all; the most is {reps}"
             + (f", fewer have {', '.join(uneven[:5])}" if uneven else "")
         )
+
+    meta = report.read_meta(folder)
+    if not isinstance(meta, dict):
+        raise ValueError(f"{META_FILE} is not a JSON object")
+    times = {key: float(matrix[key]) for key in ("warmup_s", "duration_s")}
+    planned = [{"condition_id": name, "profile": profile} | times for name, profile in wanted]
+    problems = [*publish.check_origin(meta), *publish.check_settings(meta, planned)]
+    if problems:
+        raise ValueError("; ".join(problems))
 
     text = (folder / report.REPORT_FILE).read_text(encoding="utf-8")
     header, *errors = _comparison_table(text)

@@ -71,7 +71,7 @@ def make_cell(
     *,
     readback: list | None = MATCHING_TC,
     with_bags: bool = True,
-    load_avg: float = 1.0,
+    load_avg: float | None = 1.0,
     done: bool = True,
 ) -> Path:
     cell = root / condition_id / profile / f"rep{rep:02d}"
@@ -248,11 +248,41 @@ def test_summarize_cell_contended_threshold(tmp_path: Path) -> None:
     assert summarize_cell(above).contended is True
 
 
-def test_summarize_cell_without_host_stats_is_not_contended(tmp_path: Path) -> None:
+def test_summarize_cell_without_host_stats_is_contended(tmp_path: Path) -> None:
     cell = make_cell(tmp_path)
     (cell / "host_stats.json").unlink()
 
-    assert summarize_cell(cell).contended is False
+    assert summarize_cell(cell).contended is True
+
+
+@pytest.mark.parametrize("stats", ["{}", '{"load_avg_max": null}', '{"load_avg_max": NaN}'])
+def test_summarize_cell_with_an_unknown_load_is_contended(tmp_path: Path, stats: str) -> None:
+    cell = make_cell(tmp_path)
+    (cell / "host_stats.json").write_text(stats)
+
+    assert summarize_cell(cell).contended is True
+
+
+def test_an_analysis_that_stops_half_way_leaves_no_older_meta(tmp_path, monkeypatch) -> None:
+    make_cell(tmp_path)
+    analysis.analyze(tmp_path)
+
+    def full_disk(*_):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(analysis, "write_plots", full_disk)
+    with pytest.raises(OSError, match="No space left"):
+        analysis.analyze(tmp_path)
+
+    assert not (tmp_path / "meta.json").exists()
+
+
+def test_analyze_does_not_invent_a_load(tmp_path: Path) -> None:
+    make_cell(tmp_path, load_avg=None)
+
+    analysis.analyze(tmp_path)
+
+    assert json.loads((tmp_path / "meta.json").read_text())["max_load_avg"] is None
 
 
 def test_analyze_writes_summary_bags_and_meta(tmp_path: Path) -> None:

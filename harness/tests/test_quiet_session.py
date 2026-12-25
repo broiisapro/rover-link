@@ -612,6 +612,18 @@ def test_a_dry_run_changes_nothing(session):
     assert "Expected: 12 min (0.2 h)" in result.stdout
 
 
+@pytest.mark.parametrize(
+    ("values", "count"),
+    [(["False", "False"], "0"), (["False", "True"], "1"), (["", "False", "unknown"], "2")],
+)
+def test_a_cell_counts_as_contended_unless_it_says_it_is_not(tmp_path, values, count):
+    table = tmp_path / "summary.csv"
+    table.write_text("condition_id,contended,note\n" + "".join(f"c,{v},x\n" for v in values))
+    lib = Path(__file__).resolve().parents[2] / "scripts" / "lib.sh"
+    shell = ["bash", "-c", '. "$1"; contended_cells "$2"', "-", str(lib), str(table)]
+    assert subprocess.run(shell, capture_output=True, text=True).stdout.strip() == count
+
+
 def test_gates_and_contended_cells_are_shown_but_are_not_errors(session):
     session.planned(sweep_block("one", gates="configs/gates/gates.yaml"))
     (session.fake / "gates").write_text("FAIL G1 p95 500 <= 400\nGATES: 0/1 PASSED\n")

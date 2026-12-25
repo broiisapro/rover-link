@@ -36,9 +36,13 @@ class ConcealingDecoder:
         self.skip: set[int] = set()
         self.message_count = 0
         self.stopped = False
+        self.failed = False
+        self.push_fails = False
         self._ready: list[SimpleNamespace] = []
 
     def push(self, data: bytes, pts_index: int, keyframe: bool) -> None:
+        if self.push_fails:
+            raise RuntimeError("push failed")
         self.pushed.append(data)
         if pts_index in self.skip:
             return
@@ -68,12 +72,13 @@ class Harness:
         self.decoders: list[ConcealingDecoder] = []
         self.records: list[dict] = [] if records is None else records
         self.requests: list = []
+        self.warnings: list[str] = []
         self.receiver = StreamReceiver(
             make_decoder=self._make_decoder,
             write_record=self.records.append,
             send_request=self.requests.append if stream == "full" else None,
             log_info=lambda _: None,
-            log_warning=lambda _: None,
+            log_warning=self.warnings.append,
             stream=stream,
             pending_timeout_ns=pending_timeout_ns,
         )
@@ -557,3 +562,143 @@ def test_records_wait_for_their_shard_count_but_keep_their_order() -> None:
     assert [record["frame_seq"] for record in harness.records] == [1, 2]
     assert harness.records[0]["shards_rx"] == 9
     assert "shards_rx" not in harness.records[1]
+
+
+def _keyframe_and_next() -> tuple[bytes, bytes]:
+    """A keyframe and a frame built on it."""
+    first, second = load("h264", 3)[:2]
+    return first.data, second.data
+
+
+@pytest.mark.parametrize("fault", ["push_fails", "failed"])
+def test_a_broken_decoder_is_replaced_and_a_keyframe_asked_for(fault: str) -> None:
+    keyframe, delta = _keyframe_and_next()
+    harness = Harness()
+    harness.receive(1, keyframe, "h264", True)
+    setattr(harness.decoders[0], fault, True)
+    harness.requests.clear()
+
+    # Nothing built on the frames the old decoder had may count as shown.
+    for seq in range(2, 40):
+        harness.receive(seq, delta, "h264", False)
+    assert harness.decoders[0].stopped
+    assert len(harness.decoders) == 2
+    assert harness.requests
+    assert [seq for seq, shown in harness.displayable().items() if shown and seq > 2] == []
+
+    harness.receive(40, keyframe, "h264", True)
+    harness.receive(41, delta, "h264", False)
+    assert harness.displayable()[40] and harness.displayable()[41]
+
+
+def test_a_decoder_that_keeps_failing_is_replaced_once_a_second() -> None:
+    keyframe, _ = _keyframe_and_next()
+    harness = Harness()
+    make_decoder = harness.receiver._make_decoder
+
+    def make_broken(codec: str) -> ConcealingDecoder:
+        decoder = make_decoder(codec)
+        decoder.push_fails = True
+        return decoder
+
+    harness.receiver._make_decoder = make_broken
+    for seq in range(1, 76):
+        harness.receive(seq, keyframe, "h264", True)
+    assert len(harness.decoders) == 5
+    assert len(harness.warnings) == 5
+    assert not any(harness.displayable().values())
+    assert len(harness.records) == 75
+
+
+def test_a_decoder_that_cannot_start_is_tried_once_a_second() -> None:
+    keyframe, _ = _keyframe_and_next()
+    harness = Harness()
+    tries: list[str] = []
+    harness.receiver._make_decoder = tries.append  # returns None
+    for seq in range(1, 31):
+        harness.receive(seq, keyframe, "h264", True)
+    assert len(tries) == 2
+    assert not any(harness.displayable().values())
+
+
+def test_a_restart_that_continues_the_numbers_waits_for_a_keyframe() -> None:
+    """The old encoder's last number was 1; the new one's frame 1 was lost."""
+    keyframe, delta = _keyframe_and_next()
+    harness = Harness()
+    harness.receive(1, keyframe, "h264", True)
+    harness.requests.clear()
+    later_ns = START_NS + 5_000_000_000
+    harness.receive(2, delta, "h264", False, later_ns)
+    harness.receive(3, delta, "h264", False, later_ns + T_NS)
+    harness.receive(4, keyframe, "h264", True, later_ns + 2 * T_NS)
+    assert harness.displayable() == {1: True, 2: False, 3: False, 4: True}
+    assert len(harness.requests) == 1
+
+
+def test_a_short_hiccup_of_the_encoder_hides_nothing() -> None:
+    keyframe, delta = _keyframe_and_next()
+    harness = Harness()
+    harness.receive(1, keyframe, "h264", True)
+    harness.receive(2, delta, "h264", False, START_NS + 600_000_000)
+    assert harness.displayable() == {1: True, 2: True}
+
+
+def test_a_frame_with_an_unknown_codec_is_dropped_with_one_warning() -> None:
+    keyframe, delta = _keyframe_and_next()
+    harness = Harness()
+    harness.receive(1, keyframe, "h264", True)
+    for seq in (900, 901):
+        harness.receive(seq, keyframe, "vp9", True, START_NS + T_NS)
+    harness.receive(2, delta, "h264", False)
+    assert harness.displayable() == {1: True, 2: True}
+    assert len(harness.warnings) == 1 and "vp9" in harness.warnings[0]
+    assert harness.receiver.unknown_codec_count == 2
+
+
+def test_a_shard_with_an_unknown_codec_is_dropped_with_one_warning() -> None:
+    harness = Harness()
+    for index in range(2):
+        shard = SimpleNamespace(
+            t_sent_ns=START_NS,
+            frame_seq=1,
+            keyframe=True,
+            codec="vp9",
+            shard_index=index,
+            k=2,
+            m=0,
+            frame_bytes=100,
+            data=bytes(52),
+        )
+        harness.receiver.on_shard(shard, START_NS)
+    harness.receiver.drain(START_NS + 1_000_000_000)
+    assert harness.records == []
+    assert len(harness.warnings) == 1
+    assert harness.receiver.unknown_codec_count == 2
+    assert harness.receiver.report(START_NS + 1_000_000_000).video_rx_kbps > 0
+
+
+def test_a_frame_that_fails_to_decode_hides_the_rest_and_asks_for_a_keyframe() -> None:
+    keyframe, delta = _keyframe_and_next()
+    harness = Harness()
+    harness.receive(1, keyframe, "h264", True)
+    harness.requests.clear()
+    harness.decoders[0].skip = {1}  # the second frame
+    for seq in range(2, 6):
+        harness.receive(seq, delta, "h264", False)
+    assert len(harness.requests) == 1
+    harness.receive(6, keyframe, "h264", True)
+    harness.receive(7, delta, "h264", False)
+    assert harness.displayable() == {seq: seq in (1, 6, 7) for seq in range(1, 8)}
+    assert len(harness.requests) == 1
+
+
+def test_a_failure_from_before_a_newer_keyframe_asks_for_nothing() -> None:
+    keyframe, delta = _keyframe_and_next()
+    harness = Harness()
+    harness.receive(1, keyframe, "h264", True)
+    harness.requests.clear()
+    harness.decoders[0].skip = {1}
+    harness.receive(2, delta, "h264", False)
+    harness.receive(3, keyframe, "h264", True)
+    assert harness.displayable() == {1: True, 2: False, 3: True}
+    assert harness.requests == []

@@ -91,6 +91,12 @@ outage stays behind the plan by the distance it missed.
   the simulator refuses to act on a command older than 300 ms, logging each
   discard. A command exactly at 300 ms is still accepted; the tests pin that
   boundary independently of the module constant.
+- **An overtaken command is refused.** On a link that swaps packets, a command
+  can arrive after a newer one while it is still under 300 ms old, and the rover
+  would go back to it until the next command. The simulator therefore refuses
+  every command sent before the last one. It compares send times, not sequence
+  numbers, because a restarted driver counts from zero again
+  (`test_command_order.py`).
 - **Commands expire.** An accepted command drives the rover for 500 ms after it
   was sent (`cmd_timeout_ms`, 0 for no limit); then the rover stands still until
   the next one. Heartbeats can arrive while commands don't, and until this rule

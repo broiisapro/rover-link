@@ -142,6 +142,7 @@ class FakeIO:
         self.now = T_START
         self.started = 0
         self.stopped = 0
+        self.loads: list[float | None] = [1.5, 3.0]
 
     def start(self) -> None:
         self.started += 1
@@ -164,6 +165,12 @@ class FakeIO:
     def read_streams(self):
         return self.streams
 
+    def load(self) -> float | None:
+        return self.loads.pop(0)
+
+    def versions(self) -> tuple[str, str]:
+        return "abc", "sha256:1"
+
     def stop(self) -> None:
         self.stopped += 1
 
@@ -184,6 +191,18 @@ def test_main_with_a_fake_runner_writes_the_result(tmp_path, capsys):
     assert payload["t_blackout_start_ns"] == T_START
     assert payload["t_blackout_end_ns"] == T_END
     assert io.started == 1 and io.stopped == 1
+    # Without these nobody can tell which sweep it belongs to, or if it counts.
+    assert (payload["git_sha"], payload["image_id"]) == ("abc", "sha256:1")
+    assert payload["load_avg_max"] == 3.0
+
+
+@pytest.mark.parametrize("loads", [[None, 3.0], [1.5, None]])
+def test_a_load_that_could_not_be_read_is_not_a_low_one(tmp_path, loads):
+    io = FakeIO(_streams())
+    io.loads = loads
+    out = tmp_path / "bypass.json"
+    assert bypass.main(out=str(out), io=io, repo_root=REPO_ROOT) == 0
+    assert json.loads(out.read_text())["load_avg_max"] is None
 
 
 def test_main_with_a_delivered_command_fails(tmp_path, capsys):
@@ -265,8 +284,9 @@ def slow_check(tmp_path, monkeypatch, **options):
     io.backend._interfaces = {"rover": "eth0", "base": "eth0"}
     monkeypatch.setattr(io.compose, "exec_in", docker.exec_in)
     monkeypatch.setattr(io.backend, "_exec_in", docker.exec_in)
-    for step in ("start", "wait_for_teleop", "stop"):
+    for step in ("start", "wait_for_teleop", "stop", "load"):
         monkeypatch.setattr(io, step, lambda: None)
+    monkeypatch.setattr(io, "versions", lambda: ("abc", "sha256:1"))
     return docker, lambda: bypass.run_check(io, tmp_path / "bypass.json")
 
 

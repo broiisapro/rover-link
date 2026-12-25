@@ -29,12 +29,13 @@ from rover_link_harness.failover import (
 from rover_link_harness.metrics import (
     BAG_REQUIRED_TOPICS,
     bag_topic_counts,
+    cell_settings,
     router_restarts,
     summarize_cell,
 )
 from rover_link_harness.plots import write_plots
 from rover_link_harness.report import REPORT_FILE, render_report
-from rover_link_harness.schemas import SUMMARY_COLUMNS, SummaryRow
+from rover_link_harness.schemas import SUMMARY_COLUMNS, ConditionJson, SummaryRow
 
 SUMMARY_FILE = "summary.csv"
 BAGS_FILE = "bags.json"
@@ -75,19 +76,14 @@ def write_failover(path: Path, rows: list[FailoverRow]) -> None:
 
 
 def build_meta(directory: Path, cells: list[Path], rows: list[SummaryRow]) -> dict[str, Any]:
-    git_shas: set[str] = set()
-    backends: set[str] = set()
+    conditions: list[ConditionJson] = []
     loads: list[float] = []
     cpu_pcts: list[float] = []
     mem_mibs: list[float] = []
     containers: set[str] = set()
 
     for cell in cells:
-        condition = json.loads((cell / "condition.json").read_text())
-        if condition.get("git_sha"):
-            git_shas.add(condition["git_sha"])
-        if condition.get("backend"):
-            backends.add(condition["backend"])
+        conditions.append(ConditionJson.model_validate_json((cell / "condition.json").read_text()))
 
         stats_path = cell / "host_stats.json"
         if not stats_path.exists():
@@ -103,14 +99,25 @@ def build_meta(directory: Path, cells: list[Path], rows: list[SummaryRow]) -> di
             if sample.get("name"):
                 containers.add(sample["name"])
 
+    settings: list[dict[str, Any]] = []
+    for found in conditions:
+        warmup_s = (found.t_warm_ns - found.t_start_ns) / 1e9
+        measured = cell_settings(found, warmup_s, (found.t_end_ns - found.t_warm_ns) / 1e9)
+        if measured not in settings:
+            settings.append(measured)
+
     return {
         "date": datetime.now(UTC).isoformat(timespec="seconds"),
         "cell_count": len(cells),
         "run_count": len(cells),
         "condition_count": len({row.condition_id for row in rows}),
         "reps": max(row.rep for row in rows),
-        "git_shas": sorted(git_shas),
-        "backends": sorted(backends),
+        "git_shas": sorted({found.git_sha for found in conditions}),
+        "image_ids": sorted({found.image_id for found in conditions}),
+        "backends": sorted({found.backend for found in conditions}),
+        "seeds": sorted({found.seed for found in conditions}),
+        # One entry per condition and profile, unless its repetitions differ.
+        "settings": settings,
         "max_load_avg": max(loads) if loads else None,
         "router_restarts": {
             f"{row.condition_id}/{row.profile}#{row.rep}": count
@@ -145,6 +152,8 @@ def analyze(directory: Path) -> dict[str, Any]:
             }
         )
 
+    # Written last. If this stops before, an old one must not describe the new table.
+    (directory / META_FILE).unlink(missing_ok=True)
     write_summary(directory / SUMMARY_FILE, rows)
     two_radios = [
         cell for cell in cells if json.loads((cell / "condition.json").read_text()).get("networks")

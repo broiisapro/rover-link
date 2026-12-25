@@ -98,3 +98,53 @@ def test_window_start_is_clamped_to_the_first_frame() -> None:
     stats = tracker.stats(2_000_000_000)
     assert stats.fps_displayable == pytest.approx(31 / 2.0, rel=1e-3)
     assert stats.stall_pct_10s == pytest.approx(0.0, abs=1e-9)
+
+
+def _percent(shown_ns: list[int], now_ns: int, first_ns: int = 0) -> float:
+    """The 10 s percentage after frames every T, of which only some are displayable."""
+    tracker = StallTracker()
+    shown = set(shown_ns)
+    for t_ns in sorted({first_ns, *shown, *range(first_ns, now_ns, T_NS)}):
+        tracker.add_frame(t_ns, displayable=t_ns in shown)
+    return tracker.stats(now_ns).stall_pct_10s
+
+
+def test_a_stream_that_never_shows_a_frame_is_all_stall() -> None:
+    assert _percent([], 10_000_000_000) == pytest.approx(100 * (1 - T / 1e10), abs=1e-6)
+
+
+def test_time_before_the_first_displayable_frame_is_stall() -> None:
+    good = [5_000_000_000 + index * T_NS for index in range(75)]
+    assert _percent(good, 10_000_000_000) == pytest.approx(100 * (5e9 - T) / 1e10, abs=1e-6)
+
+
+@pytest.mark.parametrize("silence_s", [10, 15, 60])
+def test_silence_longer_than_the_window_never_passes_100_percent(silence_s: int) -> None:
+    tracker = StallTracker()
+    tracker.add_frame(0, displayable=True)
+    stats = tracker.stats(silence_s * 1_000_000_000)
+    assert stats.stall_active is True
+    assert 99.0 < stats.stall_pct_10s <= 100.0
+
+
+def test_only_the_part_of_a_gap_inside_the_window_counts() -> None:
+    """A 58 s outage that ended two seconds ago fills eight of the last ten seconds."""
+    tracker = StallTracker()
+    tracker.add_frame(0, displayable=True)
+    for index in range(31):
+        tracker.add_frame(58_000_000_000 + index * T_NS, displayable=True)
+    stats = tracker.stats(60_000_000_000)
+    assert stats.stall_active is False
+    assert stats.stall_pct_10s == pytest.approx(100 * (8e9 - T) / 1e10, abs=1e-6)
+
+
+def test_the_first_report_does_not_claim_more_frames_than_were_sent() -> None:
+    """One frame 5 ms ago is not a rate of 200 frames a second."""
+    tracker = StallTracker()
+    now_ns = 0
+    for index in range(45):
+        tracker.add_frame(index * T_NS, displayable=True)
+        for later_ns in (1, 5_000_000, T_NS - 1):
+            now_ns = index * T_NS + later_ns
+            assert tracker.stats(now_ns).fps_displayable <= 1.1 * FPS
+    assert tracker.stats(now_ns).fps_displayable == pytest.approx(FPS, rel=0.05)
