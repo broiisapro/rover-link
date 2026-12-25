@@ -877,33 +877,33 @@ def _run_cell(ctx: CellContext, cell: CellSpec, private_dir: Path) -> tuple[bool
             collector.stop()
 
         stats = collector.finish(t_start_ns, t_end_ns)
-        (run_dir_host / "host_stats.json").write_text(
-            json.dumps(stats, indent=2) + "\n", encoding="utf-8"
-        )
-        if readback is not None:
-            condition = ConditionJson(
-                condition_id=cell.condition_id,
-                profile=cell.profile,
-                rep=cell.rep,
-                params=cell.params,
-                readback={"rover": readback.rover, "base": readback.base},
-                t_start_ns=t_start_ns,
-                t_warm_ns=t_warm_ns,
-                t_end_ns=t_end_ns,
-                backend=backend.name,
-                git_sha=ctx.git_sha,
-                image_id=ctx.image_id,
-                seed=ctx.seed,
-                variant=cell.variant,
-                params_override=cell.params_override,
-                networks=cell.networks,
-                events=cell.events,
-            )
-            (private_dir / "condition.json").write_text(
-                condition.model_dump_json(indent=2) + "\n", encoding="utf-8"
-            )
-
+        # A full disk must not keep the stack from coming down below.
         try:
+            (run_dir_host / "host_stats.json").write_text(
+                json.dumps(stats, indent=2) + "\n", encoding="utf-8"
+            )
+            if readback is not None:
+                condition = ConditionJson(
+                    condition_id=cell.condition_id,
+                    profile=cell.profile,
+                    rep=cell.rep,
+                    params=cell.params,
+                    readback={"rover": readback.rover, "base": readback.base},
+                    t_start_ns=t_start_ns,
+                    t_warm_ns=t_warm_ns,
+                    t_end_ns=t_end_ns,
+                    backend=backend.name,
+                    git_sha=ctx.git_sha,
+                    image_id=ctx.image_id,
+                    seed=ctx.seed,
+                    variant=cell.variant,
+                    params_override=cell.params_override,
+                    networks=cell.networks,
+                    events=cell.events,
+                )
+                (private_dir / "condition.json").write_text(
+                    condition.model_dump_json(indent=2) + "\n", encoding="utf-8"
+                )
             store_cell(run_dir_host, private_dir, out_dir, done=finished)
         except OSError as exc:
             finished = False

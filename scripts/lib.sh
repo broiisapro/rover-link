@@ -16,6 +16,11 @@
 #   RLS_STOP_S            how long an interrupted command may take to clean up (90)
 
 MAX_LOAD=5
+# A result does not count when the load went above this, for cells and commands alike.
+MAX_PEAK=8
+# A minute of measuring leaves about 80 MB behind, and an image takes a few GB.
+FREE_TO_START_GB=15
+FREE_TO_GO_ON_GB=5
 RLS_POLL_S="${RLS_POLL_S:-30}"
 RLS_WAIT_MAX_S="${RLS_WAIT_MAX_S:-1800}"
 RLS_SAMPLE_S="${RLS_SAMPLE_S:-10}"
@@ -79,6 +84,13 @@ wait_quiet() { # wait_quiet <what for>: fails when the longest wait is over
     say "$1: waiting, the load is ${load:-unknown} and must be below $MAX_LOAD ($waited s so far)"
     nap "$RLS_POLL_S"
   done
+}
+
+free_gb() { # free_gb <path>: whole GB free on the disk of a path, which may not exist yet
+  local path="$1" free
+  while [ ! -d "$path" ]; do path="$(dirname "$path")"; done
+  free="$(df -Pk "$path" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { printf "%d", $4 / 1048576 }')"
+  printf '%s\n' "${free:-0}"
 }
 
 highest() { # highest <file with one load per line>

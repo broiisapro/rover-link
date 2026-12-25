@@ -134,6 +134,8 @@ FAKES = {
     "make": MAKE,
     "uv": UV,
     "rover-link": ROVER_LINK,
+    # Only the number matters: free kilobytes in the fourth column of the second line.
+    "df": 'echo "Filesystem 1024-blocks Used Available"; echo "/dev/x 9 9 $(<"$FAKE/free")"\n',
     "caffeinate": 'echo "caffeinate $*" >> "$FAKE/calls"\n',
 }
 
@@ -158,6 +160,7 @@ def install_fakes(tmp_path: Path, fakes: dict[str, str]) -> dict[str, str]:
     (fake / "stacks").mkdir(parents=True)
     (fake / "calls").touch()
     (fake / "loads").write_text("1.50\n")
+    (fake / "free").write_text("50000000")
     (fake / "gates").write_text("PASS G1 fine\nGATES: 1/1 PASSED\n")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -195,6 +198,7 @@ def repo(tmp_path_factory) -> Path:
     files["configs/sweeps/broken.yaml"] = MATRIX.replace("duration_s", "duration")
     files["configs/gates/gates.yaml"] = GATES
     files["configs/gates/broken.yaml"] = GATES.replace("teleop_p95_ms", "teleop_p95")
+    files["configs/gates/misspelt.yaml"] = GATES.replace("condition: a", "scop: x, condition: a")
     files["configs/gates/other.yaml"] = GATES.replace("condition: a", "condition: z") + (
         '  - {id: G2, bypass: {failsafe_ms: {op: "<=", value: 600}}}\n'
     )
@@ -568,6 +572,7 @@ def test_a_bad_list_is_refused_before_anything_runs(session):
     [
         (sweep_block("two", gates="configs/gates/no.yaml"), "configs/gates/no.yaml does not exist"),
         (sweep_block("two", gates="configs/gates/broken.yaml"), "'teleop_p95' is not a column"),
+        (sweep_block("two", gates="configs/gates/misspelt.yaml"), "checks.0.scop: Extra inputs"),
         (sweep_block("two", gate="configs/gates/gates.yaml"), "gate: Extra inputs"),
         (sweep_block("two", compose=["docker/no.yaml"]), "docker/no.yaml does not exist"),
         ({"name": "two", "sweep": "a/../../two.yaml", "reps": 1}, "stay inside the repository"),
@@ -668,6 +673,83 @@ def test_a_session_never_mixes_two_versions(session):
     assert "no longer the image" in session.run("--resume").stderr
     session.blocks(sweep_block("one"))
     assert "the list is not the one" in session.run("--resume").stderr
+
+
+def test_a_command_on_a_busy_machine_is_pointed_out(session):
+    """The load is known to be low only before it starts. A blackout check at 91 says nothing."""
+    busy = 'echo {} > "$FAKE/loads"; sleep 0.6; echo 1.50 > "$FAKE/loads"'
+    session.planned(
+        {"name": "loud", "command": busy.format("91.00"), "minutes": 1},
+        {"name": "calm", "command": busy.format("7.90"), "minutes": 1},
+        sweep_block("one"),
+        # Working out tables is allowed to be work.
+        {"name": "tables", "command": busy.format("91.00"), "minutes": 1, "reads": ["one"]},
+    )
+    assert session.run().returncode == 0
+    assert "- loud: ran on a busy machine (load up to 91.00)" in session.summary()
+    assert session.summary().count("ran on a busy machine") == 1
+    assert "Not everything is fine" in session.summary()
+
+
+def test_a_session_needs_free_space(session):
+    session.planned(
+        {"name": "fills", "command": 'echo 4000000 > "$FAKE/free"', "minutes": 1},
+        sweep_block("one"),
+    )
+    (session.fake / "free").write_text("14000000")
+    result = session.run()
+    assert result.returncode == 2
+    assert "REFUSED: 13 GB free" in result.stderr and "needs 15" in result.stderr
+    assert not session.out.exists() and not session.work.exists()
+
+    (session.fake / "free").write_text("50000000")
+    assert session.run().returncode == 1
+    assert session.results() == [("fills", "ok"), ("one", "not run")]
+    assert "- one: not run: only 3 GB free" in session.summary()
+
+    # Less than for a new session is enough to go on.
+    (session.fake / "free").write_text("6000000")
+    assert session.run("--resume").returncode == 0
+    assert session.results()[2:] == [("one", "ok")]
+
+
+def test_a_block_whose_line_was_lost_runs_again(session):
+    """A full disk can lose the line in the history and still leave the marker."""
+    session.planned({"name": "a", "command": "echo ran >> $FAKE/calls", "minutes": 1})
+    assert session.run().returncode == 0
+    (session.out / "blocks.tsv").write_text("")
+    result = session.run("--resume")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert session.results() == [("a", "ok")]
+    assert len(session.calls("ran")) == 2
+
+
+def test_an_empty_saved_setting_is_refused(session):
+    """Without a project name Compose takes the folder's, which is the everyday stack."""
+    session.planned({"name": "a", "command": "echo ran >> $FAKE/calls", "minutes": 1})
+    assert session.run().returncode == 0
+    (session.work / "state/project").write_text("")
+    result = session.run("--resume")
+    assert result.returncode == 2
+    assert "the saved project of this session is empty" in result.stderr
+
+
+def test_there_has_to_be_a_session_to_resume(session):
+    session.planned({"name": "a", "command": "true", "minutes": 1})
+    result = session.run("--resume")
+    assert result.returncode == 2
+    assert f"there is no session in {session.out} to resume" in result.stderr
+    assert not session.out.exists() and not session.work.exists()
+
+
+def test_cells_that_cannot_be_counted_are_missing(tmp_path):
+    """A failed write once put a load into the number of cells, and the block was "ok"."""
+    script = (ROOT / "scripts" / "quiet-session.sh").read_text()
+    body = script[script.index("count_cells() {") :]
+    body = body[: body.index("\n}\n") + 3]
+    shell = body + '\ngrep() { printf "2\\n1.50\\n"; }\ncount_cells\necho "[$DONE_CELLS]"'
+    done = subprocess.run(["bash", "-c", shell], capture_output=True, text=True)
+    assert done.stdout == "[0]\n"
 
 
 FAKE_DATE = r"""#!/bin/bash
