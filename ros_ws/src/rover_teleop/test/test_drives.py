@@ -20,7 +20,7 @@ NAMED = ("out_and_back_600m", "ridge_occlusion", "crater_descent", "out_of_range
 SEEDS = (0, 1, 7, 42, 1234)
 SECOND = 1_000_000_000
 
-#: The default drive as every published measurement ran it.
+#: The default drive as its first version had it.
 DEFAULT_SEGMENTS = (
     Segment(6.0, 0.5, 0.0),
     Segment(3.0, 0.3, 0.6),

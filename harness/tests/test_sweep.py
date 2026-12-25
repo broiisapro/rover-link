@@ -572,6 +572,33 @@ def test_failing_cell_is_recorded_and_sweep_continues(tmp_path, capsys):
     assert (factory.out_root / cells[2].relpath() / "done.marker").is_file()
 
 
+@pytest.mark.parametrize("name", ["host_stats.json", "condition.json"])
+def test_a_full_disk_fails_the_cell_and_brings_the_stack_down(tmp_path, monkeypatch, name):
+    factory = ContextFactory(tmp_path)
+    cells = expand_cells(load_matrix(QUICK), reps=1)[:2]
+    write, failures = Path.write_text, []
+
+    def full_once(path, *args, **kwargs):
+        if path.name == name and not failures:
+            failures.append(path)
+            raise OSError(28, "No space left on device")
+        return write(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", full_once)
+    downs = []
+    run_compose = factory.compose.run_compose
+
+    def seen(*args, **kwargs):
+        downs.append(args[0])
+        return run_compose(*args, **kwargs)
+
+    monkeypatch.setattr(factory.compose, "run_compose", seen)
+
+    assert run_cells(factory.context(), cells) == 1
+    assert failures and not (factory.out_root / cells[0].relpath() / "done.marker").exists()
+    assert downs.count("down") >= 2
+
+
 def test_stop_bags_kills_after_timeout(tmp_path):
     factory = ContextFactory(tmp_path, stubborn_bag=True)
     ctx = factory.context()

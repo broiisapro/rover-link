@@ -649,7 +649,8 @@ def render_page(
     _require_published(directory)
     rows = publish.read_summary(directory)
     bypass = report.read_bypass(directory)
-    reps = report.meta_count(report.read_meta(directory), "reps")
+    meta = report.read_meta(directory)
+    reps = report.meta_count(meta, "reps")
     try:
         resume = report.render_resume_line(rows, bypass)
     except ValueError as exc:
@@ -657,8 +658,9 @@ def render_page(
 
     resolved_version = version or sdk_version()
     viewer_src = viewer_url(base_url, resolved_version)
+    label = f"{publish.WORK_IN_PROGRESS} " if (meta or {}).get("unfit") else ""
     table_note = (
-        f"Medians over {reps} repetition{'s' if reps != 1 else ''} per cell, "
+        f"{label}Medians over {reps} repetition{'s' if reps != 1 else ''} per cell, "
         "for every condition in the published sweep. Every row is emulated."
     )
     viewer_note = (

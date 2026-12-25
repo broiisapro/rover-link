@@ -444,7 +444,7 @@ def test_publish_copies_the_artifacts_and_the_plots(sweep_tree: Path, tmp_path: 
 
     assert result.rows == 12
     assert result.out_dir == out
-    for name in ("summary.csv", "report.md", "meta.json", "bypass.json"):
+    for name in ("summary.csv", "report.md", "bypass.json"):
         assert (out / name).read_bytes() == (sweep_tree / name).read_bytes()
     for name in publish.PLOT_FILES:
         assert (out / "plots" / name).read_bytes() == (sweep_tree / "plots" / name).read_bytes()
@@ -455,6 +455,19 @@ def test_publish_copies_the_artifacts_and_the_plots(sweep_tree: Path, tmp_path: 
         "bypass.json",
         *(f"plots/{name}" for name in publish.PLOT_FILES),
     }
+
+
+def test_a_set_published_in_spite_of_problems_says_so(sweep_tree: Path, tmp_path: Path) -> None:
+    out = tmp_path / "published"
+    publish.publish(
+        sweep_tree, out, matrix_path=QUICK_MATRIX, allow_partial=True, repo_root=REPO_ROOT
+    )
+
+    problems = publish.read_meta(out)["unfit"]
+    assert any(line.startswith("only 1 repetition") for line in problems)
+    block = publish.render_block(out, gates_path=GATES)
+    assert "**Work in progress, not a result.** Median over 1 repetition" in block
+    assert "unfit" not in publish.read_meta(sweep_tree)
 
 
 def test_publish_removes_a_stale_bypass_file(tmp_path: Path) -> None:

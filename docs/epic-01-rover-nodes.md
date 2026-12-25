@@ -35,7 +35,7 @@ restarts that window. While not `ARMED`, commanded velocity is zero.
 The same file holds named drives under `drives`, for runs where the rover's
 position decides what the link does. `driver_node`'s `teleop_profile` parameter
 picks one at startup; empty, the default, runs the unnamed loop above, which is
-what every published number was measured with. A named drive runs once and then
+what the sweeps use unless a scenario names another. A named drive runs once and then
 commands zero.
 
 | Drive | Nominal path | Length |
@@ -198,11 +198,12 @@ outage stays behind the plan by the distance it missed.
   host a delivery gap above 500 ms trips the failsafe (one 730 ms gap observed
   while other builds and CI shared the machine); it re-arms automatically, and
   published sweeps run solo.
-- `estop_events.jsonl` can legitimately be empty on a clean start; consumers
-  must not require events, only validate those that exist.
-- The governor paced `science_rate_kbps` to 41-56 kbit/s on a clean-but-loaded
-  link while the reserve is 275; whether that estimate is intended is Epic 03's
-  tuning question, not a rover-node property.
+- `estop_events.jsonl` is never empty after a start: the rover starts with the
+  failsafe engaged, so a clean start logs `failsafe_engaged` and, about a second
+  after the heartbeats begin, `failsafe_rearmed`. Neither is a lost link.
+- The governor once paced `science_rate_kbps` to 41-56 kbit/s on a clean link.
+  That was a fault of its first capacity estimate and is fixed; Epic 03's
+  correction note has the cause.
 - The battery model is a documented linear drain with no recharge, persistence
   or low-battery behaviour; nothing consumes it yet.
 - Video, link-monitor and dashboard nodes are other epics; `sim_node` does not

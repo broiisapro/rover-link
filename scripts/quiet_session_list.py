@@ -19,6 +19,7 @@ import yaml
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 from rover_link_harness import sweep
 from rover_link_harness.failover import FAILOVER_COLUMNS
+from rover_link_harness.gates import load_gates
 from rover_link_harness.schemas import SUMMARY_COLUMNS
 
 # Starting and stopping the stack around one cell, measured on the Mac.
@@ -193,7 +194,12 @@ def check_gates(block: SweepBlock, cells: list[sweep.CellSpec]) -> list[str]:
         raise ListError(f"{path} does not load: it needs a list called 'gates'")
     if data.get("agg", "median") != "median":
         raise ListError(f"{path}: unknown agg {data['agg']!r}")
-    return [note for gate in data["gates"] for note in check_gate(gate, block, cells)]
+    notes = [note for gate in data["gates"] for note in check_gate(gate, block, cells)]
+    try:
+        load_gates(path)
+    except ValueError as exc:
+        raise ListError(str(exc)) from None
+    return notes
 
 
 def check_overlays(block: SweepBlock) -> None:

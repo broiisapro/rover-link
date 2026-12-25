@@ -7,7 +7,9 @@ columns are used like those of ``summary.csv``. Checks select rows by condition 
 aggregate a column over reps (median) or apply the comparison to every selected
 row, and optionally compare against another profile. NaN anywhere in the data a
 check uses fails that check; gates print one line each and the run exits 0 only
-when every gate passes.
+when every gate passes. A file with an unknown key or an empty list is refused. The
+line before the total says how many cells there are and how many were contended (the
+machine was busy, or nobody knows). It changes no gate.
 
 A check with ``rows: <n>`` fails when it selects another number of rows, for
 sweeps in which a missing cell must not go unnoticed.
@@ -29,10 +31,11 @@ import json
 import math
 from pathlib import Path
 from statistics import median
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from rover_link_harness.failover import FAILOVER_FILE
 
@@ -51,6 +54,67 @@ DELIVERY_FOR_METRIC = {
     "teleop_p95_ms": "teleop_delivery",
     "science_p95_ms": "science_delivery",
 }
+
+
+Operator = Literal["between", "<", "<=", ">", ">=", "==", "!="]
+
+
+class _Strict(BaseModel):
+    # A misspelt key would otherwise switch off a part of the check without a word.
+    model_config = ConfigDict(extra="forbid")
+
+
+class Limit(_Strict):
+    op: Operator
+    value: Any
+
+
+class Check(_Strict):
+    column: str
+    op: Operator
+    value: Any = None
+    other_profile: str | None = None
+    condition: str | None = None
+    profile: str | None = None
+    scope: Literal["reps", "every_row"] = "reps"
+    rows: int | None = None
+
+    @model_validator(mode="after")
+    def _one_thing_to_compare_with(self) -> Check:
+        if (self.value is None) == (self.other_profile is None):
+            raise ValueError("needs either value or other_profile")
+        return self
+
+
+class Gate(_Strict):
+    id: str
+    title: str | None = None
+    checks: list[Check] | None = Field(default=None, min_length=1)
+    bypass: dict[str, Limit] | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _one_kind(self) -> Gate:
+        if (self.checks is None) == (self.bypass is None):
+            raise ValueError("needs either checks or bypass")
+        return self
+
+
+class GatesFile(_Strict):
+    agg: Literal["median"] = "median"
+    gates: list[Gate] = Field(min_length=1)
+
+
+def load_gates(path: Path) -> dict:
+    """The content of a gates file; ValueError when a part of it would not be used."""
+    config = yaml.safe_load(path.read_text())
+    try:
+        GatesFile.model_validate(config)
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in exc.errors()
+        )
+        raise ValueError(f"{path}: {problems}") from None
+    return config
 
 
 def _is_nan(value: Any) -> bool:
@@ -246,7 +310,7 @@ def evaluate(gates_path: Path, directory: Path) -> tuple[int, list[str]]:
     summary_path = directory / SUMMARY_FILE
     if not summary_path.exists():
         raise ValueError(f"{summary_path} not found")
-    config = yaml.safe_load(gates_path.read_text())
+    config = load_gates(gates_path)
     rows = read_rows(directory)
     agg = config.get("agg", "median")
 
@@ -267,6 +331,8 @@ def evaluate(gates_path: Path, directory: Path) -> tuple[int, list[str]]:
         lines.append(f"{'PASS' if ok else 'FAIL'} {gate['id']} {detail}")
         passed += int(ok)
 
+    busy = sum(str(row.get("contended")) != "False" for row in rows)
+    lines.append(f"CELLS: {len(rows)} measured, {busy} of them contended")
     total = len(config["gates"])
     lines.append(f"GATES: {passed}/{total} PASSED")
     return (0 if passed == total else 1), lines
