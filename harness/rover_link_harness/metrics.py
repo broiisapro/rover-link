@@ -234,6 +234,15 @@ def router_restarts(cell_dir: Path) -> int:
     )
 
 
+def router_exit(cell_dir: Path) -> str | None:
+    """Which router ended without being asked to. It stays down for the rest of the cell."""
+    for side in ("rover", "base"):
+        for event in _read_jsonl(cell_dir / side / "zenoh_events.jsonl"):
+            if event["event"] == "router_exited":
+                return f"the router on {side} ended by itself with code {event.get('code')}"
+    return None
+
+
 def is_contended(cell_dir: Path) -> bool:
     """Whether the machine was too busy for a result, or nobody knows that it wasn't."""
     load = (_host_stats(cell_dir) or {}).get("load_avg_max")
