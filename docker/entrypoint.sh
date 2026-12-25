@@ -138,6 +138,7 @@ PY
 # log the transport open/close lines the scraper below matches. When the router
 # exits it is started again only if the scraper asked for that.
 : >"$router_log"
+# shellcheck disable=SC2016 # the inner shell expands these, not this one
 RUST_LOG="${RUST_LOG:-zenoh_transport=debug,zenoh=info}" \
 ZENOH_ROUTER_CONFIG_URI="$live_config" \
 ZENOH_CONFIG_OVERRIDE="$router_override" \
@@ -286,6 +287,7 @@ if [ -n "${RL_EXTRA_LAUNCH:-}" ]; then
   fi
 fi
 
+# shellcheck disable=SC2329 # the trap below calls it
 forward_sigint() {
   kill -INT "$launch_pid" 2>/dev/null || true
   if [ -n "$extra_pid" ]; then
