@@ -92,6 +92,8 @@ class StreamReceiver:
         self._decoder_message_count = 0
         self._decoder_lost_ns: int | None = None
         self.unknown_codec_count = 0
+        # The newest frame that a decoder can start from.
+        self._last_answer_seq = 0
         self._pending: dict[int, _Pending] = {}
         self._next_index = 0
         self._assembler = ShardAssembler()
@@ -173,6 +175,8 @@ class StreamReceiver:
                 self._log_info(f"duplicate video frame_seq={frame_seq}; ignoring the copy")
             return
 
+        if answer:
+            self._last_answer_seq = frame_seq
         # A new decoder has none of the pictures that this frame may build on.
         after_break |= self._decoder is None or self._decoder.codec != codec
         pending = _Pending(frame_seq, keyframe, int(t_recv_ns), recovery, shards, after_break)
@@ -242,6 +246,7 @@ class StreamReceiver:
         self._stats.restart(since_ns)
         self._requester = KeyframeRequester()
         self._dedupe = DuplicateFilter()
+        self._last_answer_seq = 0
 
     def _request(self, request: KeyframeRequest | None) -> None:
         if request is not None and self._send_request is not None:
@@ -265,6 +270,7 @@ class StreamReceiver:
         return self._decoder is not None
 
     def _complete_until(self, picture: Any) -> None:
+        failed = [p.frame_seq for i, p in self._pending.items() if i < picture.pts_index]
         self._fail_pending(lambda index, _: index < picture.pts_index)
         pending = self._pending.pop(picture.pts_index, None)
         if pending is None:
@@ -275,6 +281,11 @@ class StreamReceiver:
         self._complete(pending, decode_ok=clean, t_decoded_ns=picture.t_decoded_ns)
         if clean:
             self.latest_picture = picture
+        else:
+            failed.append(pending.frame_seq)
+        # What follows a failed frame is hidden, unless a keyframe came since.
+        if failed and max(failed) >= self._last_answer_seq:
+            self._request(self._requester.on_break(self.last_recv_ns))
 
     def _fail_pending(self, matches: Callable[[int, _Pending], bool]) -> None:
         for index in sorted(i for i, p in self._pending.items() if matches(i, p)):

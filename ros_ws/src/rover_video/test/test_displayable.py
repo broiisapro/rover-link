@@ -39,7 +39,8 @@ def test_decode_failure_is_not_displayable() -> None:
     tracker = DisplayableTracker()
     assert tracker.update(1, keyframe=True, decode_ok=True) is True
     assert tracker.update(2, keyframe=False, decode_ok=False) is False
-    assert tracker.update(3, keyframe=False, decode_ok=True) is True
+    # Frame 3 is predicted from the frame that failed.
+    assert tracker.update(3, keyframe=False, decode_ok=True) is False
 
 
 def test_keyframe_that_fails_to_decode_does_not_become_displayable() -> None:
@@ -47,7 +48,8 @@ def test_keyframe_that_fails_to_decode_does_not_become_displayable() -> None:
     assert tracker.update(1, keyframe=True, decode_ok=True) is True
     assert tracker.update(3, keyframe=False, decode_ok=True) is False
     assert tracker.update(4, keyframe=True, decode_ok=False) is False
-    assert tracker.update(5, keyframe=False, decode_ok=True) is True
+    assert tracker.update(5, keyframe=False, decode_ok=True) is False
+    assert tracker.update(6, keyframe=True, decode_ok=True) is True
 
 
 def test_duplicates_are_never_displayable_and_keep_the_gap_state() -> None:
@@ -147,15 +149,20 @@ def test_a_failed_frame_without_a_gap_hides_what_was_built_on_it() -> None:
     assert shown == [2, 3, 4, 5, 6, 7, 13, 14, 15]
 
 
-def test_a_failed_frame_before_the_first_cycle_counts_once_the_cycle_starts() -> None:
+def test_a_failed_frame_before_the_first_cycle_waits_for_that_cycle() -> None:
     tracker = _refreshing_tracker()
     shown = _feed(tracker, range(2, 12), starts=(5,), failed=(3,))
-    assert shown == [2, 4, 8, 9, 10, 11]
+    assert shown == [2, 8, 9, 10, 11]
 
 
-def test_with_keyframes_a_failed_frame_hides_only_itself() -> None:
-    tracker = _refreshing_tracker()
-    assert _feed(tracker, range(2, 8), failed=(4,)) == [2, 3, 5, 6, 7]
+def test_a_failed_frame_hides_the_rest_until_the_next_good_keyframe() -> None:
+    tracker = DisplayableTracker()
+    assert tracker.update(1, keyframe=True, decode_ok=True) is True
+    assert _feed(tracker, range(2, 8), failed=(4,)) == [2, 3]
+    assert tracker.update(8, keyframe=True, decode_ok=False) is False
+    assert _feed(tracker, [9, 10]) == []
+    assert tracker.update(11, keyframe=True, decode_ok=True) is True
+    assert _feed(tracker, [12, 13]) == [12, 13]
 
 
 def test_an_idr_ends_the_wait_in_the_middle_of_a_cycle() -> None:

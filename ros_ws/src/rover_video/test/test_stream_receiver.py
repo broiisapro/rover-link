@@ -675,3 +675,30 @@ def test_a_shard_with_an_unknown_codec_is_dropped_with_one_warning() -> None:
     assert len(harness.warnings) == 1
     assert harness.receiver.unknown_codec_count == 2
     assert harness.receiver.report(START_NS + 1_000_000_000).video_rx_kbps > 0
+
+
+def test_a_frame_that_fails_to_decode_hides_the_rest_and_asks_for_a_keyframe() -> None:
+    keyframe, delta = _keyframe_and_next()
+    harness = Harness()
+    harness.receive(1, keyframe, "h264", True)
+    harness.requests.clear()
+    harness.decoders[0].skip = {1}  # the second frame
+    for seq in range(2, 6):
+        harness.receive(seq, delta, "h264", False)
+    assert len(harness.requests) == 1
+    harness.receive(6, keyframe, "h264", True)
+    harness.receive(7, delta, "h264", False)
+    assert harness.displayable() == {seq: seq in (1, 6, 7) for seq in range(1, 8)}
+    assert len(harness.requests) == 1
+
+
+def test_a_failure_from_before_a_newer_keyframe_asks_for_nothing() -> None:
+    keyframe, delta = _keyframe_and_next()
+    harness = Harness()
+    harness.receive(1, keyframe, "h264", True)
+    harness.requests.clear()
+    harness.decoders[0].skip = {1}
+    harness.receive(2, delta, "h264", False)
+    harness.receive(3, keyframe, "h264", True)
+    assert harness.displayable() == {1: True, 2: False, 3: True}
+    assert harness.requests == []

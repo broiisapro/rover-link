@@ -114,7 +114,11 @@ class KeyframeRequester:
         return None
 
     def on_break(self, t_ns: int) -> KeyframeRequest | None:
-        """Ask for a keyframe although no number is missing, unless one was asked for."""
+        """Ask for a keyframe although no number is missing, unless one was asked for.
+
+        For a frame that did not decode, and after a decoder or encoder that
+        started again.
+        """
         if self._waiting:
             return None
         self._waiting = True
