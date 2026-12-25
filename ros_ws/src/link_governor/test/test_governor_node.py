@@ -15,9 +15,12 @@ import pytest
 import rclpy
 import yaml
 from link_governor import governor_node
+from link_governor.science import OTHER_TRAFFIC_KBPS
 from link_governor.settings import GovernorSettings
+from rclpy.clock import ClockType
 from rclpy.exceptions import ParameterException
 from rclpy.node import Node
+from rover_link_msgs.msg import LinkQuality, ReceiverReport
 
 PARAMS = Path(__file__).resolve().parents[1] / "config" / "params.yaml"
 
@@ -25,7 +28,9 @@ PARAMS = Path(__file__).resolve().parents[1] / "config" / "params.yaml"
 @pytest.fixture
 def ros(monkeypatch):
     """A node without middleware; ``overrides`` plays the parameter file."""
-    state = SimpleNamespace(overrides={}, declared={}, errors=[], infos=[], published=[], heard={})
+    state = SimpleNamespace(
+        overrides={}, declared={}, errors=[], infos=[], published=[], heard={}, timers=[]
+    )
 
     def declare_parameter(_self, name, default, descriptor):
         value = state.overrides.get(name, default)
@@ -51,7 +56,11 @@ def ros(monkeypatch):
             {topic: (callback, options)}
         ),
     )
-    monkeypatch.setattr(Node, "create_timer", lambda *_args: None)
+    monkeypatch.setattr(
+        Node,
+        "create_timer",
+        lambda _self, _period_s, _callback, clock=None: state.timers.append(clock),
+    )
     monkeypatch.setattr(governor_node, "AsyncParameterClient", lambda *_args: None)
     monkeypatch.setattr(rclpy, "shutdown", lambda: None)
     return state
@@ -89,7 +98,7 @@ def test_the_science_floor_listens_only_when_it_is_on(ros):
         SimpleNamespace(payload=bytes(32768), t_sent_ns=stamp - 100_000_000)
     )
     ros.heard[governor_node.BASE_QUALITY_TOPIC][0](SimpleNamespace(rx_kbps=400.0))
-    now_s = governor_node.now_ns() / 1e9
+    now_s = governor_node.time.monotonic()
     hold = node.runner.core.science.update(100.0, now_s, rate_kbps=275.0)
     assert hold.waiting
     assert hold.floor_kbps == 275.0
@@ -100,6 +109,73 @@ def test_the_science_floor_listens_only_when_it_is_on(ros):
         )
     hold = node.runner.core.science.update(100.0, now_s + 1.0, rate_kbps=275.0)
     assert hold.floor_kbps < 100.0
+
+
+def _decisions(ros, monkeypatch, science_kbps, set_back_s) -> list[tuple[int, float, float]]:
+    """Bitrate, science rate and video's share in ten good seconds and a minute of 50 % loss.
+
+    The clock is set in between. ``science_kbps`` arrives at the base from then on,
+    of the 262 that are sent. After 40 s science stops, and with it the base's link
+    reports; after 60 s the video receiver's reports stop as well.
+    """
+    clock = SimpleNamespace(wall_ns=1_790_000_000 * 10**9, steady_s=50.0)
+    monkeypatch.setattr(governor_node, "now_ns", lambda: clock.wall_ns)
+    monkeypatch.setattr(governor_node.time, "monotonic", lambda: clock.steady_s)
+    absent = SimpleNamespace(services_are_ready=lambda: False)
+    monkeypatch.setattr(governor_node, "AsyncParameterClient", lambda *_args: absent)
+    ros.overrides = {"science_floor": True}
+    node = governor_node.GovernorNode()
+    decisions = []
+    for second in range(70):
+        clock.wall_ns += 10**9
+        clock.steady_s += 1.0
+        if second == 10:
+            clock.wall_ns -= round(set_back_s * 1e9)
+        report = ReceiverReport(
+            window_s=2.0,
+            video_rx_kbps=2000.0,
+            total_rx_kbps=2000.0,
+            frame_loss_pct=0.0 if second < 10 else 50.0,
+            packet_loss_pct=float("nan"),
+        )
+        if second < 60:
+            ros.heard[governor_node.REPORT_TOPIC][0](report)
+        ros.heard[governor_node.QUALITY_TOPIC][0](LinkQuality(rtt_p50_ms=20.0, rx_kbps=2000.0))
+        if second < 40:
+            sample = SimpleNamespace(payload=bytes(32768), t_sent_ns=clock.wall_ns - 100_000_000)
+            ros.heard[governor_node.SCIENCE_TOPIC][0](sample)
+            arrived = 2000.0 + OTHER_TRAFFIC_KBPS + (262.0 if second < 10 else science_kbps)
+            ros.heard[governor_node.BASE_QUALITY_TOPIC][0](SimpleNamespace(rx_kbps=arrived))
+        node._tick()
+        core = node.runner.core
+        decisions.append(
+            (core.abr.current_kbps, core._science_rate_kbps, round(core._video_share_kbps, 6))
+        )
+    return decisions
+
+
+@pytest.mark.parametrize("set_back_s", [3.0, 3600.0, -3600.0])
+@pytest.mark.parametrize("science_kbps", [130.0, 262.0], ids=["science-queues", "science-arrives"])
+def test_setting_the_clock_changes_no_decision(ros, monkeypatch, science_kbps, set_back_s):
+    untouched = _decisions(ros, monkeypatch, science_kbps, 0.0)
+    bitrates, science, video = zip(*untouched, strict=True)
+    assert bitrates[9] > 1500 and bitrates[-1] == 150
+    if science_kbps < 262.0:
+        assert science[39] < 0.9 * science[9]  # it follows what arrives
+        assert science[55] == science[9]  # and nothing once the reports stop
+    else:
+        assert video[55] > video[39]  # quiet science leaves its share
+    assert video[-1] < 0.8 * video[55]  # a silent receiver is a sign of congestion
+    assert _decisions(ros, monkeypatch, science_kbps, set_back_s) == untouched
+
+
+def test_no_timer_stands_still_while_the_clock_is_behind(ros, monkeypatch, tmp_path):
+    monkeypatch.setenv("RL_PROFILE", "tuned-dual")
+    monkeypatch.setenv("RL_RUN_DIR", str(tmp_path))
+    monkeypatch.setenv("RL_SIDE", "rover")
+    governor_node.GovernorNode()
+    assert len(ros.timers) == 5
+    assert {getattr(clock, "clock_type", None) for clock in ros.timers} == {ClockType.STEADY_TIME}
 
 
 class Dual:

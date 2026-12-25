@@ -28,6 +28,7 @@ import time
 
 import rclpy
 from rcl_interfaces.msg import ParameterDescriptor
+from rclpy.clock import Clock, ClockType
 from rclpy.exceptions import ParameterException
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
@@ -103,6 +104,11 @@ class RosGovernorPublisher:
         self._bitrate_pub.publish(msg)
 
 
+def steady_clock() -> Clock:
+    """For timers: one on the wall clock stands still for as long as that was set back."""
+    return Clock(clock_type=ClockType.STEADY_TIME)
+
+
 class RosParameterSink:
     """Sets one parameter on one remote node, retrying until it is accepted.
 
@@ -117,7 +123,7 @@ class RosParameterSink:
         self._log = log
         self._pending: tuple[str, float] | None = None
         self._logged_failure = False
-        node.create_timer(retry_period_s, self._retry)
+        node.create_timer(retry_period_s, self._retry, clock=steady_clock())
 
     def ready(self) -> bool:
         return self._client.services_are_ready()
@@ -205,8 +211,9 @@ class GovernorNode(Node):
         )
         self._report: ReceiverReport | None = None
         self._link: LinkQuality | None = None
-        self._report_t_ns: int | None = None
+        self._report_s: float | None = None
 
+        steady = steady_clock()
         qos = profile_for(TopicClass.LINK, profile)
         self.create_subscription(ReceiverReport, REPORT_TOPIC, self._on_report, qos)
         self.create_subscription(LinkQuality, QUALITY_TOPIC, self._on_link, qos)
@@ -235,8 +242,8 @@ class GovernorNode(Node):
                 self._on_radio_health,
                 profile_for(TopicClass.LINK, profile, RADIO_HEALTH_TOPIC),
             )
-            self.create_timer(TICK_PERIOD_S, self._mode_tick)
-        self.create_timer(TICK_PERIOD_S, self._tick)
+            self.create_timer(TICK_PERIOD_S, self._mode_tick, clock=steady)
+        self.create_timer(TICK_PERIOD_S, self._tick, clock=steady)
 
         # The encoder starts from its own parameter default, and the first
         # regular tick cannot run until a receiver report and a link sample
@@ -244,9 +251,8 @@ class GovernorNode(Node):
         # at a fast rate until that tick, so the stream never runs at the old
         # 2000 kbit/s default on the tuned profile.
         self._started = False
-        stamp = now_ns()
-        self.runner.publish_startup(now_s=stamp / 1e9, t_ns=stamp)
-        self._startup_timer = self.create_timer(STARTUP_PERIOD_S, self._startup_tick)
+        self.runner.publish_startup(now_s=time.monotonic(), t_ns=now_ns())
+        self._startup_timer = self.create_timer(STARTUP_PERIOD_S, self._startup_tick, clock=steady)
 
         if cfg.enabled:
             logger.info("governor active with the tuned budget")
@@ -263,21 +269,23 @@ class GovernorNode(Node):
     def _startup_tick(self) -> None:
         if self._started:
             return
-        stamp = now_ns()
-        self.runner.publish_startup(now_s=stamp / 1e9, t_ns=stamp)
+        self.runner.publish_startup(now_s=time.monotonic(), t_ns=now_ns())
 
     def _on_report(self, msg: ReceiverReport) -> None:
         self._report = msg
-        self._report_t_ns = now_ns()
+        self._report_s = time.monotonic()
 
     def _on_link(self, msg: LinkQuality) -> None:
         self._link = msg
 
     def _on_science(self, msg: ScienceSample) -> None:
-        self.runner.core.science.note_sample(len(msg.payload), msg.t_sent_ns / 1e9, now_ns() / 1e9)
+        now_s = time.monotonic()
+        # Both stamps are this machine's wall clock; only their difference is used.
+        age_s = (now_ns() - msg.t_sent_ns) / 1e9
+        self.runner.core.science.note_sample(len(msg.payload), now_s - age_s, now_s)
 
     def _on_base_link(self, msg: LinkQuality) -> None:
-        self.runner.core.science.note_arrivals(float(msg.rx_kbps), now_ns() / 1e9)
+        self.runner.core.science.note_arrivals(float(msg.rx_kbps), time.monotonic())
 
     def _on_radio_health(self, msg: RadioHealth) -> None:
         failover = self.runner.core.failover
@@ -324,12 +332,12 @@ class GovernorNode(Node):
         if self._startup_timer is not None:
             self._startup_timer.cancel()
             self._startup_timer = None
-        stamp = now_ns()
+        now_s = time.monotonic()
         # The governor ticks on a timer and reuses the last report, so it has
         # to measure how old that report is: a silent receiver is a congestion
         # signal, not a reason to hold the last estimate.
-        age_s = 0.0 if self._report_t_ns is None else max(0.0, (stamp - self._report_t_ns) / 1e9)
-        self.runner.tick(self._report, self._link, stamp / 1e9, stamp, report_age_s=age_s)
+        age_s = 0.0 if self._report_s is None else now_s - self._report_s
+        self.runner.tick(self._report, self._link, now_s, now_ns(), report_age_s=age_s)
 
 
 def main() -> None:
