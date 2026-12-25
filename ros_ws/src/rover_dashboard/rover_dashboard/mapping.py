@@ -242,8 +242,12 @@ class EntityMapper:
         total_bytes = sum(size for _, size in self._frame_bytes)
         return total_bytes * 8.0 / 1000.0 / (RATE_WINDOW_NS / 1e9)
 
-    def emit_class_rates(self, t_ns: int) -> None:
-        """Log one child series per class with its messages in the last second."""
+    def emit_rates(self, t_ns: int) -> None:
+        """What no message can say: how much arrived in the last second, or that nothing did.
+
+        One child series per class, and one point of 0 for the received bitrate
+        when full video has stopped.
+        """
         self._rec.set_time(TIMELINE, timestamp=wall_time(t_ns))
         for cls in TopicClass:
             events = self._class_times.setdefault(cls.value, deque())
@@ -251,6 +255,9 @@ class EntityMapper:
             while events and events[0] <= cutoff:
                 events.popleft()
             self._rec.log(f"/classes/rx_hz/{cls.value}", rr.Scalars([float(len(events))]))
+        # Reading the rate forgets the old frames, so this happens once per stop.
+        if self._frame_bytes and self.actual_kbps(t_ns) == 0.0:
+            self._rec.log("/video/bitrate/actual_kbps", rr.Scalars([0.0]))
 
     def _log_mode(self, entity_path: str, message: Any, attr: str, t_ns: int) -> None:
         """Log a mode with its reason; a new reason alone is not a change."""
@@ -321,7 +328,7 @@ class DashboardLogger:
                 self._apply(item)
             now = self._clock()
             if now >= self._next_tick_ns:
-                self._guard(lambda tick=now: self._mapper.emit_class_rates(tick), "class rates")
+                self._guard(lambda tick=now: self._mapper.emit_rates(tick), "rates")
                 self._next_tick_ns = now + RATE_WINDOW_NS
 
     def _apply(self, item: tuple[str, str, Any, int]) -> None:

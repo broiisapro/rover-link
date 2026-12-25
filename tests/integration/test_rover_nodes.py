@@ -168,8 +168,8 @@ def test_topic_rates_match_the_contract(stack):
 def test_streams_validate_against_frozen_schemas(stack):
     for side, names in STREAMS_BY_SIDE.items():
         for name in names:
-            minimum = 0 if name == "estop_events.jsonl" else 2
-            records = _wait_for_stream(stack.run_dir, side, name, lines=minimum, timeout_s=30.0)
+            # Two e-stop events as well: every start engages the failsafe and re-arms.
+            records = _wait_for_stream(stack.run_dir, side, name, lines=2, timeout_s=30.0)
             model = schemas.STREAMS[name]
             for record in records:
                 model.model_validate(record)

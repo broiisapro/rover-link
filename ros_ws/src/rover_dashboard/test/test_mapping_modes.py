@@ -159,3 +159,25 @@ def test_target_bitrate_comes_from_shards_too() -> None:
         mapper.handle("/rl/video/shard", "video", _shard(2, 500, bitrate_kbps=1500), T0 + index)
     assert recorder.path_count(path) == 1, "one point per frame, not per shard"
     assert recorder.scalar(path) == pytest.approx(1500.0)
+
+
+def test_the_received_bitrate_falls_to_zero_when_full_video_stops() -> None:
+    """Without a frame there is nobody else to say it: the last rate would stay on screen."""
+    recorder = FakeRecorder()
+    mapper = EntityMapper(recorder)
+    path = "/video/bitrate/actual_kbps"
+
+    mapper.emit_rates(T0)
+    assert recorder.path_count(path) == 0, "no curve before the first video"
+
+    mapper.handle("/rl/video/shard", "video", _shard(1, 500), T0)
+    mapper.emit_rates(T0 + 900_000_000)
+    assert recorder.path_count(path) == 1, "video of the last second still counts"
+
+    mapper.emit_rates(T0 + 1_900_000_000)
+    assert recorder.scalar(path) == 0.0
+    mapper.emit_rates(T0 + 2_900_000_000)
+    assert recorder.path_count(path) == 2, "one point is enough"
+
+    mapper.handle("/rl/video/shard", "video", _shard(2, 500), T0 + 3_000_000_000)
+    assert recorder.scalar(path) == pytest.approx(500 * 8 / 1000)
