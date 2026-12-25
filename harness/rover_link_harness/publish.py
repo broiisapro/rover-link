@@ -20,8 +20,9 @@ with ``summary.csv``. A bypass check has to have passed on an idle machine, on t
 commit and image of the sweep.
 Variants listed in the matrix (``tuned:<name>``) follow the same rules, but the
 resume line and both tables show only the profiles themselves.
-``--allow-partial`` publishes anyway; it exists for tests and for a clearly
-labelled work-in-progress set.
+``--allow-partial`` publishes anyway, for a work-in-progress set. The published
+``meta.json`` then lists the problems as ``unfit``, and the README block and the
+page say that it is not a result.
 
 ``later`` does the same for a phase after the first: ``failover``, ``fec``,
 ``handoff`` or ``realism``. It copies what that phase's section of the demo page
@@ -38,6 +39,7 @@ without writing to it.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import shutil
 import sys
@@ -74,6 +76,7 @@ END_MARKER = "<!-- results:end -->"
 MIN_REPS = 3
 # What a sweep writes when it could not find out its commit or image.
 UNKNOWN = "unknown"
+WORK_IN_PROGRESS = "Work in progress, not a result."
 DEFAULT_MATRIX = Path("configs") / "sweeps" / "full.yaml"
 DEFAULT_GATES = Path("configs") / "gates" / "phase1.yaml"
 PROFILES: tuple[str, ...] = ("baseline", "tuned")
@@ -293,11 +296,11 @@ def publish(
     matrix = load_matrix(matrix_file)
     rows = read_summary(source)
     meta = read_meta(source) or {}
-    problems = check_publication(rows, meta, matrix, allow_partial=allow_partial)
+    problems = check_publication(rows, meta, matrix)
     bypass = read_bypass(source)
-    if bypass is not None and not allow_partial:
+    if bypass is not None:
         problems += check_bypass(bypass, meta)
-    if problems:
+    if problems and not allow_partial:
         raise PublishError(
             "refusing to publish: "
             + "; ".join(problems)
@@ -313,6 +316,9 @@ def publish(
     for name in PLOT_FILES:
         shutil.copyfile(source / PLOTS_DIR / name, out / PLOTS_DIR / name)
         copied.append(f"{PLOTS_DIR}/{name}")
+    if problems:
+        marked = json.dumps(meta | {"unfit": problems}, indent=2, sort_keys=True)
+        (out / META_FILE).write_text(marked + "\n", encoding="utf-8")
     if bypass is not None:
         shutil.copyfile(source / BYPASS_FILE, out / BYPASS_FILE)
         copied.append(BYPASS_FILE)
@@ -474,8 +480,9 @@ def render_block(
         reps = meta_count(meta, "reps")
     except ValueError as exc:
         raise PublishError(f"cannot render the results block from {directory}: {exc}") from exc
+    label = f"**{WORK_IN_PROGRESS}** " if (meta or {}).get("unfit") else ""
     caption = (
-        f"Median over {reps} repetition{'s' if reps != 1 else ''} per cell. "
+        f"{label}Median over {reps} repetition{'s' if reps != 1 else ''} per cell. "
         "Every row is emulated (see How it's measured)."
     )
     return "\n".join([resume, "", caption, "", render_table(rows, gates_path)])

@@ -41,7 +41,10 @@
 # The session starts only when the 1-minute load is below 5, and waits for that
 # again before every block and every cell. A block that finds no quiet moment
 # within 30 minutes is not run, and the summary says so. A cell in that position
-# runs anyway and is counted in the summary (see RL_WAIT_QUIET in sweep.py).
+# runs anyway and is counted in the summary (see RL_WAIT_QUIET in sweep.py). So is
+# a command during which the load went above 8: only its start was quiet.
+#
+# It needs 15 GB of free disk to start and 5 GB before every block.
 #
 # Exit code: 0 when every block ran to its end (gates may have failed: that is a
 # result, shown in the summary), 1 when something failed or is missing, 2 when
@@ -71,19 +74,25 @@ setting() { # setting <name> <asked for> <default>: sets SETTING
   local file="$WORK/state/$1"
   if [ -f "$file" ]; then
     SETTING="$(cat "$file")"
+    [ -n "$SETTING" ] || refuse "the saved $1 of this session is empty ($file). Start a new session"
     if [ -n "$2" ] && [ "$2" != "$SETTING" ]; then
       refuse "this session was started with $1 $SETTING, not $2"
     fi
   else
     SETTING="${2:-$3}"
-    printf '%s\n' "$SETTING" >"$file" || refuse "cannot write to $WORK"
+    if ! printf '%s\n' "$SETTING" >"$file"; then
+      rm -f "$file"
+      refuse "cannot write to $WORK"
+    fi
   fi
 }
 
 open_folders() {
   local kept="$OUT/logs/work-folder"
+  local free need="$FREE_TO_START_GB" folder
   NEW=yes
-  if [ -n "$RESUME" ] && [ -f "$kept" ]; then
+  if [ -n "$RESUME" ]; then
+    [ -f "$kept" ] || refuse "there is no session in $OUT to resume"
     if [ -n "$WORK" ] && [ "$WORK" != "$(cat "$kept")" ]; then
       refuse "this session works in $(cat "$kept"), not in $WORK"
     fi
@@ -92,6 +101,7 @@ open_folders() {
     cmp -s "$LIST" "$WORK/state/list.yaml" ||
       refuse "the list is not the one this session was started with ($OUT/list.yaml)"
     NEW=""
+    need="$FREE_TO_GO_ON_GB"
   else
     if [ -z "$WORK" ]; then
       WORK="$HOME/rover-link-quiet/$(basename "$OUT")-$(short_sum "$OUT")"
@@ -105,6 +115,10 @@ open_folders() {
   case "$OUT/" in
     "$WORK"/*) refuse "--out must not be inside the work folder" ;;
   esac
+  for folder in "$WORK" "$OUT"; do
+    free="$(free_gb "$folder")"
+    [ "$free" -ge "$need" ] || refuse "$free GB free for $folder, a session needs $need"
+  done
   mkdir -p "$WORK/state/done" "$WORK/results" "$OUT/logs" "$OUT/results" ||
     refuse "cannot create the folders"
   CLONE="$WORK/rover-link"
@@ -279,8 +293,8 @@ write_summary() { # write_summary <headline>
 }
 
 notes_on() { # notes_on <block>: everything about its last attempt that needs a look
-  local _ attempt result contended note
-  IFS=$'\t' read -r _ attempt result _ _ contended _ _ _ _ _ note \
+  local _ attempt result cells contended peak note
+  IFS=$'\t' read -r _ attempt result _ cells contended _ peak _ _ _ note \
     < <(awk -F '\t' -v name="$1" '$1 == name { l = $0 } END { print l }' "$HISTORY")
   if [ -z "$attempt" ]; then
     printf -- '- %s: not run yet\n' "$1"
@@ -288,6 +302,12 @@ notes_on() { # notes_on <block>: everything about its last attempt that needs a 
   fi
   if [ "$result" != ok ] || [ "$note" != - ]; then
     printf -- '- %s: %s: %s\n' "$1" "$result" "$note"
+  fi
+  # Cells have a mark of their own, and working out tables may be work.
+  if [ "$cells" = 0 ] && [ "$result" != "not run" ] && [ ! -f "$PLAN/reads/$1" ] &&
+    ! awk -v p="$peak" -v m="$MAX_PEAK" 'BEGIN { exit !(p ~ /^[0-9.]+$/ && p + 0 <= m) }'; then
+    printf -- '- %s: ran on a busy machine (load up to %s), so its result does not count\n' \
+      "$1" "${peak/#-/unknown}"
   fi
   if is_outdated "$1"; then
     printf -- '- %s: its results are older than those of a sweep it reads\n' "$1"
@@ -319,11 +339,16 @@ sweeps_read() { # sweeps_read <block>
   done <"$PLAN/reads/$1"
 }
 
+has_ended() { # has_ended <block>: a full disk can lose the line and keep the marker
+  [ -e "$WORK/state/done/$1" ] && awk -F '\t' -v name="$1" '$1 == name { n++ } END { exit !n }' "$HISTORY"
+}
+
 is_outdated() { # is_outdated <block>: it ended, but a sweep it reads is no longer the same
   [ -e "$WORK/state/done/$1" ] && [ "$(cat "$WORK/state/done/$1")" != "$(sweeps_read "$1")" ]
 }
 
 ready_to_measure() { # sets NOTE when it is not
+  local free folder
   if [ "$(git -C "$CLONE" rev-parse HEAD 2>/dev/null)" != "$COMMIT" ]; then
     NOTE="the clone is no longer on commit $COMMIT"
     return 1
@@ -333,6 +358,13 @@ ready_to_measure() { # sets NOTE when it is not
     NOTE="files of the clone were changed: $(printf '%s' "$NOTE" | tr '\n\t' ', ')"
     return 1
   fi
+  for folder in "$WORK" "$OUT"; do
+    free="$(free_gb "$folder")"
+    if [ "$free" -lt "$FREE_TO_GO_ON_GB" ]; then
+      NOTE="only $free GB free for $folder, a block needs $FREE_TO_GO_ON_GB"
+      return 1
+    fi
+  done
   if [ "$(image_id "$IMAGE")" != "$IMAGE_ID" ]; then
     NOTE="Docker does not have the image of this session any more"
     return 1
@@ -356,6 +388,8 @@ record_interrupted() { # record_interrupted <why>
 
 count_cells() { # cells of this attempt that have results, from its log
   DONE_CELLS="$(grep -c -e '^DONE: ' -e '^SKIP (done): ' "$LOG" 2>/dev/null)"
+  # Anything but a number would make the comparisons below fail, and so pass.
+  case "$DONE_CELLS" in "" | *[!0-9]*) DONE_CELLS=0 ;; esac
 }
 
 add_note() { NOTE="${NOTE:+$NOTE; }$1"; }
@@ -553,7 +587,7 @@ main() {
   while IFS='|' read -r NAME KIND _ UNIT CELLS MATRIX REPS GATES OVERLAYS <&3; do
     if is_outdated "$NAME"; then
       say "$NAME: runs again, because a sweep it reads has changed"
-    elif [ -e "$WORK/state/done/$NAME" ]; then
+    elif has_ended "$NAME"; then
       say "$NAME: ended earlier, skipped"
       continue
     fi

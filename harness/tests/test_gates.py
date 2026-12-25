@@ -98,7 +98,7 @@ def test_phase1_gates_all_pass(tmp_path: Path) -> None:
 
     assert code == 0
     assert lines[-1] == "GATES: 9/9 PASSED"
-    assert len(lines) == 10
+    assert len(lines) == 11  # nine gates, the cells and the total
     for gate_id in ("G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G9"):
         assert any(line.startswith(f"PASS {gate_id} ") for line in lines)
 
@@ -428,3 +428,56 @@ def test_a_gate_can_name_variants() -> None:
     assert gates.evaluate_check(check, base_rows() + variant_rows(video_stall_pct=3.0), "median")[0]
     worse = base_rows() + variant_rows(video_stall_pct=7.0)
     assert not gates.evaluate_check(check, worse, "median")[0]
+
+
+CHECK = {"column": "readback_ok", "op": "==", "value": True, "scope": "every_row"}
+
+
+@pytest.mark.parametrize(
+    ("config", "says"),
+    [
+        ({"gates": []}, "gates: List should have at least 1 item"),
+        ({"gates": [{"id": "X", "checks": []}]}, "checks: List should have at least 1 item"),
+        ({"gates": [{"id": "X", "bypass": {}}]}, "bypass: Dictionary should have at least 1 item"),
+        ({"gates": [{"id": "X"}]}, "needs either checks or bypass"),
+        ({"gates": [{"id": "X", "checks": [CHECK | {"row": 3}]}]}, "checks.0.row: Extra inputs"),
+        ({"gates": [{"id": "X", "checks": [CHECK | {"scop": "x"}]}]}, "scop: Extra inputs"),
+        ({"gates": [{"id": "X", "checks": [CHECK | {"conditon": "c"}]}]}, "conditon: Extra inputs"),
+        (
+            {"gates": [{"id": "X", "checks": [{"column": "readback_ok", "op": "=="}]}]},
+            "needs either value or other_profile",
+        ),
+    ],
+)
+def test_a_gates_file_with_a_mistake_is_refused(tmp_path: Path, config: dict, says: str) -> None:
+    """Each of these passed, or checked something else than it said."""
+    path = tmp_path / "gates.yaml"
+    path.write_text(json.dumps(config))  # JSON is YAML
+
+    with pytest.raises(ValueError) as error:
+        gates.evaluate(path, write_tree(tmp_path))
+
+    assert str(path) in str(error.value) and says in str(error.value)
+    assert "\n" not in str(error.value)
+
+
+def test_the_number_of_cells_stands_beside_the_total(tmp_path: Path) -> None:
+    """Phase 1 passes without c05, so a reader has to see that cells are missing."""
+    rows = [row for row in base_rows() if row["condition_id"] != "c05_l40_d300_r1000"]
+
+    _, lines = gates.evaluate(PHASE1, write_tree(tmp_path, rows, DEFAULT_BYPASS))
+
+    assert lines[-2:] == ["CELLS: 10 measured, 0 of them contended", "GATES: 9/9 PASSED"]
+
+
+def test_contended_cells_stand_beside_the_total(tmp_path: Path) -> None:
+    rows = base_rows()
+    rows[0]["contended"], rows[3]["contended"] = True, None
+
+    code, lines = gates.evaluate(PHASE1, write_tree(tmp_path, rows, DEFAULT_BYPASS))
+
+    assert code == 0
+    assert lines[-2:] == [
+        "CELLS: 12 measured, 2 of them contended",
+        "GATES: 9/9 PASSED",
+    ]
