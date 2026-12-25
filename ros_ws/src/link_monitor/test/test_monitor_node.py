@@ -19,6 +19,7 @@ from link_monitor.channel_rssi import ChannelRssi, RssiSettings
 from link_monitor.radio_health import RadioSettings
 from link_monitor.radio_interface import RadioInterface
 from link_monitor.rssi_model import RssiModel
+from rclpy.clock import ClockType
 from rclpy.exceptions import ParameterException
 from rclpy.node import Node
 
@@ -34,6 +35,7 @@ def ros(monkeypatch, tmp_path):
         overrides={}, declared={}, errors=[], infos=[], published=[], sent=[], heard={}, timers=[]
     )
     state.side = "rover"
+    state.clocks = []
 
     def declare_parameter(_self, name, default, descriptor=None):
         value = state.overrides.get(name, default)
@@ -69,11 +71,12 @@ def ros(monkeypatch, tmp_path):
             {topic: callback}
         ),
     )
-    monkeypatch.setattr(
-        Node,
-        "create_timer",
-        lambda _self, period_s, callback, **_kwargs: state.timers.append(callback.__name__),
-    )
+
+    def create_timer(_self, _period_s, callback, callback_group=None, clock=None):
+        state.timers.append(callback.__name__)
+        state.clocks.append(clock)
+
+    monkeypatch.setattr(Node, "create_timer", create_timer)
     monkeypatch.setattr(rclpy, "shutdown", lambda: None)
     state.log = tmp_path / "link_quality.jsonl"
     return state
@@ -258,3 +261,10 @@ def test_the_outage_time_reaches_the_probes(dual):
     dual.overrides = {"radio_outage_ms": 900}
     node = monitor_node.MonitorNode()
     assert {probe.outage_ns for probe in node.radios.values()} == {900_000_000}
+
+
+def test_no_timer_stands_still_while_the_clock_is_behind(ros, monkeypatch):
+    monkeypatch.setenv("RL_PROFILE", "tuned-dual")
+    monitor_node.MonitorNode()
+    assert len(ros.clocks) == 4
+    assert {getattr(clock, "clock_type", None) for clock in ros.clocks} == {ClockType.STEADY_TIME}
