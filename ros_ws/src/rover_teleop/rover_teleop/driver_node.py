@@ -2,7 +2,7 @@
 
 Publishes ``TeleopCommand`` at 20 Hz on ``/rl/teleop/cmd`` from a seeded drive
 of ``configs/teleop_profile.yaml`` and appends every sent command to
-``teleop_tx.jsonl``. One wall-clock-based timer does both, so the publish
+``teleop_tx.jsonl``. One timer does both, so the publish
 stream and the log cannot drift apart.
 
 The ``teleop_profile`` parameter names the drive; empty, the default, runs the
@@ -17,6 +17,7 @@ import time
 
 import rclpy
 from rcl_interfaces.msg import SetParametersResult
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
 from rover_link_common import events
 from rover_link_common.classes import TopicClass
@@ -95,7 +96,9 @@ def main() -> None:
             return SetParametersResult(successful=True)
 
         node.add_on_set_parameters_callback(on_set_parameters)
-        node.create_timer(1.0 / RATE_HZ, publish)
+        # A timer on the wall clock stands still for as long as that was set back.
+        steady = Clock(clock_type=ClockType.STEADY_TIME)
+        node.create_timer(1.0 / RATE_HZ, publish, clock=steady)
         node.get_logger().info(
             f"teleop profile: {drive or 'default'}, {len(segments)} segments, "
             f"{loop_duration(segments):.1f} s {'loop' if spec.loop else 'once'}"

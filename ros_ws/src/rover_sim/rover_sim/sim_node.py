@@ -197,7 +197,7 @@ def main() -> None:
                 }
             )
             watchdog.on_heartbeat(t_recv_ns)
-            if estop_gate.heartbeat(bool(message.estop_engaged), message.t_sent_ns):
+            if estop_gate.heartbeat(bool(message.estop_engaged), message.t_sent_ns, t_recv_ns):
                 watchdog.on_estop(t_recv_ns, engaged=True)
                 drive.on_stop()
             log_estop_events()

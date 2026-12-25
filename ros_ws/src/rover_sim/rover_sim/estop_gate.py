@@ -17,11 +17,16 @@ A restarted base starts with "not engaged" and repeats it, because nobody has
 told it otherwise. That is not the operator lifting the stop, so it is refused
 while one is engaged: to lift it, the operator engages it again and clears it.
 
+A clear stamped in the future hides nothing: the clock was set back since, and
+until it has caught up every stop would look older than that clear.
+
 An engaging command always counts, whatever its stamp. Repeats of the current
 state are dropped, so they never produce a second event.
 """
 
 from __future__ import annotations
+
+from rover_sim.commands import MAX_AHEAD_NS
 
 #: ``EStop.reason`` of the state that heartbeat_node starts with.
 INITIAL_REASON = "initial_state"
@@ -50,11 +55,12 @@ class EstopGate:
             self._cleared_sent_ns = _newest(self._cleared_sent_ns, t_sent_ns)
         return self._change(engaged)
 
-    def heartbeat(self, engaged: bool, t_sent_ns: int) -> bool:
+    def heartbeat(self, engaged: bool, t_sent_ns: int, now_ns: int) -> bool:
         """The state in a heartbeat; True when it engages the stop."""
         if not engaged:
             return False
-        if self._cleared_sent_ns is not None and t_sent_ns <= self._cleared_sent_ns:
+        cleared_ns = self._cleared_sent_ns
+        if cleared_ns is not None and t_sent_ns <= cleared_ns <= now_ns + MAX_AHEAD_NS:
             return False
         self._engaged_sent_ns = _newest(self._engaged_sent_ns, t_sent_ns)
         return self._change(True)

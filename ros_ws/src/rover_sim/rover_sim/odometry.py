@@ -11,6 +11,7 @@ import math
 
 from geometry_msgs.msg import TransformStamped
 from nav_msgs.msg import Odometry
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from tf2_ros import TransformBroadcaster
 
@@ -54,7 +55,9 @@ class OdometryPublisher:
         self._publisher = node.create_publisher(Odometry, ODOM_TOPIC, 10)
         self._broadcaster = TransformBroadcaster(node)
         self._wanted = False
-        node.create_timer(1.0, self._look_for_listeners)
+        # A timer on the wall clock stands still for as long as that was set back.
+        steady = Clock(clock_type=ClockType.STEADY_TIME)
+        node.create_timer(1.0, self._look_for_listeners, clock=steady)
 
     def _look_for_listeners(self) -> None:
         self._wanted = any(self._node.count_subscribers(topic) > 0 for topic in (ODOM_TOPIC, "/tf"))

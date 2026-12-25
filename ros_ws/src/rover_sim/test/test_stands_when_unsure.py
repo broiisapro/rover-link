@@ -45,7 +45,7 @@ def test_a_restarted_base_does_not_lift_the_operators_stop() -> None:
 
 def test_a_restarted_base_does_not_lift_a_stop_from_a_heartbeat_either() -> None:
     gate = EstopGate()
-    assert gate.heartbeat(True, 1 * S)
+    assert gate.heartbeat(True, 1 * S, now_ns=1 * S)
 
     assert gate.accept(False, 5 * S, initial=True) is False
     assert gate.accept(False, 6 * S) is True

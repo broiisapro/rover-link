@@ -6,6 +6,7 @@ the simulator does with each message: gate first, then watchdog.
 
 from __future__ import annotations
 
+from rover_sim.commands import MAX_AHEAD_NS
 from rover_sim.estop_gate import EstopGate
 from rover_sim.watchdog import ARMED, LINK_LOSS, OPERATOR, OPERATOR_CLEAR, OPERATOR_ESTOP, Watchdog
 
@@ -20,7 +21,7 @@ class Rover:
     def heartbeat(self, sent_ms: int, engaged: bool, received_ms: int | None = None) -> None:
         now_ns = (sent_ms if received_ms is None else received_ms) * MS
         self.watchdog.on_heartbeat(now_ns)
-        if self.gate.heartbeat(engaged, sent_ms * MS):
+        if self.gate.heartbeat(engaged, sent_ms * MS, now_ns):
             self.watchdog.on_estop(now_ns, engaged=True)
 
     def command(self, sent_ms: int, engaged: bool, received_ms: int | None = None) -> None:
@@ -148,3 +149,33 @@ def test_stop_by_heartbeat_wins_over_link_loss() -> None:
     rover.heartbeat(800, engaged=True)
 
     assert rover.state == OPERATOR
+
+
+def test_a_heartbeat_can_stop_the_rover_after_the_clock_was_set_back() -> None:
+    """The last clear is stamped an hour ahead then, and would hide every stop until that time."""
+    rover = Rover()
+    rover.command(3_600_000, False)
+    rover.command(3_600_500, False, received_ms=2000)  # was still on the way
+
+    rover.heartbeat(2100, False)
+    assert rover.watchdog.state != OPERATOR
+    rover.heartbeat(2200, True)
+    assert rover.watchdog.state == OPERATOR
+
+
+def test_a_clock_set_back_does_not_lift_a_stop() -> None:
+    """A "not engaged" that was stuck on the way since before the stop still changes nothing."""
+    rover = Rover()
+    rover.command(3_600_000, True)
+
+    rover.command(3_599_000, False, received_ms=2000)
+    assert rover.watchdog.state == OPERATOR
+
+
+def test_a_base_a_little_ahead_still_has_its_clears_respected() -> None:
+    rover = Rover()
+    ahead_ms = MAX_AHEAD_NS // MS
+    rover.command(1000 + ahead_ms, False, received_ms=1000)
+
+    rover.heartbeat(990 + ahead_ms, True, received_ms=1000)
+    assert rover.watchdog.state != OPERATOR
