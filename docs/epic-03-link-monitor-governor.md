@@ -10,10 +10,10 @@ Make link quality measurable and the traffic mix manageable: a monitor that prob
 - **Simulated RSSI** (`link_monitor/rssi_model.py`). Log-distance path loss `P0 - 10*n*log10(d/d0) + N(0,sigma)` with defaults P0 = -40 dBm, d0 = 1 m, n = 2.7, sigma = 2 dB; noise is drawn from a numpy generator seeded from `RL_SEED`; distance is clamped to at least d0; the source is labelled `simulated`. A second source, `rssi_source: channel-model` (`channel_rssi.py`, off by default, settings in `link_monitor/config/params.yaml`), uses the channel model of the mobility scenarios: path loss, shadowing along the distance driven, and fast fading. It is labelled `simulated:channel-model`. Its random numbers are not the scenario's, so a fade in the RSSI does not mean that the link is losing packets at that moment.
 - **Monitor node** (`link_monitor/monitor_node.py`, one instance per side via the `side` parameter). Probes at 10 Hz on `/rl/link/probe/<side>`; echoes the peer's probes unchanged on `/rl/link/echo/<peer>` (the topic named after the probe's origin); measures RTT = `t_echo_recv_ns - t_sent_ns` for its own echoes; subscribes, with `profile_for(cls, profile, topic)`, to every topic whose publisher is the peer and whose subscriber list includes this side, counts serialized bytes with `ByteCounter` and feeds per-class deltas into the window; publishes `LinkQuality` at 2 Hz on `/rl/link/quality/<side>` and appends `link_quality.jsonl`. The probe/echo/quality path runs in its own callback group so video deserialization cannot delay it.
 - **Budget allocator** (`rover_link_common/budget.py`). `allocate(capacity, cfg)` fills reserves in the fixed priority order estop, teleop, link, telemetry, science, caps each class at `max_kbps`, and gives video the remainder once every reserve is met, clamped to `[video_min_kbps, min(video_max_kbps, video.max_kbps)]`. A remainder below `video_min_kbps` is left unallocated rather than thinning video below its minimum, so `sum(allocation) <= capacity` always holds in the allocator. With `science_floor` on, the governor then sets science to its floor, so the sum can exceed a low estimate. Below the sum of reserves the lower classes starve from the bottom up; estop and teleop come first and keep their full reserves down to 30 kbit/s on the tuned profile. Below that estop is served first, and at 10 kbit/s, the lowest estimate, teleop's share is 0. That is only the published number: nothing limits the commands by it. `ClassRateLimiter` is a byte token bucket: refill `rate_kbps * 1000 / 8` bytes/s from an injected clock, capacity `burst_bytes`, `rate_kbps == 0` unlimited, `set_rate` keeps the current tokens.
-- **Tuned `.yaml` numbers**. Reserves are sized from measured serialized sizes (heartbeat 20 B at 10 Hz, teleop 28 B at 20 Hz, rover state 60 B at 10 Hz, science sample 32796 B at 1 Hz = 262.4 kbit/s, probes/echoes/quality/reports) with 2-7 % headroom: estop 10, teleop 20, link 25, telemetry 15, science 275 kbit/s (345 total), video min 150 / max 2500. Telemetry tiers are `(15, 10 Hz)`, `(5, 5 Hz)`, `(0, 2 Hz)`. Baseline keeps the same numbers but `enabled: false`.
+- **Tuned `.yaml` numbers**. Reserves are sized from measured serialized sizes (heartbeat 20 B at 10 Hz, teleop 28 B at 20 Hz, rover state 60 B at 10 Hz, science sample 32796 B at 1 Hz = 262.4 kbit/s, probes/echoes/quality/reports) plus headroom, about 5 % for science and 50 to 80 % for the small control classes: estop 10, teleop 20, link 25, telemetry 15, science 275 kbit/s (345 total), video min 150 / max 2500. Telemetry tiers are `(15, 10 Hz)`, `(5, 5 Hz)`, `(0, 2 Hz)`. Baseline keeps the same numbers but `enabled: false`.
 - **Capacity estimate** (`link_governor/capacity.py`). A receiver report's delivered throughput is demand-limited, so capacity is the windowed (5 s) maximum of loss-corrected delivered throughput: `max(report.video_rx_kbps, report.total_rx_kbps)` raised by the monitor's `rx_kbps` through max() and divided by `1 - min(loss, 25 %)/100`. A report with no received throughput carries no evidence and the previous estimate is held, so the estimator starts at the encoder's nominal 2000 kbit/s and never collapses because the sender had nothing to send.
 - **ABR controller** (`link_governor/abr.py`). Pure `step(report, link, budget_video_kbps, now_s)`: cut to 0.85x when `frame_loss_pct > 5` or `rtt_p50_ms > 1.5 x` its rolling 10 s minimum; otherwise add 50 kbit/s per second while `video_rx_kbps >= 0.9 x current`; clamp to `[150, min(2500, budget)]`; at most one change per second; 3 s hold after a decrease; NaN loss/RTT samples never trigger a cut.
-- **Governor node** (`link_governor/governor_node.py`, rover only). At 1 Hz it folds the latest `/rl/video/receiver_report` and `/rl/link/quality/rover` into the capacity estimate, allocates the budget and publishes `BudgetAllocation` (six classes, `TopicClass` order) on `/rl/budget/allocation`; sends the current bitrate target as `BitrateCommand` on `/rl/video/bitrate_cmd`; and sets `/sim_node: tier_hz` and `/science_node: science_rate_kbps` through `AsyncParameterClient`. The allocation and the bitrate target are republished every second even when unchanged, because a one-shot best-effort command can be lost on a lossy link and the frozen readiness contract waits for at least one message on each governor topic. A missing node, an undeclared parameter or a transport error leaves the parameter request pending and a 5 s timer retries it, logging the first failure once. On the baseline profile the governor runs no ABR and no parameter writes: it publishes a static all-zero `BudgetAllocation` and a `BitrateCommand` pinned at 2000 kbit/s with reason `baseline` every second, so baseline cells satisfy the same readiness contract.
+- **Governor node** (`link_governor/governor_node.py`, rover only). At 1 Hz it folds the latest `/rl/video/receiver_report` and `/rl/link/quality/rover` into the capacity estimate, allocates the budget and publishes `BudgetAllocation` (all seven classes, `TopicClass` order) on `/rl/budget/allocation`; sends the current bitrate target as `BitrateCommand` on `/rl/video/bitrate_cmd`; and sets `/sim_node: tier_hz` and `/science_node: science_rate_kbps` through `AsyncParameterClient`. The allocation and the bitrate target are republished every second even when unchanged, because a one-shot best-effort command can be lost on a lossy link and the frozen readiness contract waits for at least one message on each governor topic. A missing node, an undeclared parameter or a transport error leaves the parameter request pending and a 5 s timer retries it, logging the first failure once. On the baseline profile the governor runs no ABR and no parameter writes: it publishes a static all-zero `BudgetAllocation` and a `BitrateCommand` pinned at 2000 kbit/s with reason `baseline` every second, so baseline cells satisfy the same readiness contract.
 
 ## Key decisions and reasoning
 
@@ -23,7 +23,7 @@ Make link quality measurable and the traffic mix manageable: a monitor that prob
 - The capacity estimate is a windowed maximum rather than a mean: delivered rate is demand-limited and the maximum is a demonstrated lower bound. The 5 s window lets it follow a rate cap down while the ABR reacts instantly to loss and RTT.
 - The ABR floor of 150 kbit/s always applies, even when the video budget is below it: commanding 0 would ask the encoder for an invalid stream, and 150 is the configured minimum watchable rate.
 - The tuned science rate is `max(allocation, 1 kbit/s)`: the parameter's 0 means unlimited, so a starved science allocation must pause the stream with a small positive rate instead.
-- The governor never reads impairment parameters or run files; its only inputs are the two topics.
+- The governor never reads impairment parameters or run files; its inputs are topics only: the receiver report and the rover's link quality, on `tuned-dual` also the health of each radio, and with `science_floor` the science samples and the base's link quality.
 - Baseline still publishes the two governor topics (static zeros, pin 2000): the topic table and `ready.sh` are frozen and require a message on every subscribed topic before any measurement, including baseline cells of a sweep. The static values carry no measurement information and enable no budget or controller behaviour.
 
 ## Interfaces for future epics
@@ -38,7 +38,7 @@ Make link quality measurable and the traffic mix manageable: a monitor that prob
 
 - The tuned telemetry tiers were rescaled from the placeholder 400/150 kbit/s to 15/5 kbit/s. The placeholder thresholds could never be reached by an allocation equal to the telemetry reserve, so the 10 Hz tier was unreachable; tiers now track the real allocation.
 - Science reserve is 275 kbit/s (payload 262.4 plus framing) rather than the placeholder 100, which could not carry one 32 KiB sample per second.
-- `CapacityEstimator` and its evidence rule are an engineering addition (the FR names no method); the method is documented in the module docstring.
+- `CapacityEstimator` and its evidence rule are an engineering addition (the plan names no method); the method is documented in the module docstring.
 - The ABR emits a 150 kbit/s floor when the video budget is below the configured minimum, instead of a literal clamp into an empty interval.
 - Baseline publishes a static zero allocation and the 2000 kbit/s pin at 1 Hz. The issue wording allowed "absent or static"; absent would deadlock the frozen readiness check that sweep cells depend on.
 - The monitor's RTT minimum uses the p50 history only; `rssi_dbm` remains simulated in every path and is labelled `simulated` or `simulated:channel-model` in topic and JSONL.
@@ -46,26 +46,29 @@ Make link quality measurable and the traffic mix manageable: a monitor that prob
 ## Known limitations and deferred items
 
 - RSSI is a simulated path-loss value; there is no radio hardware and no RSSI is ever measured.
-- The governor's parameter retry for `/science_node` stays pending while `rover_sim/science_node.py` is still a stub; the mechanism was verified live with a declaring node and needs only the real science node to land.
 - The budget reserves for estop/teleop/link are fixed conservative allowances, not capacity-scaled; a very small link starves telemetry and science before those control classes, which is the documented priority order.
 - The fine-tuning of the reserved numbers and the tier thresholds against the full sweep results belongs to the run that produces the published results; nothing here depends on published numbers.
 - `tc netem` randomness cannot be seeded, so repeatability of any latency or loss number comes from repetitions, not from the monitor.
 
 ## Correction note (19-21 October 2026)
 
+The numbers in this note and the next one come from runs on development machines,
+and the recordings are not in this repository. They explain why something was
+changed and are not published results.
+
 The capacity method described above was demand-limited and throttled the tuned profile on a clean link: a stack check there measured video pinned at the 150 kbit/s floor with science paced to 41–56 kbit/s, because a windowed maximum of delivered throughput can never exceed what the budget let the classes offer.
 
 - **Capacity estimation (PR #102).** `link_governor/capacity.py` now behaves like a congestion window. It starts at `initial_kbps`, probes upward by `increase_kbps_per_s` while report loss is at or below `loss_threshold_pct` and RTT p50 stays within `rtt_inflation_ratio` of its `rtt_window_s` minimum, backs off multiplicatively by `decrease_factor` on either congestion signal, is floored by the delivered throughput of the last `delivered_window_s`, and clamps to the `capacity:` bounds in the tuned `budget.yaml`. The method and its bounds are documented in the module docstring. `GovernorCore` and `governor_node` load the profile's capacity section; profiles without it keep the defaults.
 - **Measured stack effect.** On the tuned clean link the reported capacity reached the configured 2500 kbit/s maximum at the first 10 s sample and science produced 10 samples in 10 s. With `tc netem rate 800kbit` on both radio interfaces, capacity fell from 2500 to 525 kbit/s within 6 s. The measurement predates the tuned TCP+UDP links; after those landed, a rate cap either leaves telemetry above its reserve or blacks out the receiver reports entirely, so the estimate holds rather than following the cap down.
-- **Closed-loop ABR (PR #110, blocked).** A deterministic link/content model around the production `GovernorCore` shows the target falling below an 800 kbit/s cap and climbing back above 1500 kbit/s within 40 s after the cap is removed, with the baseline pin losing more under the same cap. The stack-level test exists but skips while the production `ball` source delivers about 134 kbit/s: the ABR cannot increase past the 150 kbit/s floor because the receiver never fills 90 % of the target. The richer source is issue #89 (awaiting approval), so the stack test's constants have not been tuned yet.
+- **Closed-loop ABR (PR #110, blocked).** A deterministic link/content model around the production `GovernorCore` shows the target falling below an 800 kbit/s cap and climbing back above 1500 kbit/s within 40 s after the cap is removed, with the baseline pin losing more under the same cap. At that time the stack test was skipped, because the `ball` source delivered only about 134 kbit/s and the receiver never filled 90 % of the target. It runs now (`tests/integration/test_abr_closed_loop.py`).
 - **Telemetry tier and science pacing (PR #111, partial).** A stack test now checks science pacing against the governor-negotiated `science_rate_kbps` parameter and its token-bucket arithmetic. The tier step-down criterion in issue #100 is not reachable at a 500 kbit/s cap with the fixed-priority allocator: telemetry's 15 kbit/s reserve is met at any capacity above 70 kbit/s. Measured at 500 kbit/s, telemetry kept its full allocation and the tier stayed at 10 Hz; below the 70 kbit/s threshold the governor does step the tier down, which the unit test `test_starved_link_pauses_science_and_drops_to_low_tier` covers.
 - **Shutdown.** `governor_node` and `monitor_node` use `rover_link_common.lifecycle.try_shutdown` from PR #116, so a stack stop no longer ends either node with an `RCLError`.
 
 ## Correction note (21-24 October 2026)
 
 The capacity and ABR paragraphs above describe the first version. This note
-records what changed afterwards and what was measured; the earlier text is
-kept unchanged for history.
+records what changed afterwards and what was measured; the earlier text still
+describes that version.
 
 - **Stale evidence decays (PR #129).** A receiver report that
   stops arriving is itself a congestion signal: once the newest report is
@@ -116,12 +119,18 @@ optional, and what is still open. Where this differs from the text above, this i
 
 - It probes upward while nothing points to congestion: doubling at first, then
   100 kbit/s per second for the capacity estimate and 200 for the bitrate.
+- The bitrate changes at most once a second, on the governor's own tick. Until this
+  was corrected, a tick that came a fraction of a millisecond early was skipped:
+  in a simulation with such delays, 150 to 1500 kbit/s took 9.4 s on average
+  instead of 6, and a cut could come a second late. That is part of the slow climb
+  that the notes above explain with the receiver's window alone. How fast it climbs
+  on the stack now has not been measured.
 - It starts at 500 kbit/s, and it backs off once receiver reports have been
   missing for 2 s.
 - More than 5 % frame loss counts as congestion. So does a round trip more than
   half above its 10 s minimum, if it rose by at least 20 ms for the capacity
-  estimate or 50 ms for the bitrate. Without the 20 ms, a busy machine was
-  enough: on a link of 3.5 ms, 2.4 ms more had cut the estimate twice.
+  estimate or 50 ms for the bitrate. Without the 20 ms, small delays on a busy
+  machine were enough to cut the estimate on a fast link.
 - With error correction on ([Epic 09](epic-09-video-fec.md)), repaired frames hide
   lost packets. The receiver report then also carries `packet_loss_pct`, counted
   before any repair, and the larger of the two losses counts.
@@ -146,8 +155,8 @@ still the first class to be cut.
 
 **Checked**
 
-- All tests that the requirements name for the budget, the bitrate controller and
-  the link monitor exist and pass.
+- The budget, the bitrate controller and the link monitor each have their own tests,
+  and all of them pass.
 - The controller's code reads no impairment settings, and no environment variable
   carries them into the containers.
 
@@ -161,7 +170,7 @@ still the first class to be cut.
   rate limit they also dropped small packets that the limit should have let
   through (fixed in PR #237). Their numbers for the governor have to be measured
   again.
-- The containers mount the whole `runs` folder. A sweep writes `condition.json`
-  only after a cell is finished, but those of earlier cells are readable on the
-  rover, and the folder of the current run is named after its condition. Nothing
-  on the rover reads either. The requirement asks that they are not there at all.
+- The containers mount the whole `runs` folder. A sweep keeps `condition.json`
+  outside it, and its run folders carry the name of the sweep and a number, not the
+  condition. If its `--out` lies inside `runs/`, the conditions of finished cells can
+  be read on the rover. Nothing on the rover does.

@@ -51,6 +51,7 @@ from rover_link_msgs.msg import (
 from link_governor.capacity import load_capacity_config
 from link_governor.governor import GovernorCore, GovernorRunner
 from link_governor.settings import GovernorSettings
+from link_governor.ticks import TICK_S
 
 ALLOCATION_TOPIC = "/rl/budget/allocation"
 BITRATE_TOPIC = "/rl/video/bitrate_cmd"
@@ -61,7 +62,7 @@ SCIENCE_TOPIC = "/rl/science/sample"
 RADIO_HEALTH_TOPIC = "/rl/link/radio_health"
 MODE_TOPIC = "/rl/video/mode"
 MODE_LOG = "video_mode"
-TICK_PERIOD_S = 1.0
+TICK_PERIOD_S = TICK_S
 STARTUP_PERIOD_S = 0.2
 # Without a link monitor the mode is published after this many seconds: the
 # stack counts as ready only once every topic has had a message.

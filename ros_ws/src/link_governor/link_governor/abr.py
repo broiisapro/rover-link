@@ -17,10 +17,10 @@ queue while the 100-600 ms gate conditions keep the 50 % rule.
 
 The additive step is 200 kbit/s per second. The receiver report averages over
 its own 2 s window, so after a step the next reports still describe the
-previous rate and the "receiver kept up" gate blocks ticks: on the real stack
-the realised climb is about 40-80 kbit/s per second, which is what brings the
-controller from the 150 kbit/s floor back above 1500 kbit/s inside the 40 s
-recovery the closed-loop test requires. The step is clamped by the video
+previous rate and the "receiver kept up" gate blocks ticks. The climb on the
+real stack is therefore slower than the step. ``GovernorCore`` passes the second
+a tick was due, not when it came, or the limit of one change per second would
+skip ticks by chance (see ``link_governor.ticks``). The step is clamped by the video
 budget every tick, so it cannot overshoot a rate cap on its own.
 
 The 150 kbit/s floor always applies: when the video budget is below it, the
