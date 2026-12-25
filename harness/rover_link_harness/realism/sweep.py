@@ -32,8 +32,9 @@ there. Once the stack is down, it moves to the cell's results:
 ``realism_plan.json`` in the results folder lists every run that was asked for,
 so that ``rover-link gate`` can tell when some are missing.
 
-A cell fails when a step was not applied, or the drive started at the wrong
-time. A player that was late does not fail it: ``player_ok`` in its log says so.
+A cell fails when a step was not applied, or when measuring or the drive did not
+start with step 0. A player that was late does not fail it: ``player_ok`` in its
+log says so.
 """
 
 from __future__ import annotations
@@ -57,7 +58,7 @@ from rover_link_harness.impair.base import ImpairError
 from rover_link_harness.impair.netem import NetemBackend, parse_readback, readback_matches
 from rover_link_harness.realism.scenario import SCENARIO_DIR, Scenario, load_scenario
 from rover_link_harness.realism.scenario import schedule as scenario_schedule
-from rover_link_harness.schemas import ConditionParams, ProbeResult, Readback
+from rover_link_harness.schemas import ConditionJson, ConditionParams, ProbeResult, Readback
 from rover_link_harness.sweep import CellContext, CellSpec, HostStatsCollector, QuietWait, RealClock
 from rover_link_harness.traces import mahimahi, raca4g
 from rover_link_harness.traces.fetch import DATA_DIR, locate
@@ -87,6 +88,9 @@ SETTLE_S = 5.0
 POLL_S = 0.2
 # The path check allows 0.5 m, which is 0.25 s at 2 m/s.
 MAX_RELEASE_ERROR_NS = 250_000_000
+# Half of the shortest step. The analysis looks up the link by the time since
+# measuring began, so an outage comes that much earlier than it expects.
+MAX_START_ERROR_NS = 50_000_000
 
 # Runs in the base container. A `ros2 param set` takes a second or two to start,
 # so this is ready before the drive has to begin and then only makes the call.
@@ -356,6 +360,11 @@ class TracePlayers:
         self._drive = drive
         self._t_zero_ns = 0
 
+    @property
+    def t_zero_ns(self) -> int:
+        """When step 0 was due."""
+        return self._t_zero_ns
+
     def probe(self) -> ProbeResult:
         return NetemBackend(self._compose.exec_in).probe()
 
@@ -475,6 +484,15 @@ def why_not_done(ctx: CellContext, spec: CellSpec, subject: Subject) -> str | No
     return None if same else "it was measured with another schedule"
 
 
+def why_not_together(out_dir: Path, t_zero_ns: int) -> str | None:
+    """Why a cell's measuring window doesn't belong to its schedule, or None."""
+    condition = ConditionJson.model_validate_json((out_dir / "condition.json").read_bytes())
+    late_ns = condition.t_warm_ns - t_zero_ns
+    if abs(late_ns) <= MAX_START_ERROR_NS:
+        return None
+    return f"measuring began {late_ns / 1e6:.0f} ms after step 0"
+
+
 def run_cell(base: CellContext, spec: CellSpec, subject: Subject) -> tuple[bool, str]:
     """Measure a cell; it counts as finished only once its schedule is in it, too."""
     folder = base.compose.repo_root / "schedules" / base.run_id / "--".join(spec.relpath().parts)
@@ -492,7 +510,7 @@ def run_cell(base: CellContext, spec: CellSpec, subject: Subject) -> tuple[bool,
     ctx = dataclasses.replace(base, backend=players, backend_factory=None)
     ctx.duration_s = subject.duration_s
     out_dir = ctx.out_root / spec.relpath()
-    kept = False
+    finished = False
     try:
         ok, reason = sweep.run_cell(ctx, spec)
         # run_cell has taken the stack down, and the results are not mounted anywhere.
@@ -501,9 +519,12 @@ def run_cell(base: CellContext, spec: CellSpec, subject: Subject) -> tuple[bool,
                 keep_schedule(folder, out_dir, subject)
             except OSError as exc:
                 return False, reason or f"could not keep the schedule: {exc}"
-            kept = True
+        if ok:
+            reason = why_not_together(out_dir, players.t_zero_ns) or ""
+            ok = not reason
+        finished = ok
     finally:
-        if not kept:
+        if not finished:
             (out_dir / sweep.DONE_MARKER).unlink(missing_ok=True)
     return ok, reason
 
@@ -553,8 +574,9 @@ def main(
     todo = [
         (cell_spec(subject, profile, rep), subject)
         for subject in subjects(plan, seed, data_dir)
-        for profile in plan.profiles
+        # As in expand_cells: the profiles of one repetition run after each other.
         for rep in range(1, reps + 1)
+        for profile in plan.profiles
     ]
     write_plan(
         out_root,
