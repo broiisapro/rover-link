@@ -1,12 +1,14 @@
-"""When the start script restarts a router that lost track of the other side.
+"""When the start script restarts its router, and what it notes when one ends.
 
-Runs the script's own watcher on a made-up router log and a made-up /proc, so it
-can never touch a real router on this machine.
+Runs the script's own watcher on a made-up router log and a made-up /proc, and its
+own restart loop with a stand-in for the router, so it can never touch a real
+router on this machine.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import signal
 import subprocess
@@ -16,6 +18,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from rover_link_harness.schemas import ZenohEvent
 
 ENTRYPOINT = Path(__file__).resolve().parents[2] / "docker" / "entrypoint.sh"
 LIMITS = "LINES, WITHIN_S, PAUSE_S = 50, 5.0, 30.0"
@@ -128,3 +131,83 @@ def test_only_its_own_router_is_stopped(watch, tmp_path):
         for process in (own, other):
             process.kill()
             process.wait()
+
+
+class Loop:
+    """The script's restart loop, with stand-ins for the router and the link list."""
+
+    def __init__(self, folder: Path, router: str, links: str = "exit 0") -> None:
+        script = ENTRYPOINT.read_text(encoding="utf-8")
+        (code,) = re.findall(
+            r"^setsid bash -c '\n(.*?)\n' router ", script, re.DOTALL | re.MULTILINE
+        )
+        programs = folder / "bin"
+        programs.mkdir()
+        for name, body in (("ros2", router), ("python3", links)):
+            (programs / name).write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
+            (programs / name).chmod(0o755)
+        self.flag, self.events = folder / "flag", folder / "events.jsonl"
+        self.starts = folder / "starts"
+        arguments = [self.flag, "links", "config", "endpoints", "base", self.events]
+        self.process = subprocess.Popen(
+            [
+                "bash",
+                "-c",
+                'exec 3>&1; exec bash -c "$@"',
+                "-",
+                code,
+                "router",
+                *map(str, arguments),
+            ],
+            env=os.environ
+            | {
+                "PATH": f"{programs}:{os.environ['PATH']}",
+                "ZENOH_ROUTER_CONFIG_URI": "live",
+                "FLAG": str(self.flag),
+                "STARTS": str(self.starts),
+            },
+            stdout=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+
+    def recorded(self) -> list[dict]:
+        if not self.events.exists():
+            return []
+        lines = self.events.read_text(encoding="utf-8").splitlines()
+        return [ZenohEvent.model_validate_json(line).model_dump() for line in lines]
+
+
+@pytest.mark.parametrize(
+    ("router", "links", "code"),
+    [("exit 7", "exit 0", 7), ("exit 0", "exit 0", 0), ("", "exit 3", 3)],
+)
+def test_a_router_that_ends_by_itself_is_recorded(tmp_path, router, links, code):
+    before = time.time_ns()
+    loop = Loop(tmp_path, router, links)
+    said, _ = loop.process.communicate(timeout=10)
+    assert loop.process.returncode == code
+    assert f"zenoh router exited with code {code}" in said
+    (event,) = loop.recorded()
+    assert (event["event"], event["code"]) == ("router_exited", code)
+    assert before - 1_000_000_000 <= event["t_ns"] <= time.time_ns() + 1_000_000_000
+
+
+def test_a_planned_restart_is_not_recorded_as_an_end(tmp_path):
+    # The first router ends because the watcher asked for it, the second by itself.
+    router = 'echo >>"$STARTS"; [ "$(wc -l <"$STARTS")" -eq 1 ] && touch "$FLAG"; exit 9'
+    loop = Loop(tmp_path, router)
+    loop.process.communicate(timeout=10)
+    assert len(loop.starts.read_text(encoding="utf-8").splitlines()) == 2
+    assert [event["event"] for event in loop.recorded()] == ["router_exited"]
+
+
+def test_a_normal_stop_is_not_recorded(tmp_path):
+    loop = Loop(tmp_path, 'echo >>"$STARTS"; exec sleep 60')
+    deadline = time.monotonic() + 10
+    while not loop.starts.exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    os.killpg(loop.process.pid, signal.SIGTERM)  # as the script does at the end
+    loop.process.communicate(timeout=10)
+    assert loop.recorded() == []

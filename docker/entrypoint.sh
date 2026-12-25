@@ -136,7 +136,8 @@ PY
 # The router runs in its own session so signals reach the whole ros2-run
 # process group. RUST_LOG at zenoh_transport=debug is what makes the router
 # log the transport open/close lines the scraper below matches. When the router
-# exits it is started again only if the scraper asked for that.
+# exits it is started again only if the scraper asked for that. Any other end
+# goes into the events file, because the container's output is gone after a run.
 : >"$router_log"
 # shellcheck disable=SC2016 # the inner shell expands these, not this one
 RUST_LOG="${RUST_LOG:-zenoh_transport=debug,zenoh=info}" \
@@ -145,15 +146,18 @@ ZENOH_CONFIG_OVERRIDE="$router_override" \
 setsid bash -c '
   while true; do
     rm -f "$1"
-    python3 "$2" "$3" "$4" "$5" "$ZENOH_ROUTER_CONFIG_URI" 5 || exit
     code=0
-    ros2 run rmw_zenoh_cpp rmw_zenohd || code=$?
+    {
+      python3 "$2" "$3" "$4" "$5" "$ZENOH_ROUTER_CONFIG_URI" 5 >&3 2>&3 &&
+        ros2 run rmw_zenoh_cpp rmw_zenohd
+    } || code=$?
     if [ ! -e "$1" ]; then
       echo "entrypoint: zenoh router exited with code $code" >&3
+      printf "{\"event\":\"router_exited\",\"t_ns\":%s,\"code\":%s}\n" "$(date +%s%N)" "$code" >>"$6"
       exit "$code"
     fi
   done
-' router "$restart_flag" "$router_links" "$router_config" "$endpoints_config" "$side" 3>&1 >>"$router_log" 2>&1 &
+' router "$restart_flag" "$router_links" "$router_config" "$endpoints_config" "$side" "$events_file" 3>&1 >>"$router_log" 2>&1 &
 router_pid=$!
 
 for _ in $(seq 1 75); do

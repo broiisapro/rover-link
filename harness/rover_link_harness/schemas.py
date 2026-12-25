@@ -125,8 +125,9 @@ class EstopEvent(BaseModel):
 class ZenohEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    event: Literal["session_lost", "session_restored", "router_restarted"]
+    event: Literal["session_lost", "session_restored", "router_restarted", "router_exited"]
     t_ns: int
+    code: int | None = None  # exit code, only with router_exited
 
 
 class RadioHealthEvent(BaseModel):

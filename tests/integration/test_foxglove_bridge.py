@@ -19,7 +19,7 @@ from rover_link_harness.compose import Compose
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OVERLAY = "docker/compose.foxglove.yaml"
-# What Lichtblick offers. The bridge answers with the second one.
+# What Lichtblick offers. The bridge in the image (3.7.1) knows only the second one.
 OFFERED = "foxglove.websocket.v1, foxglove.sdk.v1"
 TEXT, BINARY = 1, 2
 

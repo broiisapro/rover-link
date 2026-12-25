@@ -11,6 +11,7 @@ This is the setup with one radio. [Two radios](#two-radios) says what differs th
 - `rover` is attached only to `radio` (`internal: true`). `base` is attached to `radio` and `ground` (a normal bridge that can reach the host via `host.docker.internal`, used only for the Rerun viewer stream).
 - Each container runs one Zenoh router (`rmw_zenohd`). ROS nodes run in Zenoh `client` mode connected only to `tcp/127.0.0.1:7447`. Multicast and gossip scouting are disabled. The base router connects to the rover router by compose DNS name (`rover`), so the router-to-router link is the only path across the radio.
 - On both tuned profiles the start script starts a router again when it has lost track of the other side, which it recognises by a flood of routing errors in the router's log. The new router has a new ID. `zenoh_events.jsonl` has a `router_restarted` line for it. `baseline` stands for the stock settings and gets no such help.
+- A router that ends without being asked is not started again. `zenoh_events.jsonl` then has a `router_exited` line with the exit code, and that side has no link for the rest of the run.
 - After an outage, what travels over UDP flows again at once. TCP waits for its next retry, and it doubles the pause between retries while the link is down. So reliable topics can stay silent for about as long again as the outage lasted. This concerns science samples, a resume, and lifting an e-stop.
 - **Known limit: a link that returns about a minute after it was lost.** Each router ends a session 60 s after it last heard the other side. When the link returned just as the first one did so, the rover's router stopped forwarding in 4 of 41 outages on GitHub's machines, and nothing arrived on either side. One recovered by itself after about a minute, two had not after more than three minutes. The cause is not known. In another test there, on the two-radio profile, one of four outages of 95 s ended with only part of the traffic back. The failsafe holds the rover in the meantime.
 - The host harness controls containers only through `docker compose` and `docker compose exec`. No control traffic crosses the radio.
@@ -57,6 +58,7 @@ flowchart LR
 
 - Zenoh picks the link by reliability and then by priority, so the priority of a class decides its radio. Each radio has a TCP and a UDP link; all four belong to one session.
 - The network `radio` is replaced by `radio900` and `radio24`. Each side has one name per radio (`rover-radio900`, `base-radio24` and so on), and the interface that holds that address is the radio. The base router connects to those names, not to `rover`.
+- **Known limit: the base looks for the radios only in the first 5 s after its router starts.** A radio that does not answer by then comes last in the list, and `docker compose logs` says so. If neither answers, the order stays as it is, with radio900 first, and the links keep names instead of addresses. Zenoh does not reopen such a link once it is lost. Compose starts both sides together, so this needs a rover that starts late.
 - When radio24 dies, control goes on over radio900 without a gap. The governor switches video to small pictures, which travel over radio900.
 - When radio900 dies, control moves to radio24 only after 50 to 65 s (seen in stack tests on GitHub's machines, not a benchmark). The rover stands still until then.
 
@@ -95,7 +97,7 @@ flowchart LR
   RQ ===|radio| BQ
 ```
 
-`docker/compose.trace.yaml` starts one player beside each side, in that side's network. It needs `RL_SCHEDULE_DIR`, the folder with `schedule.jsonl`, outside `runs/` and `configs/`; without it Compose refuses every command, also `down`. Both players wait for the same start time. They change the link at the times in the schedule: ten times a second for the drive scenarios, once a second for the recorded 4G traces. The nodes cannot read the schedule: it is mounted only into the players, and `configs/scenarios` is covered by an empty folder.
+`docker/compose.trace.yaml` starts one player beside each side, in that side's network. It needs `RL_SCHEDULE_DIR`, the folder with `schedule.jsonl`, outside `runs/` and `configs/`; without it Compose refuses every command, also `down`. Both players wait for the same start time. They change the link at the times in the schedule: ten times a second for the drive scenarios and the Mahimahi 4G traces, once a second for the Raca 4G traces. The nodes cannot read the schedule: it is mounted only into the players, and `configs/scenarios` is covered by an empty folder.
 
 ### Dashboard in a browser
 
@@ -258,13 +260,13 @@ About the bridge:
 
 ## Measurement windows
 
-Only messages with `t_sent_ns ∈ [t_start + warmup, t_end]` count. Messages sent near the end still count as delivered if they arrive before collection (grace `2 s + 2×delay`). Delivery is unique-seq based. Latency percentiles use delivered samples only (`numpy.percentile(..., method="linear")`); delivery below 0.05 makes latency cells NaN, and gates treat NaN as FAIL. A video frame is displayable only if it decoded and no frame gap has occurred since the last keyframe; a stall is a gap between displayable frames above 200 ms (3 × 1/15 s).
+Only messages with `t_sent_ns ∈ [t_start + warmup, t_end]` count. Messages sent near the end still count as delivered if they arrive before collection (grace `2 s + 2×delay`). Delivery is unique-seq based. Latency percentiles use delivered samples only (`numpy.percentile(..., method="linear")`); delivery below 0.05 makes latency cells NaN, and gates treat NaN as FAIL. There is one exception: where a gate asks for a latency below the baseline's, a baseline that delivered less than 0.05 counts as worse than any number. The gate's line then shows that delivery. A video frame is displayable only if it decoded and no frame gap has occurred since the last keyframe; a stall is a gap between displayable frames above 200 ms (3 × 1/15 s).
 
 ## Impairment backends
 
 `impair/base.py` defines the `ImpairBackend` protocol (`probe`, `apply`, `clear`). `netem` applies `tc qdisc replace ... root netem` inside each container and reads back `tc -j qdisc show`; a readback mismatch is an error. There is no other backend: if the kernel has no `sch_netem`, `rover-link probe` prints `netem: unavailable` and exits 2, and no impaired condition can be measured. netem's randomness cannot be seeded, so published sweeps use three repetitions.
 
-Kickoff probe result (2026-10-17, Apple M5, Docker Desktop, kernel 6.12.76-linuxkit): netem is available with `NET_ADMIN`. A 100 ms egress delay raised ping RTT from about 0.5 ms to about 104 ms, and Gilbert–Elliott loss and normal-distribution jitter were accepted. `tc -j qdisc show` reports delay and jitter in seconds, rate in bytes per second and loss as a fraction, so readback comparisons convert units.
+Kickoff probe, done by hand, no file in the repository (2026-10-17, Apple M5, Docker Desktop, kernel 6.12.76-linuxkit): netem is available with `NET_ADMIN`. A 100 ms egress delay raised ping RTT from about 0.5 ms to about 104 ms, and Gilbert–Elliott loss and normal-distribution jitter were accepted. `tc -j qdisc show` reports delay and jitter in seconds, rate in bytes per second and loss as a fraction, so readback comparisons convert units.
 
 ## Checks on GitHub
 
@@ -275,5 +277,5 @@ These machines are shared with others. They show that the profiles still differ 
 
 ## Repository layout
 
-See `README.md` for usage. Top level: `docker/` (image, compose, entrypoint), `configs/` (topics, profiles, sweeps, gates), `ros_ws/src/` (ROS packages), `harness/` (host Python package `rover_link_harness` and its tests), `tests/integration/` (Docker-backed tests), `results/published/` (committed results).
+See `README.md` for usage. Top level: `docker/` (image, compose, entrypoint), `configs/` (topics, profiles, sweeps, gates), `ros_ws/src/` (ROS packages), `harness/` (host Python package `rover_link_harness` and its tests), `tests/integration/` (Docker-backed tests), `results/published/` (published results; it does not exist yet).
 
